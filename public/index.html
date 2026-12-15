@@ -33,7 +33,7 @@
   <div class="page-bg" aria-hidden="true"></div>
 
   <header class="topbar">
-    <a class="brand" href="#home" aria-label="الصفحة الرئيسية">
+    <a class="brand" href="/" aria-label="الصفحة الرئيسية">
       <svg class="brand-mark" viewBox="0 0 48 48" aria-hidden="true">
         <rect x="2.5" y="2.5" width="43" height="43" rx="14" fill="var(--mark-bg)" stroke="var(--accent)" stroke-width="1.75"/>
         <circle cx="37" cy="11" r="3" fill="var(--amber)"/>
@@ -52,6 +52,10 @@
           <path d="M21 14.3A8.5 8.5 0 1 1 9.7 3 7 7 0 0 0 21 14.3z"/>
         </svg>
       </button>
+      <nav class="account-actions" id="accountActions" aria-label="الحساب">
+        <a class="button button-small button-outline" href="/login">تسجيل الدخول</a>
+        <a class="button button-small button-primary" href="/register">إنشاء حساب</a>
+      </nav>
       <a class="button button-small button-outline" id="addPostButton" href="#composer" data-publisher-only hidden>أضف منشورًا <span aria-hidden="true">＋</span></a>
     </div>
   </header>
@@ -59,11 +63,11 @@
   <main id="home">
     <section class="hero" aria-labelledby="heroTitle">
       <div class="hero-copy">
-        <p class="eyebrow"><span class="eyebrow-dot"></span> مساحة أفكارك ومشاركاتك</p>
+        <p class="eyebrow" id="heroEyebrow"><span class="eyebrow-dot"></span> مساحة أفكارك ومشاركاتك</p>
         <h1 id="heroTitle">مرحباً بك في <span class="hero-name">مدونة 3bot</span></h1>
-        <p class="intro">مدونة تقنية حيّة لمشاركة الأفكار والصور والفيديوهات واستطلاعات الرأي — بهوية مستقلة، والقراءة متاحة للزوّار.</p>
+        <p class="intro" id="heroIntro">مدونة تقنية حيّة لمشاركة الأفكار والصور والفيديوهات واستطلاعات الرأي. أنشئ حسابك، واحصل على صفحتك الخاصة، وانشر باسمك — والقراءة متاحة للزوّار.</p>
 
-        <div class="features" aria-label="مزايا المنصة">
+        <div class="features" id="features" aria-label="مزايا المنصة">
           <article class="feature-card">
             <span class="feature-index">01</span>
             <div class="icon icon-signal" aria-hidden="true">
@@ -116,8 +120,8 @@
       <div class="composer-col" id="composerCol" data-publisher-only hidden>
         <div class="section-heading" id="composer">
           <div>
-            <p class="eyebrow">شارك شيئًا جديدًا</p>
-            <h2>منشورك التالي يبدأ هنا</h2>
+            <p class="eyebrow" id="composerEyebrow">شارك شيئًا جديدًا</p>
+            <h2 id="composerTitle">منشورك التالي يبدأ هنا</h2>
           </div>
           <span class="public-pill"><span></span> منشورات عامة</span>
         </div>
@@ -153,7 +157,7 @@
           </fieldset>
 
           <div class="composer-footer">
-            <p class="privacy-note">النشر متاح لصاحب المدونة بعد تسجيل الدخول. لا تشارك معلومات شخصية أو حساسة.</p>
+            <p class="privacy-note" id="privacyNote">منشورك عام ويظهر في صفحتك وفي الصفحة الرئيسية باسمك. لا تشارك معلومات شخصية أو حساسة.</p>
             <button class="button button-primary" id="submitPost" type="submit">نشر المشاركة</button>
           </div>
           <p class="form-message" id="formMessage" role="status" aria-live="polite"></p>
@@ -163,8 +167,8 @@
       <div class="feed-col">
         <div class="section-heading feed-heading">
           <div>
-            <p class="eyebrow">آخر ما نُشر</p>
-            <h2>المشاركات</h2>
+            <p class="eyebrow" id="feedEyebrow">آخر ما نُشر</p>
+            <h2 id="feedTitle">المشاركات</h2>
           </div>
           <button class="button button-small button-outline" id="refreshButton" type="button">تحديث</button>
         </div>

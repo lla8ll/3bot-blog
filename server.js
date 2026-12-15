@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import { promisify } from 'node:util';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
@@ -21,7 +22,16 @@ const IMAGE_FORMATS = 'jpg,png,webp,gif';
 const VIDEO_FORMATS = 'mp4,webm';
 const MEDIA_FOLDER = '3bot-blog/posts';
 const SESSION_COOKIE = '3bot_admin';
+const USER_SESSION_COOKIE = '3bot_user';
 const SESSION_MAX_AGE_MS = 12 * 60 * 60 * 1000;
+const USER_SESSION_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+const scryptAsync = promisify(crypto.scrypt);
+const USERNAME_PATTERN = /^[a-z0-9_]{3,30}$/;
+const RESERVED_USERNAMES = new Set([
+  'admin', 'administrator', 'api', 'auth', 'login', 'register', 'logout',
+  'u', 'user', 'users', 'profile', 'account', 'settings', '3bot', 'blog',
+  'support', 'help', 'about', 'privacy', 'terms', 'health', 'root', 'system'
+]);
 const MAX_CONTENT_LENGTH = 100000;
 const JSON_BODY_LIMIT = '2mb';
 
@@ -146,14 +156,24 @@ function createPool() {
 const pool = createPool();
 
 async function initializeSchema() {
+  await pool.query(`CREATE TABLE IF NOT EXISTS users (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    username VARCHAR(30) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    display_name VARCHAR(60) NOT NULL,
+    password_hash VARCHAR(255) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE KEY uq_users_username (username)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
   await pool.query(`CREATE TABLE IF NOT EXISTS posts (
     id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    author_id BIGINT UNSIGNED NULL,
     post_type ENUM('text','image','video','poll') NOT NULL,
     content MEDIUMTEXT NOT NULL,
     media_url VARCHAR(512) NULL,
     is_hidden TINYINT(1) NOT NULL DEFAULT 0,
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
-    INDEX idx_posts_created_at (created_at)
+    INDEX idx_posts_created_at (created_at),
+    INDEX idx_posts_author_created (author_id, created_at)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
   await pool.query(`CREATE TABLE IF NOT EXISTS poll_options (
     id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
@@ -176,6 +196,7 @@ async function initializeSchema() {
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
   await ensureMediaPublicIdColumn();
   await ensureIsHiddenColumn();
+  await ensureAuthorIdColumn();
   await ensureContentColumnType();
 }
 
@@ -202,6 +223,19 @@ async function ensureIsHiddenColumn() {
   );
   if (Number(rows[0]?.count || 0) === 0) {
     await pool.query('ALTER TABLE posts ADD COLUMN is_hidden TINYINT(1) NOT NULL DEFAULT 0');
+  }
+}
+
+async function ensureAuthorIdColumn() {
+  const [rows] = await pool.query(
+    `SELECT COUNT(*) AS count
+     FROM information_schema.COLUMNS
+     WHERE TABLE_SCHEMA = DATABASE()
+       AND TABLE_NAME = 'posts'
+       AND COLUMN_NAME = 'author_id'`
+  );
+  if (Number(rows[0]?.count || 0) === 0) {
+    await pool.query('ALTER TABLE posts ADD COLUMN author_id BIGINT UNSIGNED NULL, ADD INDEX idx_posts_author_created (author_id, created_at)');
   }
 }
 
@@ -281,6 +315,53 @@ function isAdminEnabled() {
   return Boolean(process.env.ADMIN_PASSWORD && process.env.SESSION_SECRET);
 }
 
+function isUserAuthEnabled() {
+  return Boolean(process.env.SESSION_SECRET);
+}
+
+export function normalizeUsername(value) {
+  return String(value || '').trim().toLowerCase();
+}
+
+export function validateUsername(value) {
+  const username = normalizeUsername(value);
+  if (!USERNAME_PATTERN.test(username)) return null;
+  if (RESERVED_USERNAMES.has(username)) return null;
+  return username;
+}
+
+export async function hashPassword(password) {
+  const salt = crypto.randomBytes(16);
+  const derived = await scryptAsync(String(password), salt, 64);
+  return `scrypt$${salt.toString('base64url')}$${Buffer.from(derived).toString('base64url')}`;
+}
+
+export async function verifyPassword(password, stored) {
+  try {
+    const [scheme, saltPart, hashPart] = String(stored || '').split('$');
+    if (scheme !== 'scrypt' || !saltPart || !hashPart) return false;
+    const salt = Buffer.from(saltPart, 'base64url');
+    const expected = Buffer.from(hashPart, 'base64url');
+    if (!salt.length || expected.length !== 64) return false;
+    const derived = Buffer.from(await scryptAsync(String(password), salt, 64));
+    return crypto.timingSafeEqual(derived, expected);
+  } catch {
+    return false;
+  }
+}
+
+const DUMMY_PASSWORD_HASH = 'scrypt$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
+
+function publicUser(row) {
+  if (!row) return null;
+  return {
+    id: String(row.id),
+    username: row.username,
+    displayName: row.displayName ?? row.display_name,
+    createdAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : (row.createdAt ?? row.created_at ?? null)
+  };
+}
+
 function safeEqualString(provided, expected) {
   const a = Buffer.from(String(provided), 'utf8');
   const b = Buffer.from(String(expected), 'utf8');
@@ -309,7 +390,7 @@ function verifySession(token) {
     const expected = crypto.createHmac('sha256', process.env.SESSION_SECRET).update(body).digest('base64url');
     if (!safeEqualString(sig, expected)) return null;
     const payload = JSON.parse(Buffer.from(body, 'base64url').toString('utf8'));
-    if (!payload || payload.role !== 'admin' || typeof payload.exp !== 'number') return null;
+    if (!payload || !['admin', 'user'].includes(payload.role) || typeof payload.exp !== 'number') return null;
     if (payload.exp < Date.now()) return null;
     return payload;
   } catch {
@@ -336,9 +417,9 @@ function isHttpsRequest(req) {
   return Boolean(req.secure || String(req.get('x-forwarded-proto') || '').split(',')[0].trim() === 'https');
 }
 
-function cookieOptions(req, token, maxAgeSec) {
+function cookieOptions(req, token, maxAgeSec, cookieName = SESSION_COOKIE) {
   const parts = [
-    `${SESSION_COOKIE}=${token}`,
+    `${cookieName}=${token}`,
     'HttpOnly',
     'Path=/',
     'SameSite=Strict',
@@ -356,9 +437,35 @@ function clearSessionCookie(req, res) {
   res.setHeader('Set-Cookie', cookieOptions(req, '', 0));
 }
 
+function setUserSessionCookie(req, res, token) {
+  res.setHeader('Set-Cookie', cookieOptions(req, token, Math.floor(USER_SESSION_MAX_AGE_MS / 1000), USER_SESSION_COOKIE));
+}
+
+function clearUserSessionCookie(req, res) {
+  res.setHeader('Set-Cookie', cookieOptions(req, '', 0, USER_SESSION_COOKIE));
+}
+
 function readAdminSession(req) {
   if (!isAdminEnabled()) return null;
-  return verifySession(parseCookies(req)[SESSION_COOKIE]);
+  const payload = verifySession(parseCookies(req)[SESSION_COOKIE]);
+  return payload?.role === 'admin' ? payload : null;
+}
+
+function readUserSession(req) {
+  if (!isUserAuthEnabled()) return null;
+  const payload = verifySession(parseCookies(req)[USER_SESSION_COOKIE]);
+  if (payload?.role !== 'user' || !/^\d{1,20}$/.test(String(payload.sub || ''))) return null;
+  return payload;
+}
+
+async function loadCurrentUser(req) {
+  const session = readUserSession(req);
+  if (!session) return null;
+  const [rows] = await pool.execute(
+    'SELECT id, username, display_name AS displayName, created_at AS createdAt FROM users WHERE id = ?',
+    [String(session.sub)]
+  );
+  return rows.length ? publicUser(rows[0]) : null;
 }
 
 function requireAdmin(req, res, next) {
@@ -369,6 +476,24 @@ function requireAdmin(req, res, next) {
   if (!session) return res.status(401).json({ error: 'يجب تسجيل الدخول أولًا.' });
   req.adminSession = session;
   next();
+}
+
+async function requirePublisher(req, res, next) {
+  try {
+    if (readAdminSession(req)) {
+      req.publisher = { isAdmin: true, user: null, authorId: null };
+      return next();
+    }
+    if (!isUserAuthEnabled()) {
+      return res.status(503).json({ error: 'حسابات المستخدمين غير مفعّلة حاليًا.' });
+    }
+    const user = await loadCurrentUser(req);
+    if (!user) return res.status(401).json({ error: 'سجّل الدخول أولًا لتتمكن من النشر.' });
+    req.publisher = { isAdmin: false, user, authorId: user.id };
+    next();
+  } catch {
+    res.status(500).json({ error: 'تعذر التحقق من تسجيل الدخول الآن.' });
+  }
 }
 
 app.set('trust proxy', 1);
@@ -383,7 +508,8 @@ const skipDatabasePaths = new Set([
   '/api/admin/session',
   '/api/admin/status',
   '/api/admin/login',
-  '/api/admin/logout'
+  '/api/admin/logout',
+  '/api/auth/logout'
 ]);
 
 app.use((req, res, next) => {
@@ -424,6 +550,21 @@ const loginLimiter = rateLimit({
   skipSuccessfulRequests: true,
   message: { error: 'محاولات كثيرة لتسجيل الدخول. حاول مجددًا بعد 15 دقيقة.' }
 });
+const registerLimiter = rateLimit({
+  windowMs: 60 * 60 * 1000,
+  limit: 5,
+  standardHeaders: 'draft-8',
+  legacyHeaders: false,
+  message: { error: 'تم إنشاء حسابات كثيرة من هذا الاتصال. حاول مجددًا بعد ساعة.' }
+});
+const userLoginLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 10,
+  standardHeaders: 'draft-8',
+  legacyHeaders: false,
+  skipSuccessfulRequests: true,
+  message: { error: 'محاولات كثيرة لتسجيل الدخول. حاول مجددًا بعد 15 دقيقة.' }
+});
 app.use('/api/', apiLimiter);
 
 const mediaUpload = multer({
@@ -453,16 +594,32 @@ function mapPost(post, optionsByPost) {
     mediaUrl: post.mediaUrl || null,
     createdAt: post.createdAt instanceof Date ? post.createdAt.toISOString() : post.createdAt,
     isHidden: Boolean(Number(post.isHidden)),
+    author: post.authorUsername
+      ? { id: String(post.authorId), username: post.authorUsername, displayName: post.authorDisplayName }
+      : null,
     options: optionsByPost.get(String(post.id)) || []
   };
 }
 
-async function loadPostsWithOptions(limit, { includeHidden = false } = {}) {
-  const visibilitySql = includeHidden ? '' : 'WHERE is_hidden = 0';
+async function loadPostsWithOptions(limit, { includeHidden = false, authorId = null } = {}) {
+  const conditions = [];
+  const params = [];
+  if (!includeHidden) conditions.push('p.is_hidden = 0');
+  if (authorId != null) {
+    conditions.push('p.author_id = ?');
+    params.push(String(authorId));
+  }
+  const whereSql = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
   const [posts] = await pool.query(
-    `SELECT id, post_type AS type, content, media_url AS mediaUrl, created_at AS createdAt, is_hidden AS isHidden
-     FROM posts ${visibilitySql} ORDER BY created_at DESC, id DESC LIMIT ?`,
-    [limit]
+    `SELECT p.id, p.post_type AS type, p.content, p.media_url AS mediaUrl,
+            p.created_at AS createdAt, p.is_hidden AS isHidden,
+            p.author_id AS authorId, u.username AS authorUsername,
+            u.display_name AS authorDisplayName
+     FROM posts p
+     LEFT JOIN users u ON u.id = p.author_id
+     ${whereSql}
+     ORDER BY p.created_at DESC, p.id DESC LIMIT ?`,
+    [...params, limit]
   );
   if (!posts.length) return [];
   const ids = posts.map((post) => post.id);
@@ -479,6 +636,118 @@ async function loadPostsWithOptions(limit, { includeHidden = false } = {}) {
   }
   return posts.map((post) => mapPost(post, optionsByPost));
 }
+
+app.post('/api/auth/register', registerLimiter, async (req, res) => {
+  if (!isUserAuthEnabled()) {
+    return res.status(503).json({ error: 'إنشاء الحسابات غير مفعّل حاليًا.' });
+  }
+  const username = validateUsername(req.body?.username);
+  const displayName = String(req.body?.displayName || '').trim().replace(/\s+/g, ' ');
+  const password = String(req.body?.password || '');
+  if (!username) {
+    return res.status(400).json({ error: 'اسم المستخدم يجب أن يكون 3 إلى 30 حرفًا إنجليزيًا صغيرًا أو رقمًا أو شرطة سفلية، وألا يكون اسمًا محجوزًا.' });
+  }
+  if (!displayName || [...displayName].length > 60) {
+    return res.status(400).json({ error: 'اكتب اسمًا ظاهرًا لا يتجاوز 60 حرفًا.' });
+  }
+  if (password.length < 8 || password.length > 128) {
+    return res.status(400).json({ error: 'كلمة المرور يجب أن تكون بين 8 و128 حرفًا.' });
+  }
+  try {
+    const passwordHash = await hashPassword(password);
+    const [result] = await pool.execute(
+      'INSERT INTO users (username, display_name, password_hash) VALUES (?, ?, ?)',
+      [username, displayName, passwordHash]
+    );
+    const user = { id: String(result.insertId), username, displayName };
+    const token = signSession({ role: 'user', sub: user.id, exp: Date.now() + USER_SESSION_MAX_AGE_MS });
+    setUserSessionCookie(req, res, token);
+    res.status(201).json({ user });
+  } catch (error) {
+    if (error?.code === 'ER_DUP_ENTRY') {
+      return res.status(409).json({ error: 'اسم المستخدم مستخدم من قبل. اختر اسمًا آخر.' });
+    }
+    res.status(500).json({ error: 'تعذر إنشاء الحساب الآن. حاول مجددًا.' });
+  }
+});
+
+app.post('/api/auth/login', userLoginLimiter, async (req, res) => {
+  if (!isUserAuthEnabled()) {
+    return res.status(503).json({ error: 'تسجيل الدخول غير مفعّل حاليًا.' });
+  }
+  const username = normalizeUsername(req.body?.username);
+  const password = String(req.body?.password || '');
+  if (!USERNAME_PATTERN.test(username) || !password || password.length > 128) {
+    return res.status(401).json({ error: 'اسم المستخدم أو كلمة المرور غير صحيحة.' });
+  }
+  try {
+    const [rows] = await pool.execute(
+      'SELECT id, username, display_name AS displayName, password_hash AS passwordHash, created_at AS createdAt FROM users WHERE username = ?',
+      [username]
+    );
+    const row = rows[0] || null;
+    const passwordOk = await verifyPassword(password, row?.passwordHash || DUMMY_PASSWORD_HASH);
+    if (!row || !passwordOk) {
+      return res.status(401).json({ error: 'اسم المستخدم أو كلمة المرور غير صحيحة.' });
+    }
+    const user = publicUser(row);
+    const token = signSession({ role: 'user', sub: user.id, exp: Date.now() + USER_SESSION_MAX_AGE_MS });
+    setUserSessionCookie(req, res, token);
+    res.json({ user });
+  } catch {
+    res.status(500).json({ error: 'تعذر تسجيل الدخول الآن. حاول مجددًا.' });
+  }
+});
+
+app.post('/api/auth/logout', (req, res) => {
+  clearUserSessionCookie(req, res);
+  res.json({ ok: true });
+});
+
+app.get('/api/auth/me', async (req, res) => {
+  try {
+    const user = isUserAuthEnabled() ? await loadCurrentUser(req) : null;
+    res.json({ user, admin: Boolean(readAdminSession(req)), accountsEnabled: isUserAuthEnabled() });
+  } catch {
+    res.status(500).json({ error: 'تعذر التحقق من تسجيل الدخول الآن.' });
+  }
+});
+
+app.get('/api/users/:username', async (req, res) => {
+  const username = normalizeUsername(req.params.username);
+  if (!USERNAME_PATTERN.test(username)) {
+    return res.status(404).json({ error: 'هذا المستخدم غير موجود.' });
+  }
+  try {
+    const [rows] = await pool.execute(
+      'SELECT id, username, display_name AS displayName, created_at AS createdAt FROM users WHERE username = ?',
+      [username]
+    );
+    if (!rows.length) return res.status(404).json({ error: 'هذا المستخدم غير موجود.' });
+    const profile = publicUser(rows[0]);
+    const currentUser = isUserAuthEnabled() ? await loadCurrentUser(req) : null;
+    const isOwner = Boolean(currentUser && currentUser.id === profile.id);
+    const isAdmin = Boolean(readAdminSession(req));
+    const posts = await loadPostsWithOptions(100, {
+      authorId: profile.id,
+      includeHidden: isOwner || isAdmin
+    });
+    const [[countRow]] = await pool.execute(
+      'SELECT COUNT(*) AS count FROM posts WHERE author_id = ? AND is_hidden = 0',
+      [profile.id]
+    );
+    res.json({
+      user: profile,
+      posts,
+      postCount: Number(countRow?.count || 0),
+      isOwner,
+      viewer: currentUser,
+      admin: isAdmin
+    });
+  } catch {
+    res.status(500).json({ error: 'تعذر تحميل صفحة المستخدم الآن.' });
+  }
+});
 
 app.get('/api/posts', async (_req, res) => {
   try {
@@ -535,7 +804,7 @@ async function destroyCloudinaryAsset(publicId, postType) {
   }
 }
 
-app.post('/api/uploads/sign', uploadSignLimiter, requireAdmin, (req, res) => {
+app.post('/api/uploads/sign', uploadSignLimiter, requirePublisher, (req, res) => {
   if (!isCloudinaryConfigured()) {
     return res.status(503).json({ error: 'رفع الوسائط غير متاح حاليًا لأن خدمة التخزين غير مُعدّة.' });
   }
@@ -579,7 +848,7 @@ app.post('/api/uploads/sign', uploadSignLimiter, requireAdmin, (req, res) => {
   });
 });
 
-app.post('/api/posts', createPostLimiter, requireAdmin, parseMultipartPost, async (req, res) => {
+app.post('/api/posts', createPostLimiter, requirePublisher, parseMultipartPost, async (req, res) => {
   const type = String(req.body?.type || '');
   const content = String(req.body?.content || '').trim();
   if (!postTypes.has(type)) return res.status(400).json({ error: 'نوع المشاركة غير صالح.' });
@@ -628,8 +897,8 @@ app.post('/api/posts', createPostLimiter, requireAdmin, parseMultipartPost, asyn
     connection = await pool.getConnection();
     await connection.beginTransaction();
     const [result] = await connection.execute(
-      'INSERT INTO posts (post_type, content, media_url, media_public_id) VALUES (?, ?, ?, ?)',
-      [type, content, mediaUrl, mediaPublicId]
+      'INSERT INTO posts (author_id, post_type, content, media_url, media_public_id) VALUES (?, ?, ?, ?, ?)',
+      [req.publisher?.authorId || null, type, content, mediaUrl, mediaPublicId]
     );
     const postId = result.insertId;
     if (type === 'poll') {
@@ -669,6 +938,45 @@ app.post('/api/posts/:id/vote', async (req, res) => {
     if (connection) await connection.rollback().catch(() => {});
     if (error?.code === 'ER_DUP_ENTRY') return res.status(409).json({ error: 'تم تسجيل تصويتك لهذا الاستطلاع مسبقًا من هذا المتصفح.' });
     res.status(500).json({ error: 'تعذر تسجيل التصويت الآن.' });
+  } finally {
+    connection?.release();
+  }
+});
+
+app.delete('/api/posts/:id', async (req, res) => {
+  const postId = String(req.params.id);
+  if (!/^\d{1,20}$/.test(postId)) return res.status(400).json({ error: 'معرّف المنشور غير صالح.' });
+  let connection;
+  try {
+    const isAdmin = Boolean(readAdminSession(req));
+    const currentUser = !isAdmin && isUserAuthEnabled() ? await loadCurrentUser(req) : null;
+    if (!isAdmin && !currentUser) {
+      return res.status(401).json({ error: 'سجّل الدخول أولًا.' });
+    }
+    connection = await pool.getConnection();
+    await connection.beginTransaction();
+    const [rows] = await connection.execute(
+      'SELECT id, author_id, post_type, media_public_id FROM posts WHERE id = ? FOR UPDATE',
+      [postId]
+    );
+    if (!rows.length) {
+      await connection.rollback();
+      return res.status(404).json({ error: 'المنشور غير موجود.' });
+    }
+    const post = rows[0];
+    if (!isAdmin && String(post.author_id || '') !== currentUser.id) {
+      await connection.rollback();
+      return res.status(403).json({ error: 'يمكنك حذف منشوراتك فقط.' });
+    }
+    await connection.execute('DELETE FROM posts WHERE id = ?', [postId]);
+    await connection.commit();
+    connection.release();
+    connection = null;
+    await destroyCloudinaryAsset(post.media_public_id, post.post_type);
+    res.json({ ok: true });
+  } catch {
+    if (connection) await connection.rollback().catch(() => {});
+    res.status(500).json({ error: 'تعذر حذف المنشور الآن.' });
   } finally {
     connection?.release();
   }
@@ -754,6 +1062,16 @@ app.delete('/api/admin/posts/:id', requireAdmin, async (req, res) => {
   } finally {
     connection?.release();
   }
+});
+
+app.get(['/login', '/register'], (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.sendFile(path.join(publicDir, 'auth.html'));
+});
+
+app.get('/u/:username', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-cache');
+  res.sendFile(path.join(publicDir, 'index.html'));
 });
 
 app.get('/admin', (_req, res) => {

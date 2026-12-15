@@ -13,6 +13,13 @@ const MAX_CONTENT_LENGTH = 100000;
 const FEED_PREVIEW_CHARS = 480;
 const FEED_PREVIEW_LINES = 8;
 
+const profileMatch = location.pathname.match(/^\/u\/([^/]+)\/?$/);
+const profileUsername = profileMatch ? decodeURIComponent(profileMatch[1]).toLowerCase() : null;
+let currentUser = null;
+let isAdmin = false;
+let profileUser = null;
+let isProfileOwner = false;
+
 const MAX_MEDIA_BYTES = 25 * 1024 * 1024;
 const IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
 const VIDEO_TYPES = new Set(['video/mp4', 'video/webm']);
@@ -158,14 +165,62 @@ function renderPostContent(content) {
   return wrap;
 }
 
+function renderAuthor(post) {
+  const author = post.author;
+  const wrap = make('div', 'post-author');
+  const avatar = make('span', 'author-avatar', author ? (author.displayName || author.username || '?').trim().charAt(0) : '3');
+  avatar.setAttribute('aria-hidden', 'true');
+  const copy = make('span', 'author-copy');
+  if (author) {
+    const name = make('a', 'author-name', author.displayName || author.username);
+    name.href = `/u/${encodeURIComponent(author.username)}`;
+    copy.append(name, make('span', 'author-username', `@${author.username}`));
+  } else {
+    copy.append(make('span', 'author-name', 'مدونة 3bot'), make('span', 'author-username', 'صاحب المدونة'));
+  }
+  wrap.append(avatar, copy);
+  return wrap;
+}
+
+async function deleteOwnPost(post, button) {
+  if (!window.confirm('حذف هذا المنشور نهائيًا؟')) return;
+  button.disabled = true;
+  try {
+    const response = await fetch(`/api/posts/${encodeURIComponent(post.id)}`, {
+      method: 'DELETE',
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json' }
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || 'تعذر حذف المنشور.');
+    showToast('تم حذف المنشور.', 'success');
+    await loadPosts();
+  } catch (error) {
+    button.disabled = false;
+    showToast(error.message || 'تعذر حذف المنشور.', 'error');
+  }
+}
+
 function renderPost(post) {
   const card = make('article', 'post-card');
   card.dataset.type = post.type || '';
+  card.append(renderAuthor(post));
   const meta = make('div', 'post-meta');
   const kind = {text:'منشور نصي',image:'صورة',video:'فيديو',poll:'استطلاع رأي'}[post.type] || 'مشاركة';
-  meta.append(make('span', 'post-kind', kind));
+  const metaStart = make('span', 'post-meta-start');
+  metaStart.append(make('span', 'post-kind', kind));
+  if (post.isHidden) metaStart.append(make('span', 'hidden-badge', 'مخفي عن الزوّار'));
+  meta.append(metaStart);
   const date = new Date(post.createdAt);
-  meta.append(make('time', '', Number.isNaN(date.valueOf()) ? '' : new Intl.DateTimeFormat('ar', {dateStyle:'medium', timeStyle:'short'}).format(date)));
+  const metaEnd = make('span', 'post-meta-end');
+  metaEnd.append(make('time', '', Number.isNaN(date.valueOf()) ? '' : new Intl.DateTimeFormat('ar', {dateStyle:'medium', timeStyle:'short'}).format(date)));
+  if (currentUser && post.author && String(post.author.id) === String(currentUser.id)) {
+    const deleteButton = make('button', 'delete-post-button', 'حذف');
+    deleteButton.type = 'button';
+    deleteButton.addEventListener('click', () => deleteOwnPost(post, deleteButton));
+    metaEnd.append(deleteButton);
+  }
+  meta.append(metaEnd);
   card.append(meta);
   if (post.content) card.append(renderPostContent(post.content));
   if (post.type === 'image' && post.mediaUrl) {
@@ -211,14 +266,58 @@ function renderPoll(card, post) {
   card.append(list, make('p', 'vote-hint', voted ? 'تم تسجيل تصويتك من هذا المتصفح.' : 'يمكن التصويت مرة واحدة من هذا المتصفح.'));
 }
 
+function applyProfileHeader(data) {
+  profileUser = data.user;
+  isProfileOwner = Boolean(data.isOwner);
+  document.title = `${profileUser.displayName} (@${profileUser.username}) — مدونة 3bot`;
+  const eyebrow = document.querySelector('#heroEyebrow');
+  if (eyebrow) eyebrow.textContent = isProfileOwner ? 'صفحتك الخاصة' : 'صفحة شخصية';
+  const title = document.querySelector('#heroTitle');
+  if (title) title.textContent = profileUser.displayName;
+  const joined = profileUser.createdAt ? new Date(profileUser.createdAt) : null;
+  const joinedText = joined && !Number.isNaN(joined.valueOf())
+    ? ` · عضو منذ ${new Intl.DateTimeFormat('ar', {dateStyle:'medium'}).format(joined)}`
+    : '';
+  const intro = document.querySelector('#heroIntro');
+  if (intro) intro.textContent = `@${profileUser.username} · ${data.postCount} منشور عام${joinedText}`;
+  const features = document.querySelector('#features');
+  if (features) features.hidden = true;
+  const feedEyebrow = document.querySelector('#feedEyebrow');
+  if (feedEyebrow) feedEyebrow.textContent = 'المنشورات العامة';
+  const feedTitle = document.querySelector('#feedTitle');
+  if (feedTitle) feedTitle.textContent = isProfileOwner ? 'منشوراتك' : `منشورات ${profileUser.displayName}`;
+  const composerTitle = document.querySelector('#composerTitle');
+  if (composerTitle) composerTitle.textContent = 'اكتب في صفحتك';
+  syncPublisherVisibility();
+}
+
 async function loadPosts() {
   feed.replaceChildren(make('p', 'loading-state', 'جارٍ تحميل المشاركات...'));
   try {
-    const response = await fetch('/api/posts', {headers:{'Accept':'application/json'}});
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.error || 'تعذر تحميل المشاركات.');
+    const url = profileUsername ? `/api/users/${encodeURIComponent(profileUsername)}` : '/api/posts';
+    const response = await fetch(url, {headers:{'Accept':'application/json'}, credentials:'same-origin'});
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) {
+      if (profileUsername && response.status === 404) {
+        document.title = 'المستخدم غير موجود — مدونة 3bot';
+        const title = document.querySelector('#heroTitle');
+        if (title) title.textContent = 'هذا المستخدم غير موجود';
+        const intro = document.querySelector('#heroIntro');
+        if (intro) intro.textContent = 'تأكد من اسم المستخدم، أو ارجع إلى الصفحة الرئيسية.';
+        const features = document.querySelector('#features');
+        if (features) features.hidden = true;
+      }
+      throw new Error(data.error || 'تعذر تحميل المشاركات.');
+    }
+    if (profileUsername) applyProfileHeader(data);
     feed.replaceChildren();
-    if (!data.posts.length) { feed.append(make('p', 'empty-state', 'لا توجد مشاركات حتى الآن.')); return; }
+    if (!data.posts.length) {
+      const emptyText = profileUsername
+        ? (isProfileOwner ? 'لا توجد منشورات في صفحتك بعد. اكتب أول منشور لك.' : 'لا توجد منشورات عامة في هذه الصفحة بعد.')
+        : 'لا توجد مشاركات حتى الآن.';
+      feed.append(make('p', 'empty-state', emptyText));
+      return;
+    }
     for (const post of data.posts) feed.append(renderPost(post));
   } catch (error) {
     feed.replaceChildren(make('p', 'empty-state', error.message || 'تعذر الاتصال بالموقع. حاول التحديث.'));
@@ -271,30 +370,73 @@ form.addEventListener('submit', async (event) => {
   }
 });
 
-async function refreshPublisherMode() {
-  let isAdmin = false;
+function canPublishHere() {
+  return profileUsername ? isProfileOwner : Boolean(currentUser || isAdmin);
+}
+
+function syncPublisherVisibility() {
+  const canPublish = canPublishHere();
+  document.body.classList.toggle('is-publisher', canPublish);
+  document.querySelector('#contentArea')?.classList.toggle('has-composer', canPublish);
+  for (const el of document.querySelectorAll('[data-publisher-only]')) {
+    el.hidden = el.id === 'heroComposeButton' ? !(canPublish && !profileUsername) : !canPublish;
+  }
+  if (canPublish) syncComposer();
+}
+
+function renderAccountActions() {
+  const host = document.querySelector('#accountActions');
+  if (!host) return;
+  host.replaceChildren();
+  if (currentUser) {
+    const mine = make('a', 'button button-small button-outline', 'صفحتي');
+    mine.href = `/u/${encodeURIComponent(currentUser.username)}`;
+    const logout = make('button', 'button button-small button-outline', 'تسجيل الخروج');
+    logout.type = 'button';
+    logout.addEventListener('click', async () => {
+      logout.disabled = true;
+      try {
+        await fetch('/api/auth/logout', { method: 'POST', credentials: 'same-origin' });
+      } finally {
+        location.href = '/';
+      }
+    });
+    host.append(mine, logout);
+    return;
+  }
+  if (isAdmin) {
+    const admin = make('a', 'button button-small button-outline', 'لوحة الإدارة');
+    admin.href = '/admin';
+    host.append(admin);
+    return;
+  }
+  const login = make('a', 'button button-small button-outline', 'تسجيل الدخول');
+  login.href = '/login';
+  const register = make('a', 'button button-small button-primary', 'إنشاء حساب');
+  register.href = '/register';
+  host.append(login, register);
+}
+
+async function init() {
   try {
-    const response = await fetch('/api/admin/session', {
+    const response = await fetch('/api/auth/me', {
       headers: { Accept: 'application/json' },
       credentials: 'same-origin'
     });
     const data = await response.json().catch(() => ({}));
+    currentUser = data.user || null;
     isAdmin = Boolean(data.admin);
   } catch {
+    currentUser = null;
     isAdmin = false;
   }
-  document.body.classList.toggle('is-publisher', isAdmin);
-  document.querySelector('#contentArea')?.classList.toggle('has-composer', isAdmin);
-  for (const el of document.querySelectorAll('[data-publisher-only]')) {
-    el.hidden = !isAdmin;
-  }
-  return isAdmin;
-}
-
-refreshPublisherMode().then((isAdmin) => {
-  if (isAdmin) syncComposer();
-  loadPosts();
-  if (isAdmin && location.hash === '#composer') {
+  renderAccountActions();
+  syncPublisherVisibility();
+  await loadPosts();
+  syncPublisherVisibility();
+  if (canPublishHere() && location.hash === '#composer') {
     document.getElementById('composer')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   }
-});
+}
+
+init();
