@@ -63,8 +63,16 @@
   <main id="home">
     <section class="hero" aria-labelledby="heroTitle">
       <div class="hero-copy">
-        <p class="eyebrow" id="heroEyebrow"><span class="eyebrow-dot"></span> مساحة أفكارك ومشاركاتك</p>
-        <h1 id="heroTitle">مرحباً بك في <span class="hero-name">مدونة 3bot</span></h1>
+        <div class="profile-head" id="profileHead" hidden>
+          <div class="profile-avatar" id="profileAvatar" aria-hidden="true"></div>
+          <div class="profile-head-copy">
+            <p class="eyebrow" id="heroEyebrow"><span class="eyebrow-dot"></span> مساحة أفكارك ومشاركاتك</p>
+            <h1 id="heroTitle">مرحباً بك في <span class="hero-name">مدونة 3bot</span></h1>
+          </div>
+        </div>
+        <p class="eyebrow" id="heroEyebrowHome"><span class="eyebrow-dot"></span> مساحة أفكارك ومشاركاتك</p>
+        <h1 id="heroTitleHome">مرحباً بك في <span class="hero-name">مدونة 3bot</span></h1>
+        <p class="profile-bio" id="profileBio" hidden></p>
         <p class="intro" id="heroIntro">مدونة تقنية حيّة لمشاركة الأفكار والصور والفيديوهات واستطلاعات الرأي. أنشئ حسابك، واحصل على صفحتك الخاصة، وانشر باسمك — والقراءة متاحة للزوّار.</p>
 
         <div class="features" id="features" aria-label="مزايا المنصة">
@@ -101,6 +109,7 @@
         </div>
 
         <a class="button button-primary" id="heroComposeButton" href="#composer" data-publisher-only hidden>ابدأ المشاركة <span aria-hidden="true">↓</span></a>
+        <a class="button button-outline" id="editProfileButton" href="/settings" hidden>تعديل صفحتي</a>
       </div>
 
       <div class="hero-visual" aria-hidden="true">

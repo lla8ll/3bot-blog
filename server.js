@@ -160,7 +160,11 @@ async function initializeSchema() {
     id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
     username VARCHAR(30) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
     display_name VARCHAR(60) NOT NULL,
+    bio VARCHAR(300) NULL,
+    avatar_url VARCHAR(512) NULL,
+    avatar_public_id VARCHAR(255) NULL,
     password_hash VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+    recovery_code_hash VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL,
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     UNIQUE KEY uq_users_username (username)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
@@ -197,6 +201,7 @@ async function initializeSchema() {
   await ensureMediaPublicIdColumn();
   await ensureIsHiddenColumn();
   await ensureAuthorIdColumn();
+  await ensureUserProfileColumns();
   await ensureContentColumnType();
 }
 
@@ -247,6 +252,28 @@ async function ensureAuthorIdColumn() {
   );
   if (Number(indexRows[0]?.count || 0) === 0) {
     await pool.query('ALTER TABLE posts ADD INDEX idx_posts_author_created (author_id, created_at)');
+  }
+}
+
+async function ensureUserProfileColumns() {
+  const columns = [
+    ['bio', 'VARCHAR(300) NULL'],
+    ['avatar_url', 'VARCHAR(512) NULL'],
+    ['avatar_public_id', 'VARCHAR(255) NULL'],
+    ['recovery_code_hash', 'VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL']
+  ];
+  for (const [name, definition] of columns) {
+    const [rows] = await pool.query(
+      `SELECT COUNT(*) AS count
+       FROM information_schema.COLUMNS
+       WHERE TABLE_SCHEMA = DATABASE()
+         AND TABLE_NAME = 'users'
+         AND COLUMN_NAME = ?`,
+      [name]
+    );
+    if (Number(rows[0]?.count || 0) === 0) {
+      await pool.query(`ALTER TABLE users ADD COLUMN ${name} ${definition}`);
+    }
   }
 }
 
@@ -361,6 +388,18 @@ export async function verifyPassword(password, stored) {
   }
 }
 
+const RECOVERY_CODE_ALPHABET = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+
+export function generateRecoveryCode() {
+  const bytes = crypto.randomBytes(16);
+  const chars = [...bytes].map((byte) => RECOVERY_CODE_ALPHABET[byte % RECOVERY_CODE_ALPHABET.length]);
+  return [0, 4, 8, 12].map((start) => chars.slice(start, start + 4).join('')).join('-');
+}
+
+export function normalizeRecoveryCode(value) {
+  return String(value || '').toUpperCase().replace(/[^A-Z0-9]/g, '');
+}
+
 const DUMMY_PASSWORD_HASH = 'scrypt$AAAAAAAAAAAAAAAAAAAAAA$AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA';
 
 function publicUser(row) {
@@ -369,6 +408,8 @@ function publicUser(row) {
     id: String(row.id),
     username: row.username,
     displayName: row.displayName ?? row.display_name,
+    bio: row.bio || '',
+    avatarUrl: row.avatarUrl ?? row.avatar_url ?? null,
     createdAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : (row.createdAt ?? row.created_at ?? null)
   };
 }
@@ -473,7 +514,7 @@ async function loadCurrentUser(req) {
   const session = readUserSession(req);
   if (!session) return null;
   const [rows] = await pool.execute(
-    'SELECT id, username, display_name AS displayName, created_at AS createdAt FROM users WHERE id = ?',
+    'SELECT id, username, display_name AS displayName, bio, avatar_url AS avatarUrl, created_at AS createdAt FROM users WHERE id = ?',
     [String(session.sub)]
   );
   return rows.length ? publicUser(rows[0]) : null;
@@ -501,6 +542,20 @@ async function requirePublisher(req, res, next) {
     const user = await loadCurrentUser(req);
     if (!user) return res.status(401).json({ error: 'سجّل الدخول أولًا لتتمكن من النشر.' });
     req.publisher = { isAdmin: false, user, authorId: user.id };
+    next();
+  } catch {
+    res.status(500).json({ error: 'تعذر التحقق من تسجيل الدخول الآن.' });
+  }
+}
+
+async function requireUser(req, res, next) {
+  try {
+    if (!isUserAuthEnabled()) {
+      return res.status(503).json({ error: 'حسابات المستخدمين غير مفعّلة حاليًا.' });
+    }
+    const user = await loadCurrentUser(req);
+    if (!user) return res.status(401).json({ error: 'سجّل الدخول أولًا.' });
+    req.currentUser = user;
     next();
   } catch {
     res.status(500).json({ error: 'تعذر التحقق من تسجيل الدخول الآن.' });
@@ -577,6 +632,14 @@ const userLoginLimiter = rateLimit({
   skipSuccessfulRequests: true,
   message: { error: 'محاولات كثيرة لتسجيل الدخول. حاول مجددًا بعد 15 دقيقة.' }
 });
+const recoverLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 5,
+  standardHeaders: 'draft-8',
+  legacyHeaders: false,
+  skipSuccessfulRequests: true,
+  message: { error: 'محاولات استعادة كثيرة. حاول مجددًا بعد 15 دقيقة.' }
+});
 app.use('/api/', apiLimiter);
 
 const mediaUpload = multer({
@@ -607,7 +670,7 @@ function mapPost(post, optionsByPost) {
     createdAt: post.createdAt instanceof Date ? post.createdAt.toISOString() : post.createdAt,
     isHidden: Boolean(Number(post.isHidden)),
     author: post.authorUsername
-      ? { id: String(post.authorId), username: post.authorUsername, displayName: post.authorDisplayName }
+      ? { id: String(post.authorId), username: post.authorUsername, displayName: post.authorDisplayName, avatarUrl: post.authorAvatarUrl || null }
       : null,
     options: optionsByPost.get(String(post.id)) || []
   };
@@ -626,7 +689,7 @@ async function loadPostsWithOptions(limit, { includeHidden = false, authorId = n
     `SELECT p.id, p.post_type AS type, p.content, p.media_url AS mediaUrl,
             p.created_at AS createdAt, p.is_hidden AS isHidden,
             p.author_id AS authorId, u.username AS authorUsername,
-            u.display_name AS authorDisplayName
+            u.display_name AS authorDisplayName, u.avatar_url AS authorAvatarUrl
      FROM posts p
      LEFT JOIN users u ON u.id = p.author_id
      ${whereSql}
@@ -667,14 +730,16 @@ app.post('/api/auth/register', registerLimiter, async (req, res) => {
   }
   try {
     const passwordHash = await hashPassword(password);
+    const recoveryCode = generateRecoveryCode();
+    const recoveryCodeHash = await hashPassword(normalizeRecoveryCode(recoveryCode));
     const [result] = await pool.execute(
-      'INSERT INTO users (username, display_name, password_hash) VALUES (?, ?, ?)',
-      [username, displayName, passwordHash]
+      'INSERT INTO users (username, display_name, password_hash, recovery_code_hash) VALUES (?, ?, ?, ?)',
+      [username, displayName, passwordHash, recoveryCodeHash]
     );
-    const user = { id: String(result.insertId), username, displayName };
+    const user = { id: String(result.insertId), username, displayName, bio: '', avatarUrl: null };
     const token = signSession({ role: 'user', sub: user.id, exp: Date.now() + USER_SESSION_MAX_AGE_MS });
     setUserSessionCookie(req, res, token);
-    res.status(201).json({ user });
+    res.status(201).json({ user, recoveryCode });
   } catch (error) {
     if (error?.code === 'ER_DUP_ENTRY') {
       return res.status(409).json({ error: 'اسم المستخدم مستخدم من قبل. اختر اسمًا آخر.' });
@@ -725,6 +790,141 @@ app.get('/api/auth/me', async (req, res) => {
   }
 });
 
+app.post('/api/auth/recover', recoverLimiter, async (req, res) => {
+  if (!isUserAuthEnabled()) {
+    return res.status(503).json({ error: 'استعادة الحساب غير مفعّلة حاليًا.' });
+  }
+  const username = normalizeUsername(req.body?.username);
+  const recoveryCode = normalizeRecoveryCode(req.body?.recoveryCode);
+  const newPassword = String(req.body?.newPassword || '');
+  if (!USERNAME_PATTERN.test(username) || recoveryCode.length !== 16) {
+    return res.status(401).json({ error: 'اسم المستخدم أو رمز الاستعادة غير صحيح.' });
+  }
+  if (newPassword.length < 8 || newPassword.length > 128) {
+    return res.status(400).json({ error: 'كلمة المرور الجديدة يجب أن تكون بين 8 و128 حرفًا.' });
+  }
+  try {
+    const [rows] = await pool.execute(
+      'SELECT id, username, display_name AS displayName, bio, avatar_url AS avatarUrl, recovery_code_hash AS recoveryCodeHash, created_at AS createdAt FROM users WHERE username = ?',
+      [username]
+    );
+    const row = rows[0] || null;
+    const codeOk = await verifyPassword(recoveryCode, row?.recoveryCodeHash || DUMMY_PASSWORD_HASH);
+    if (!row || !row.recoveryCodeHash || !codeOk) {
+      return res.status(401).json({ error: 'اسم المستخدم أو رمز الاستعادة غير صحيح.' });
+    }
+    const passwordHash = await hashPassword(newPassword);
+    const newRecoveryCode = generateRecoveryCode();
+    const recoveryCodeHash = await hashPassword(normalizeRecoveryCode(newRecoveryCode));
+    await pool.execute(
+      'UPDATE users SET password_hash = ?, recovery_code_hash = ? WHERE id = ?',
+      [passwordHash, recoveryCodeHash, String(row.id)]
+    );
+    const user = publicUser(row);
+    const token = signSession({ role: 'user', sub: user.id, exp: Date.now() + USER_SESSION_MAX_AGE_MS });
+    setUserSessionCookie(req, res, token);
+    res.json({ user, recoveryCode: newRecoveryCode });
+  } catch {
+    res.status(500).json({ error: 'تعذرت استعادة الحساب الآن. حاول مجددًا.' });
+  }
+});
+
+app.post('/api/auth/password', requireUser, async (req, res) => {
+  const currentPassword = String(req.body?.currentPassword || '');
+  const newPassword = String(req.body?.newPassword || '');
+  if (newPassword.length < 8 || newPassword.length > 128) {
+    return res.status(400).json({ error: 'كلمة المرور الجديدة يجب أن تكون بين 8 و128 حرفًا.' });
+  }
+  try {
+    const [rows] = await pool.execute(
+      'SELECT password_hash AS passwordHash FROM users WHERE id = ?',
+      [req.currentUser.id]
+    );
+    const passwordOk = rows.length && await verifyPassword(currentPassword, rows[0].passwordHash);
+    if (!passwordOk) return res.status(401).json({ error: 'كلمة المرور الحالية غير صحيحة.' });
+    await pool.execute(
+      'UPDATE users SET password_hash = ? WHERE id = ?',
+      [await hashPassword(newPassword), req.currentUser.id]
+    );
+    res.json({ ok: true });
+  } catch {
+    res.status(500).json({ error: 'تعذر تغيير كلمة المرور الآن.' });
+  }
+});
+
+app.post('/api/auth/recovery-code', requireUser, async (req, res) => {
+  const password = String(req.body?.password || '');
+  try {
+    const [rows] = await pool.execute(
+      'SELECT password_hash AS passwordHash FROM users WHERE id = ?',
+      [req.currentUser.id]
+    );
+    const passwordOk = rows.length && await verifyPassword(password, rows[0].passwordHash);
+    if (!passwordOk) return res.status(401).json({ error: 'كلمة المرور غير صحيحة.' });
+    const recoveryCode = generateRecoveryCode();
+    await pool.execute(
+      'UPDATE users SET recovery_code_hash = ? WHERE id = ?',
+      [await hashPassword(normalizeRecoveryCode(recoveryCode)), req.currentUser.id]
+    );
+    res.json({ recoveryCode });
+  } catch {
+    res.status(500).json({ error: 'تعذر إنشاء رمز استعادة جديد الآن.' });
+  }
+});
+
+app.patch('/api/auth/profile', requireUser, async (req, res) => {
+  const displayName = String(req.body?.displayName ?? req.currentUser.displayName).trim().replace(/\s+/g, ' ');
+  const bio = String(req.body?.bio ?? req.currentUser.bio ?? '').trim();
+  if (!displayName || [...displayName].length > 60) {
+    return res.status(400).json({ error: 'اكتب اسمًا ظاهرًا لا يتجاوز 60 حرفًا.' });
+  }
+  if ([...bio].length > 300) {
+    return res.status(400).json({ error: 'النبذة يجب ألا تتجاوز 300 حرف.' });
+  }
+  const hasAvatarField = Object.prototype.hasOwnProperty.call(req.body || {}, 'avatarUrl');
+  let avatarUrl;
+  let avatarPublicId;
+  if (hasAvatarField) {
+    if (req.body.avatarUrl === null) {
+      avatarUrl = null;
+      avatarPublicId = null;
+    } else {
+      avatarUrl = String(req.body.avatarUrl || '').trim();
+      avatarPublicId = String(req.body.avatarPublicId || '').trim();
+      if (!isCloudinaryConfigured() || !isOwnedCloudinaryAsset(avatarUrl, avatarPublicId, 'image')) {
+        return res.status(400).json({ error: 'رابط الصورة الشخصية غير صالح أو لا ينتمي إلى حساب التخزين.' });
+      }
+    }
+  }
+  try {
+    const [rows] = await pool.execute(
+      'SELECT avatar_url AS avatarUrl, avatar_public_id AS avatarPublicId FROM users WHERE id = ?',
+      [req.currentUser.id]
+    );
+    const previous = rows[0] || {};
+    if (hasAvatarField) {
+      await pool.execute(
+        'UPDATE users SET display_name = ?, bio = ?, avatar_url = ?, avatar_public_id = ? WHERE id = ?',
+        [displayName, bio || null, avatarUrl, avatarPublicId, req.currentUser.id]
+      );
+      if (previous.avatarPublicId && previous.avatarPublicId !== avatarPublicId) {
+        await destroyCloudinaryAsset(previous.avatarPublicId, 'image');
+      }
+    } else {
+      await pool.execute(
+        'UPDATE users SET display_name = ?, bio = ? WHERE id = ?',
+        [displayName, bio || null, req.currentUser.id]
+      );
+      avatarUrl = previous.avatarUrl || null;
+    }
+    res.json({
+      user: { ...req.currentUser, displayName, bio, avatarUrl: avatarUrl || null }
+    });
+  } catch {
+    res.status(500).json({ error: 'تعذر حفظ صفحتك الآن. حاول مجددًا.' });
+  }
+});
+
 app.get('/api/users/:username', async (req, res) => {
   const username = normalizeUsername(req.params.username);
   if (!USERNAME_PATTERN.test(username)) {
@@ -732,7 +932,7 @@ app.get('/api/users/:username', async (req, res) => {
   }
   try {
     const [rows] = await pool.execute(
-      'SELECT id, username, display_name AS displayName, created_at AS createdAt FROM users WHERE username = ?',
+      'SELECT id, username, display_name AS displayName, bio, avatar_url AS avatarUrl, created_at AS createdAt FROM users WHERE username = ?',
       [username]
     );
     if (!rows.length) return res.status(404).json({ error: 'هذا المستخدم غير موجود.' });
@@ -1076,9 +1276,14 @@ app.delete('/api/admin/posts/:id', requireAdmin, async (req, res) => {
   }
 });
 
-app.get(['/login', '/register'], (_req, res) => {
+app.get(['/login', '/register', '/recover'], (_req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   res.sendFile(path.join(publicDir, 'auth.html'));
+});
+
+app.get('/settings', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.sendFile(path.join(publicDir, 'settings.html'));
 });
 
 app.get('/u/:username', (_req, res) => {

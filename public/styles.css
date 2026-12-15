@@ -1122,3 +1122,127 @@ a.author-name:hover { color: var(--accent); }
   #addPostButton { display: none !important; }
   .auth-main { width: min(100% - 28px, 520px); padding: 36px 0 64px; }
 }
+
+/* —— Profile photo, bio, recovery, settings —— */
+.author-avatar { overflow: hidden; }
+.author-avatar img,
+.profile-avatar img,
+.avatar-preview img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  display: block;
+}
+.profile-head {
+  display: flex;
+  align-items: center;
+  gap: 18px;
+  margin-bottom: 6px;
+}
+.profile-avatar {
+  width: 88px;
+  height: 88px;
+  flex: 0 0 88px;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  border-radius: 50%;
+  border: 2px solid var(--line-strong);
+  background: var(--accent-dim);
+  color: var(--accent);
+  font-size: 2.2rem;
+  font-weight: 700;
+}
+.profile-head-copy { min-width: 0; }
+.profile-head-copy h1 { font-size: clamp(1.8rem, 5vw, 2.8rem); overflow-wrap: anywhere; }
+.profile-bio {
+  margin: 16px 0 0;
+  max-width: 40rem;
+  color: var(--text);
+  font-size: 1.02rem;
+  line-height: 1.9;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+#editProfileButton { margin-top: 4px; }
+
+.auth-forgot { margin: 0 0 16px; font-size: 0.88rem; }
+.auth-forgot a { color: var(--accent); font-weight: 600; }
+.auth-forgot a:hover { text-decoration: underline; text-underline-offset: 3px; }
+
+.recovery-panel {
+  margin-top: 22px;
+  border: 1px dashed var(--line-strong);
+  border-radius: var(--radius-sm);
+  background: var(--accent-dim);
+  padding: 18px;
+}
+.recovery-panel h2 { margin: 0 0 8px; font-size: 1.1rem; }
+.recovery-panel p { color: var(--muted); line-height: 1.85; margin: 0 0 14px; }
+.recovery-code {
+  display: block;
+  text-align: center;
+  font-size: clamp(1.05rem, 5vw, 1.45rem);
+  font-weight: 700;
+  letter-spacing: 0.08em;
+  color: var(--text);
+  background: var(--input-bg);
+  border: 1px solid var(--line);
+  border-radius: var(--radius-sm);
+  padding: 14px 10px;
+  margin-bottom: 14px;
+  overflow-wrap: anywhere;
+}
+.recovery-actions {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+.recovery-actions .button { flex: 1 1 160px; padding: 0.7rem 1rem; }
+
+.settings-main { width: min(100% - 36px, 640px); }
+.settings-divider {
+  border: 0;
+  border-top: 1px solid var(--line);
+  margin: 32px 0;
+}
+.settings-subtitle { margin: 0 0 18px; font-size: 1.2rem; }
+.avatar-editor {
+  display: flex;
+  gap: 18px;
+  align-items: flex-start;
+  margin-bottom: 22px;
+}
+.avatar-preview {
+  width: 88px;
+  height: 88px;
+  flex: 0 0 88px;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  border-radius: 50%;
+  border: 2px solid var(--line-strong);
+  background: var(--accent-dim);
+  color: var(--accent);
+  font-size: 2.2rem;
+  font-weight: 700;
+}
+.avatar-editor-copy { flex: 1; min-width: 0; }
+.avatar-editor-copy input[type="file"] { margin-bottom: 8px; }
+.bio-input {
+  min-height: 110px;
+}
+.settings-actions {
+  display: flex;
+  gap: 10px;
+  flex-wrap: wrap;
+  margin-bottom: 10px;
+}
+.settings-actions .button { flex: 1 1 200px; padding: 0.7rem 1rem; }
+
+@media (max-width: 650px) {
+  .profile-avatar, .avatar-preview { width: 68px; height: 68px; flex-basis: 68px; font-size: 1.7rem; }
+  .profile-head { gap: 14px; }
+  .settings-main { width: min(100% - 28px, 640px); }
+  .avatar-editor { flex-direction: column; }
+}
