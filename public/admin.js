@@ -243,6 +243,7 @@ function renderPost(post) {
   const meta = make('div', 'admin-post-meta');
   const kind = make('span', 'post-kind', TYPE_LABELS[post.type] || 'مشاركة');
   meta.append(kind);
+  meta.append(make('span', 'admin-post-author', post.author ? `${post.author.displayName} (@${post.author.username})` : 'مدونة 3bot'));
   if (hidden) meta.append(make('span', 'admin-hidden-badge', 'مخفي'));
   meta.append(make('time', '', formatDate(post.createdAt)));
   body.append(meta);
