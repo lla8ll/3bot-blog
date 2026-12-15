@@ -158,9 +158,9 @@ const pool = createPool();
 async function initializeSchema() {
   await pool.query(`CREATE TABLE IF NOT EXISTS users (
     id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
-    username VARCHAR(30) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    username VARCHAR(30) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
     display_name VARCHAR(60) NOT NULL,
-    password_hash VARCHAR(255) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    password_hash VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     UNIQUE KEY uq_users_username (username)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
@@ -235,7 +235,18 @@ async function ensureAuthorIdColumn() {
        AND COLUMN_NAME = 'author_id'`
   );
   if (Number(rows[0]?.count || 0) === 0) {
-    await pool.query('ALTER TABLE posts ADD COLUMN author_id BIGINT UNSIGNED NULL, ADD INDEX idx_posts_author_created (author_id, created_at)');
+    // Separate statements: TiDB rejects multi-clause ALTER TABLE here.
+    await pool.query('ALTER TABLE posts ADD COLUMN author_id BIGINT UNSIGNED NULL');
+  }
+  const [indexRows] = await pool.query(
+    `SELECT COUNT(*) AS count
+     FROM information_schema.STATISTICS
+     WHERE TABLE_SCHEMA = DATABASE()
+       AND TABLE_NAME = 'posts'
+       AND INDEX_NAME = 'idx_posts_author_created'`
+  );
+  if (Number(indexRows[0]?.count || 0) === 0) {
+    await pool.query('ALTER TABLE posts ADD INDEX idx_posts_author_created (author_id, created_at)');
   }
 }
 
@@ -514,7 +525,8 @@ const skipDatabasePaths = new Set([
 
 app.use((req, res, next) => {
   if (skipDatabasePaths.has(req.path) || (req.path !== '/_health' && !req.path.startsWith('/api/'))) return next();
-  ensureSchema().then(() => next()).catch(() => {
+  ensureSchema().then(() => next()).catch((error) => {
+    console.error('Database initialization failed:', error?.code || error?.message || 'unknown');
     if (req.path === '/_health') return res.status(503).json({ ok: false });
     res.status(503).json({ error: 'تعذر الاتصال بقاعدة البيانات.' });
   });
