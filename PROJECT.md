@@ -91,9 +91,14 @@ npm start
 
 ## الإصدار
 
-**v2.9**
+**v2.10**
 
 ## سجل التغييرات
+
+### v2.10 — تطبيق أندرويد (APK) مثل رفيقي وPocket Notes
+
+- تجهيز PWA: `manifest.webmanifest` وأيقونات 192/512 وقابلة للقص وapple-touch بهوية المدونة، وservice worker بسيط، وسياسة خصوصية على `/privacy.html`.
+- تغليف TWA عبر Bubblewrap بالحزمة `com.threebot.blog` و`twa-manifest.json`، وملف `assetlinks.json` ببصمة مؤقتة، وبناء GitHub Actions بمفتاح تجريبي عند غياب أسرار التوقيع ينتج APK للتوزيع المباشر وAAB.
 
 ### v2.9 — استعادة الحساب والصورة الشخصية والنبذة
 

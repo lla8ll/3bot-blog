@@ -1281,6 +1281,12 @@ app.get(['/login', '/register', '/recover'], (_req, res) => {
   res.sendFile(path.join(publicDir, 'auth.html'));
 });
 
+app.get('/.well-known/assetlinks.json', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-cache');
+  res.type('application/json');
+  res.sendFile(path.join(publicDir, '.well-known', 'assetlinks.json'));
+});
+
 app.get('/settings', (_req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   res.sendFile(path.join(publicDir, 'settings.html'));
