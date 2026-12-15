@@ -1,0 +1,220 @@
+const intro = document.querySelector('#settingsIntro');
+const profileForm = document.querySelector('#profileForm');
+const avatarPreview = document.querySelector('#avatarPreview');
+const avatarFile = document.querySelector('#avatarFile');
+const removeAvatarButton = document.querySelector('#removeAvatar');
+const displayNameInput = document.querySelector('#displayName');
+const bioInput = document.querySelector('#bio');
+const bioCount = document.querySelector('#bioCount');
+const saveProfileButton = document.querySelector('#saveProfile');
+const profileMessage = document.querySelector('#profileMessage');
+const passwordForm = document.querySelector('#passwordForm');
+const currentPasswordInput = document.querySelector('#currentPassword');
+const newPasswordInput = document.querySelector('#newPassword');
+const passwordMessage = document.querySelector('#passwordMessage');
+const recoveryPanel = document.querySelector('#recoveryPanel');
+const recoveryCodeValue = document.querySelector('#recoveryCodeValue');
+const recoveryMessage = document.querySelector('#recoveryMessage');
+
+const MAX_AVATAR_BYTES = 25 * 1024 * 1024;
+const IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
+
+let currentUser = null;
+let avatarRemoved = false;
+
+function showMessage(element, text, isError = false) {
+  element.textContent = text;
+  element.className = `form-message ${isError ? 'error' : 'success'}`;
+}
+
+function renderAvatar() {
+  avatarPreview.replaceChildren();
+  const file = avatarFile.files[0];
+  if (file) {
+    const image = document.createElement('img');
+    image.src = URL.createObjectURL(file);
+    image.alt = '';
+    avatarPreview.append(image);
+  } else if (currentUser?.avatarUrl && !avatarRemoved) {
+    const image = document.createElement('img');
+    image.src = currentUser.avatarUrl;
+    image.alt = '';
+    avatarPreview.append(image);
+  } else {
+    avatarPreview.textContent = (displayNameInput.value || currentUser?.displayName || '?').trim().charAt(0) || '?';
+  }
+  removeAvatarButton.hidden = !(currentUser?.avatarUrl && !avatarRemoved && !file);
+}
+
+function updateBioCount() {
+  bioCount.textContent = `${[...bioInput.value].length} / 300 حرف`;
+}
+
+async function uploadAvatar(file) {
+  if (file.size > MAX_AVATAR_BYTES) throw new Error('حجم الصورة يتجاوز الحد الأقصى وهو 25 ميغابايت.');
+  if (file.type && !IMAGE_TYPES.has(file.type)) throw new Error('صيغة الصورة غير مدعومة.');
+  const signResponse = await fetch('/api/uploads/sign', {
+    method: 'POST',
+    credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+    body: JSON.stringify({ resourceType: 'image' })
+  });
+  const sign = await signResponse.json().catch(() => ({}));
+  if (!signResponse.ok) throw new Error(sign.error || 'تعذر تجهيز رفع الصورة.');
+
+  const payload = new FormData();
+  payload.append('file', file);
+  payload.append('api_key', sign.apiKey);
+  payload.append('timestamp', String(sign.timestamp));
+  payload.append('signature', sign.signature);
+  payload.append('folder', sign.folder);
+  payload.append('public_id', sign.publicId);
+  payload.append('allowed_formats', sign.allowedFormats);
+
+  const uploadResponse = await fetch(sign.uploadUrl, { method: 'POST', body: payload });
+  const uploaded = await uploadResponse.json().catch(() => ({}));
+  if (!uploadResponse.ok || !uploaded.secure_url || !uploaded.public_id) {
+    throw new Error('تعذر رفع الصورة. حاول مجددًا.');
+  }
+  return { avatarUrl: uploaded.secure_url, avatarPublicId: uploaded.public_id };
+}
+
+avatarFile.addEventListener('change', () => {
+  avatarRemoved = false;
+  renderAvatar();
+});
+removeAvatarButton.addEventListener('click', () => {
+  avatarRemoved = true;
+  avatarFile.value = '';
+  renderAvatar();
+});
+displayNameInput.addEventListener('input', renderAvatar);
+bioInput.addEventListener('input', updateBioCount);
+
+profileForm.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const displayName = displayNameInput.value.trim();
+  const bio = bioInput.value.trim();
+  if (!displayName) return showMessage(profileMessage, 'اكتب الاسم الظاهر.', true);
+  if ([...bio].length > 300) return showMessage(profileMessage, 'النبذة يجب ألا تتجاوز 300 حرف.', true);
+
+  saveProfileButton.disabled = true;
+  saveProfileButton.textContent = 'جارٍ الحفظ...';
+  profileMessage.textContent = '';
+  try {
+    const body = { displayName, bio };
+    const file = avatarFile.files[0];
+    if (file) Object.assign(body, await uploadAvatar(file));
+    else if (avatarRemoved) body.avatarUrl = null;
+
+    const response = await fetch('/api/auth/profile', {
+      method: 'PATCH',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify(body)
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || 'تعذر حفظ الصفحة.');
+    currentUser = data.user;
+    avatarRemoved = false;
+    avatarFile.value = '';
+    renderAvatar();
+    showMessage(profileMessage, 'تم حفظ صفحتك. افتح «صفحتي» بالأعلى لرؤية النتيجة.');
+  } catch (error) {
+    showMessage(profileMessage, error.message || 'تعذر حفظ الصفحة.', true);
+  } finally {
+    saveProfileButton.disabled = false;
+    saveProfileButton.textContent = 'حفظ الصفحة';
+  }
+});
+
+passwordForm.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const currentPassword = currentPasswordInput.value;
+  const newPassword = newPasswordInput.value;
+  if (newPassword.length < 8) {
+    return showMessage(passwordMessage, 'كلمة المرور الجديدة يجب أن تكون 8 أحرف على الأقل.', true);
+  }
+  const button = document.querySelector('#changePassword');
+  button.disabled = true;
+  try {
+    const response = await fetch('/api/auth/password', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ currentPassword, newPassword })
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || 'تعذر تغيير كلمة المرور.');
+    currentPasswordInput.value = '';
+    newPasswordInput.value = '';
+    showMessage(passwordMessage, 'تم تغيير كلمة المرور.');
+  } catch (error) {
+    showMessage(passwordMessage, error.message || 'تعذر تغيير كلمة المرور.', true);
+  } finally {
+    button.disabled = false;
+  }
+});
+
+document.querySelector('#newRecoveryCode').addEventListener('click', async (event) => {
+  const button = event.currentTarget;
+  const password = currentPasswordInput.value;
+  if (!password) {
+    return showMessage(passwordMessage, 'اكتب كلمة مرورك الحالية أولًا، ثم أنشئ رمز الاستعادة.', true);
+  }
+  button.disabled = true;
+  try {
+    const response = await fetch('/api/auth/recovery-code', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ password })
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || 'تعذر إنشاء رمز الاستعادة.');
+    recoveryCodeValue.textContent = data.recoveryCode;
+    recoveryPanel.hidden = false;
+    recoveryMessage.textContent = '';
+    showMessage(passwordMessage, 'تم إنشاء رمز استعادة جديد، وبطل الرمز القديم.');
+    recoveryPanel.scrollIntoView({ behavior: 'smooth', block: 'center' });
+  } catch (error) {
+    showMessage(passwordMessage, error.message || 'تعذر إنشاء رمز الاستعادة.', true);
+  } finally {
+    button.disabled = false;
+  }
+});
+
+document.querySelector('#copyRecoveryCode').addEventListener('click', async () => {
+  try {
+    await navigator.clipboard.writeText(recoveryCodeValue.textContent);
+    showMessage(recoveryMessage, 'تم نسخ الرمز.');
+  } catch {
+    showMessage(recoveryMessage, 'تعذر النسخ تلقائيًا. انسخ الرمز يدويًا.', true);
+  }
+});
+
+async function init() {
+  try {
+    const response = await fetch('/api/auth/me', {
+      headers: { Accept: 'application/json' },
+      credentials: 'same-origin'
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!data.user) {
+      location.replace('/login');
+      return;
+    }
+    currentUser = data.user;
+    document.querySelector('#myPageLink').href = `/u/${encodeURIComponent(currentUser.username)}`;
+    intro.textContent = `هذه صفحة @${currentUser.username}. عدّل صورتك ونبذتك واسمك الظاهر، وستظهر على صفحتك ومنشوراتك.`;
+    displayNameInput.value = currentUser.displayName || '';
+    bioInput.value = currentUser.bio || '';
+    updateBioCount();
+    renderAvatar();
+    profileForm.hidden = false;
+  } catch {
+    intro.textContent = 'تعذر تحميل بياناتك. حدّث الصفحة وحاول مجددًا.';
+  }
+}
+
+init();

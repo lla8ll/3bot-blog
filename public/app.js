@@ -168,8 +168,17 @@ function renderPostContent(content) {
 function renderAuthor(post) {
   const author = post.author;
   const wrap = make('div', 'post-author');
-  const avatar = make('span', 'author-avatar', author ? (author.displayName || author.username || '?').trim().charAt(0) : '3');
+  const avatar = make('span', 'author-avatar');
   avatar.setAttribute('aria-hidden', 'true');
+  if (author?.avatarUrl) {
+    const image = document.createElement('img');
+    image.src = author.avatarUrl;
+    image.alt = '';
+    image.loading = 'lazy';
+    avatar.append(image);
+  } else {
+    avatar.textContent = author ? (author.displayName || author.username || '?').trim().charAt(0) : '3';
+  }
   const copy = make('span', 'author-copy');
   if (author) {
     const name = make('a', 'author-name', author.displayName || author.username);
@@ -270,10 +279,35 @@ function applyProfileHeader(data) {
   profileUser = data.user;
   isProfileOwner = Boolean(data.isOwner);
   document.title = `${profileUser.displayName} (@${profileUser.username}) — مدونة 3bot`;
+  const profileHead = document.querySelector('#profileHead');
+  if (profileHead) profileHead.hidden = false;
+  const homeEyebrow = document.querySelector('#heroEyebrowHome');
+  if (homeEyebrow) homeEyebrow.hidden = true;
+  const homeTitle = document.querySelector('#heroTitleHome');
+  if (homeTitle) homeTitle.hidden = true;
   const eyebrow = document.querySelector('#heroEyebrow');
   if (eyebrow) eyebrow.textContent = isProfileOwner ? 'صفحتك الخاصة' : 'صفحة شخصية';
   const title = document.querySelector('#heroTitle');
   if (title) title.textContent = profileUser.displayName;
+  const profileAvatar = document.querySelector('#profileAvatar');
+  if (profileAvatar) {
+    profileAvatar.replaceChildren();
+    if (profileUser.avatarUrl) {
+      const image = document.createElement('img');
+      image.src = profileUser.avatarUrl;
+      image.alt = '';
+      profileAvatar.append(image);
+    } else {
+      profileAvatar.textContent = (profileUser.displayName || profileUser.username || '?').trim().charAt(0);
+    }
+  }
+  const profileBio = document.querySelector('#profileBio');
+  if (profileBio) {
+    profileBio.textContent = profileUser.bio || '';
+    profileBio.hidden = !profileUser.bio;
+  }
+  const editButton = document.querySelector('#editProfileButton');
+  if (editButton) editButton.hidden = !isProfileOwner;
   const joined = profileUser.createdAt ? new Date(profileUser.createdAt) : null;
   const joinedText = joined && !Number.isNaN(joined.valueOf())
     ? ` · عضو منذ ${new Intl.DateTimeFormat('ar', {dateStyle:'medium'}).format(joined)}`
@@ -300,7 +334,7 @@ async function loadPosts() {
     if (!response.ok) {
       if (profileUsername && response.status === 404) {
         document.title = 'المستخدم غير موجود — مدونة 3bot';
-        const title = document.querySelector('#heroTitle');
+        const title = document.querySelector('#heroTitleHome');
         if (title) title.textContent = 'هذا المستخدم غير موجود';
         const intro = document.querySelector('#heroIntro');
         if (intro) intro.textContent = 'تأكد من اسم المستخدم، أو ارجع إلى الصفحة الرئيسية.';
@@ -391,6 +425,8 @@ function renderAccountActions() {
   if (currentUser) {
     const mine = make('a', 'button button-small button-outline', 'صفحتي');
     mine.href = `/u/${encodeURIComponent(currentUser.username)}`;
+    const settings = make('a', 'button button-small button-outline', 'تعديل صفحتي');
+    settings.href = '/settings';
     const logout = make('button', 'button button-small button-outline', 'تسجيل الخروج');
     logout.type = 'button';
     logout.addEventListener('click', async () => {
@@ -401,7 +437,7 @@ function renderAccountActions() {
         location.href = '/';
       }
     });
-    host.append(mine, logout);
+    host.append(mine, settings, logout);
     return;
   }
   if (isAdmin) {

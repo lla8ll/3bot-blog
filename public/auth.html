@@ -77,14 +77,32 @@
         <input class="auth-input auth-input-ltr" id="username" name="username" type="text" maxlength="30" autocomplete="username" autocapitalize="none" spellcheck="false" placeholder="abdullah" required />
         <p class="field-hint" id="usernameHint" hidden>سيكون رابط صفحتك: <span dir="ltr">/u/username</span> — حروف إنجليزية صغيرة وأرقام وشرطة سفلية فقط.</p>
 
-        <label class="field-label" for="password">كلمة المرور</label>
+        <div id="recoveryCodeField" hidden>
+          <label class="field-label" for="recoveryCode">رمز الاستعادة</label>
+          <input class="auth-input auth-input-ltr" id="recoveryCode" name="recoveryCode" type="text" maxlength="24" autocomplete="off" autocapitalize="characters" spellcheck="false" placeholder="XXXX-XXXX-XXXX-XXXX" />
+          <p class="field-hint">الرمز الذي ظهر لك عند إنشاء الحساب. بعد الاستعادة سيصدر رمز جديد ويبطل القديم.</p>
+        </div>
+
+        <label class="field-label" for="password" id="passwordLabel">كلمة المرور</label>
         <input class="auth-input" id="password" name="password" type="password" maxlength="128" autocomplete="current-password" placeholder="8 أحرف على الأقل" required />
 
+        <p class="auth-forgot" id="forgotWrap"><a href="/recover">نسيت كلمة المرور؟ استعد حسابك برمز الاستعادة</a></p>
         <button class="button button-primary auth-submit" id="authSubmit" type="submit">تسجيل الدخول</button>
         <p class="form-message" id="authMessage" role="status" aria-live="polite"></p>
       </form>
 
-      <p class="auth-note">منشوراتك عامة وتظهر في صفحتك وفي الصفحة الرئيسية باسمك. احفظ كلمة مرورك؛ لا توجد استعادة بالبريد حاليًا.</p>
+      <section class="recovery-panel" id="recoveryPanel" hidden aria-labelledby="recoveryPanelTitle">
+        <h2 id="recoveryPanelTitle">احفظ رمز الاستعادة</h2>
+        <p>هذا الرمز هو وسيلتك لاستعادة حسابك إذا نسيت كلمة المرور. لن يظهر مرة أخرى، فانسخه واحفظه في مكان آمن.</p>
+        <code class="recovery-code" id="recoveryCodeValue" dir="ltr"></code>
+        <div class="recovery-actions">
+          <button class="button button-outline" id="copyRecoveryCode" type="button">نسخ الرمز</button>
+          <button class="button button-primary" id="continueAfterRecovery" type="button">حفظته، افتح صفحتي</button>
+        </div>
+        <p class="form-message" id="recoveryMessage" role="status" aria-live="polite"></p>
+      </section>
+
+      <p class="auth-note">منشوراتك عامة وتظهر في صفحتك وفي الصفحة الرئيسية باسمك. عند إنشاء الحساب سيظهر لك رمز استعادة لمرة واحدة؛ احفظه لاستعادة حسابك إذا نسيت كلمة المرور.</p>
     </section>
   </main>
 
