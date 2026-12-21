@@ -82,6 +82,60 @@ export function cloudinarySecretIssues(secret = process.env.CLOUDINARY_API_SECRE
   return issues;
 }
 
+export const MIN_SESSION_SECRET_LENGTH = 32;
+export const MIN_ADMIN_PASSWORD_LENGTH = 12;
+export const HSTS_HEADER_VALUE = 'max-age=31536000; includeSubDomains';
+
+export function isProductionEnv(env = process.env) {
+  return Boolean(env.VERCEL) || env.NODE_ENV === 'production';
+}
+
+// Only trust X-Forwarded-For when a known proxy sits in front of the app:
+// Vercel always does; elsewhere the operator must opt in with TRUST_PROXY=1
+// (for example behind their own reverse proxy). Direct exposure must not let
+// clients spoof their IP for rate-limit keys or the Secure cookie flag.
+export function shouldTrustProxy(env = process.env) {
+  return Boolean(env.VERCEL)
+    || ['1', 'true'].includes(String(env.TRUST_PROXY || '').trim().toLowerCase());
+}
+
+// A present-but-short secret is worse than a missing one: it silently enables
+// sessions signed with a guessable key. Missing stays "feature disabled";
+// weak fails closed in production and only warns in development.
+export function evaluateSecretStrength(env = process.env) {
+  const production = isProductionEnv(env);
+  const check = (name, value, minLength) => {
+    const present = Boolean(value);
+    const ok = present && String(value).length >= minLength;
+    return { name, present, ok, weak: present && !ok, minLength };
+  };
+  const sessionSecret = check('SESSION_SECRET', env.SESSION_SECRET, MIN_SESSION_SECRET_LENGTH);
+  const adminPassword = check('ADMIN_PASSWORD', env.ADMIN_PASSWORD, MIN_ADMIN_PASSWORD_LENGTH);
+  const weak = [sessionSecret, adminPassword].filter((secret) => secret.weak).map((secret) => secret.name);
+  return {
+    production,
+    sessionSecret,
+    adminPassword,
+    weak,
+    blocked: production && weak.length > 0,
+    sessionBlocked: production && sessionSecret.weak,
+    adminBlocked: production && (sessionSecret.weak || adminPassword.weak)
+  };
+}
+
+function logSecretStrengthCheck() {
+  const report = evaluateSecretStrength();
+  if (!report.weak.length) return;
+  const message = `Secret strength ${report.production ? 'error' : 'warning'}: ${report.weak.join(', ')} `
+    + `below the minimum length (SESSION_SECRET >= ${MIN_SESSION_SECRET_LENGTH} characters, `
+    + `ADMIN_PASSWORD >= ${MIN_ADMIN_PASSWORD_LENGTH} characters). `
+    + (report.production
+      ? 'Sessions and admin login are disabled until the secret is strengthened.'
+      : 'This would disable sessions and admin login in production.');
+  if (report.production) console.error(message);
+  else console.warn(message);
+}
+
 function logCloudinaryConfigCheck() {
   const secret = process.env.CLOUDINARY_API_SECRET || '';
   const issues = cloudinarySecretIssues(secret, process.env.CLOUDINARY_API_KEY);
@@ -92,6 +146,7 @@ function logCloudinaryConfigCheck() {
 }
 
 normalizeProcessEnv();
+logSecretStrengthCheck();
 logCloudinaryConfigCheck();
 
 function isTlsDisabled(sslMode) {
@@ -433,11 +488,31 @@ export function decideRateLimit({ hitCount, limit, windowStart, windowMs, nowMs 
 }
 
 function isAdminEnabled() {
-  return Boolean(process.env.ADMIN_PASSWORD && process.env.SESSION_SECRET);
+  return Boolean(process.env.ADMIN_PASSWORD && process.env.SESSION_SECRET)
+    && !evaluateSecretStrength().adminBlocked;
 }
 
 function isUserAuthEnabled() {
-  return Boolean(process.env.SESSION_SECRET);
+  return Boolean(process.env.SESSION_SECRET)
+    && !evaluateSecretStrength().sessionBlocked;
+}
+
+const SECRET_CONFIG_ERROR = 'خطأ في إعداد الخادم يمنع تسجيل الدخول حاليًا. تواصل مع إدارة الموقع.';
+
+// Returns true when it already responded: weak secrets in production get a
+// distinct server-configuration 503, missing secrets keep the existing
+// feature-disabled message.
+function sendAuthUnavailable(res, { admin = false, disabledMessage }) {
+  const report = evaluateSecretStrength();
+  if (admin ? report.adminBlocked : report.sessionBlocked) {
+    res.status(503).json({ error: SECRET_CONFIG_ERROR });
+    return true;
+  }
+  if (!(admin ? isAdminEnabled() : isUserAuthEnabled())) {
+    res.status(503).json({ error: disabledMessage });
+    return true;
+  }
+  return false;
 }
 
 export function normalizeUsername(value) {
@@ -516,7 +591,7 @@ export function signSession(payload) {
 }
 
 export function verifySession(token) {
-  if (!token || !process.env.SESSION_SECRET) return null;
+  if (!token || !process.env.SESSION_SECRET || evaluateSecretStrength().sessionBlocked) return null;
   try {
     const dot = String(token).indexOf('.');
     if (dot < 1) return null;
@@ -611,9 +686,7 @@ async function loadCurrentUser(req) {
 }
 
 function requireAdmin(req, res, next) {
-  if (!isAdminEnabled()) {
-    return res.status(503).json({ error: 'لوحة الإدارة غير مفعّلة. عيّن ADMIN_PASSWORD وSESSION_SECRET في متغيرات البيئة.' });
-  }
+  if (sendAuthUnavailable(res, { admin: true, disabledMessage: 'لوحة الإدارة غير مفعّلة. عيّن ADMIN_PASSWORD وSESSION_SECRET في متغيرات البيئة.' })) return;
   const session = readAdminSession(req);
   if (!session) return res.status(401).json({ error: 'يجب تسجيل الدخول أولًا.' });
   req.adminSession = session;
@@ -626,9 +699,7 @@ async function requirePublisher(req, res, next) {
       req.publisher = { isAdmin: true, user: null, authorId: null };
       return next();
     }
-    if (!isUserAuthEnabled()) {
-      return res.status(503).json({ error: 'حسابات المستخدمين غير مفعّلة حاليًا.' });
-    }
+    if (sendAuthUnavailable(res, { disabledMessage: 'حسابات المستخدمين غير مفعّلة حاليًا.' })) return;
     const user = await loadCurrentUser(req);
     if (!user) return res.status(401).json({ error: 'سجّل الدخول أولًا لتتمكن من النشر.' });
     req.publisher = { isAdmin: false, user, authorId: user.id };
@@ -640,9 +711,7 @@ async function requirePublisher(req, res, next) {
 
 async function requireUser(req, res, next) {
   try {
-    if (!isUserAuthEnabled()) {
-      return res.status(503).json({ error: 'حسابات المستخدمين غير مفعّلة حاليًا.' });
-    }
+    if (sendAuthUnavailable(res, { disabledMessage: 'حسابات المستخدمين غير مفعّلة حاليًا.' })) return;
     const user = await loadCurrentUser(req);
     if (!user) return res.status(401).json({ error: 'سجّل الدخول أولًا.' });
     req.currentUser = user;
@@ -652,7 +721,7 @@ async function requireUser(req, res, next) {
   }
 }
 
-app.set('trust proxy', 1);
+app.set('trust proxy', shouldTrustProxy() ? 1 : false);
 app.disable('x-powered-by');
 app.use((req, res, next) => {
   res.setHeader('Content-Security-Policy', [
@@ -661,6 +730,7 @@ app.use((req, res, next) => {
     "media-src 'self' blob: https://res.cloudinary.com", "connect-src 'self' https://api.cloudinary.com",
     "base-uri 'none'", "object-src 'none'", "frame-ancestors 'none'", "form-action 'self'"
   ].join('; '));
+  res.setHeader('Strict-Transport-Security', HSTS_HEADER_VALUE);
   res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
@@ -908,9 +978,7 @@ async function loadPostsWithOptions(limit, { includeHidden = false, authorId = n
 }
 
 app.post('/api/auth/register', registerLimiter, async (req, res) => {
-  if (!isUserAuthEnabled()) {
-    return res.status(503).json({ error: 'إنشاء الحسابات غير مفعّل حاليًا.' });
-  }
+  if (sendAuthUnavailable(res, { disabledMessage: 'إنشاء الحسابات غير مفعّل حاليًا.' })) return;
   const username = validateUsername(req.body?.username);
   const displayName = String(req.body?.displayName || '').trim().replace(/\s+/g, ' ');
   const password = String(req.body?.password || '');
@@ -944,9 +1012,7 @@ app.post('/api/auth/register', registerLimiter, async (req, res) => {
 });
 
 app.post('/api/auth/login', userLoginLimiter, async (req, res) => {
-  if (!isUserAuthEnabled()) {
-    return res.status(503).json({ error: 'تسجيل الدخول غير مفعّل حاليًا.' });
-  }
+  if (sendAuthUnavailable(res, { disabledMessage: 'تسجيل الدخول غير مفعّل حاليًا.' })) return;
   const username = normalizeUsername(req.body?.username);
   const password = String(req.body?.password || '');
   if (!USERNAME_PATTERN.test(username) || !password || password.length > 128) {
@@ -986,9 +1052,7 @@ app.get('/api/auth/me', async (req, res) => {
 });
 
 app.post('/api/auth/recover', recoverLimiter, async (req, res) => {
-  if (!isUserAuthEnabled()) {
-    return res.status(503).json({ error: 'استعادة الحساب غير مفعّلة حاليًا.' });
-  }
+  if (sendAuthUnavailable(res, { disabledMessage: 'استعادة الحساب غير مفعّلة حاليًا.' })) return;
   const username = normalizeUsername(req.body?.username);
   const recoveryCode = normalizeRecoveryCode(req.body?.recoveryCode);
   const newPassword = String(req.body?.newPassword || '');
@@ -1574,9 +1638,7 @@ app.get('/api/admin/status', (req, res) => {
 });
 
 app.post('/api/admin/login', loginLimiter, (req, res) => {
-  if (!isAdminEnabled()) {
-    return res.status(503).json({ error: 'لوحة الإدارة غير مفعّلة. عيّن ADMIN_PASSWORD وSESSION_SECRET في متغيرات البيئة.' });
-  }
+  if (sendAuthUnavailable(res, { admin: true, disabledMessage: 'لوحة الإدارة غير مفعّلة. عيّن ADMIN_PASSWORD وSESSION_SECRET في متغيرات البيئة.' })) return;
   const password = String(req.body?.password || '');
   if (!safeEqualString(password, process.env.ADMIN_PASSWORD)) {
     return res.status(401).json({ error: 'كلمة المرور غير صحيحة.' });
