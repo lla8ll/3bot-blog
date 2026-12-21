@@ -223,6 +223,7 @@ async function deleteOwnPost(post, button) {
 
 function renderPost(post) {
   const card = make('article', 'post-card');
+  card.id = `post-${post.id}`;
   card.dataset.type = post.type || '';
   card.append(renderAuthor(post));
   const meta = make('div', 'post-meta');
@@ -297,10 +298,38 @@ function renderPoll(card, post) {
   card.append(list, make('p', 'vote-hint', voted ? 'صوتك مسجل من هذا المتصفح، ويمكنك تغيير اختيارك.' : 'يمكن التصويت مرة واحدة من هذا المتصفح، وتغيير الاختيار لاحقًا.'));
 }
 
+function setMeta(selector, attr, value) {
+  let el = document.querySelector(selector);
+  if (!el) {
+    el = document.createElement('meta');
+    const [, name] = selector.match(/\[(?:name|property)="([^"]+)"\]/) || [];
+    if (name) el.setAttribute(selector.includes('property=') ? 'property' : 'name', name);
+    document.head.append(el);
+  }
+  el.setAttribute(attr, value);
+}
+
 function applyProfileHeader(data) {
   profileUser = data.user;
   isProfileOwner = Boolean(data.isOwner);
   document.title = `${profileUser.displayName} (@${profileUser.username}) — مدونة 3bot`;
+  const profileUrl = `${location.origin}/u/${encodeURIComponent(profileUser.username)}`;
+  const profileDesc = profileUser.bio
+    ? profileUser.bio.slice(0, 200)
+    : `منشورات ${profileUser.displayName} في مدونة 3bot.`;
+  setMeta('meta[name="description"]', 'content', profileDesc);
+  setMeta('meta[property="og:title"]', 'content', document.title);
+  setMeta('meta[property="og:description"]', 'content', profileDesc);
+  setMeta('meta[property="og:url"]', 'content', profileUrl);
+  setMeta('meta[name="twitter:title"]', 'content', document.title);
+  setMeta('meta[name="twitter:description"]', 'content', profileDesc);
+  let canonical = document.querySelector('link[rel="canonical"]');
+  if (!canonical) {
+    canonical = document.createElement('link');
+    canonical.rel = 'canonical';
+    document.head.append(canonical);
+  }
+  canonical.href = profileUrl;
   const profileHead = document.querySelector('#profileHead');
   if (profileHead) profileHead.hidden = false;
   const homeEyebrow = document.querySelector('#heroEyebrowHome');
@@ -368,10 +397,19 @@ async function loadPosts() {
     if (profileUsername) applyProfileHeader(data);
     feed.replaceChildren();
     if (!data.posts.length) {
-      const emptyText = profileUsername
-        ? (isProfileOwner ? 'لا توجد منشورات في صفحتك بعد. اكتب أول منشور لك.' : 'لا توجد منشورات عامة في هذه الصفحة بعد.')
-        : 'لا توجد مشاركات حتى الآن.';
-      feed.append(make('p', 'empty-state', emptyText));
+      if (profileUsername) {
+        const emptyText = isProfileOwner
+          ? 'لا توجد منشورات في صفحتك بعد. اكتب أول منشور لك.'
+          : 'لا توجد منشورات عامة في هذه الصفحة بعد.';
+        feed.append(make('p', 'empty-state', emptyText));
+        return;
+      }
+      const empty = make('div', 'empty-state empty-cta');
+      empty.append(make('p', '', 'أهلًا بك في مدونة 3bot! لا توجد مشاركات حتى الآن — كن أول من ينشر فكرة أو صورة أو استطلاعًا.'));
+      const cta = make('a', 'button button-primary', (currentUser || isAdmin) ? 'انشر أول مشاركة' : 'أنشئ حسابك وانشر أول مشاركة');
+      cta.href = (currentUser || isAdmin) ? '#composer' : '/register';
+      empty.append(cta);
+      feed.append(empty);
       return;
     }
     for (const post of data.posts) feed.append(renderPost(post));

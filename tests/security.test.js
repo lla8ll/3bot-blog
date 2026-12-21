@@ -41,7 +41,11 @@ import {
   reporterKeyFor,
   validateReportReason,
   verifyTotp,
-  verifyVoterCookie
+  verifyVoterCookie,
+  baseSitemapEntries,
+  buildRobotsTxt,
+  buildSitemapXml,
+  wantsHtmlNotFound
 } from '../server.js';
 
 test('media ownership: only the pending owner may attach, with matching type', () => {
@@ -399,4 +403,71 @@ test('public pages link the privacy policy and settings expose export/delete', a
     assert.match(privacy, new RegExp(processor), processor);
   }
   assert.match(privacy, /21 ديسمبر 2026/);
+});
+
+test('404 selection: HTML for browser paths, JSON for api and JSON callers', () => {
+  assert.equal(wantsHtmlNotFound('/no-such-page', 'text/html,application/xhtml+xml'), true);
+  assert.equal(wantsHtmlNotFound('/api/nope', 'text/html'), false);
+  assert.equal(wantsHtmlNotFound('/no-such-page', 'application/json'), false);
+  assert.equal(wantsHtmlNotFound('/no-such-page', ''), false);
+  assert.equal(wantsHtmlNotFound('/no-such-page', undefined), false);
+});
+
+test('robots and sitemap builders produce the public map', () => {
+  const robots = buildRobotsTxt();
+  assert.match(robots, /Allow: \//);
+  assert.match(robots, /Disallow: \/admin/);
+  assert.match(robots, /Disallow: \/api\//);
+  assert.match(robots, /Disallow: \/settings/);
+  assert.match(robots, /Sitemap: https:\/\/3bot-blog\.vercel\.app\/sitemap\.xml/);
+  const xml = buildSitemapXml([
+    ...baseSitemapEntries(),
+    { path: '/u/sara#post-9', lastmod: '2026-12-21' },
+    { path: '/u/a&b' }
+  ]);
+  assert.match(xml, /<loc>https:\/\/3bot-blog\.vercel\.app\/<\/loc>/);
+  assert.match(xml, /privacy\.html/);
+  assert.match(xml, /\/u\/sara#post-9/);
+  assert.match(xml, /<lastmod>2026-12-21<\/lastmod>/);
+  assert.match(xml, /a&amp;b/);
+});
+
+test('public polish routes and share tags serve without a database', async (t) => {
+  const server = app.listen(0, '127.0.0.1');
+  t.after(() => server.close());
+  await new Promise((resolve) => server.once('listening', resolve));
+  const origin = 'http://127.0.0.1:' + server.address().port;
+
+  const robots = await fetch(origin + '/robots.txt');
+  assert.equal(robots.status, 200);
+  assert.match(await robots.text(), /Sitemap:/);
+
+  const sitemap = await fetch(origin + '/sitemap.xml');
+  assert.equal(sitemap.status, 200);
+  const xml = await sitemap.text();
+  assert.match(xml, /<urlset/);
+  assert.match(xml, /privacy\.html/);
+
+  const favicon = await fetch(origin + '/favicon.ico');
+  assert.equal(favicon.status, 200);
+  assert.ok((await favicon.arrayBuffer()).byteLength > 0);
+
+  const missingHtml = await fetch(origin + '/no-such-page', { headers: { Accept: 'text/html' } });
+  assert.equal(missingHtml.status, 404);
+  assert.match(await missingHtml.text(), /الصفحة غير موجودة/);
+
+  const missingJson = await fetch(origin + '/no-such-page', { headers: { Accept: 'application/json' } });
+  assert.equal(missingJson.status, 404);
+  assert.deepEqual(await missingJson.json(), { error: 'الصفحة غير موجودة.' });
+
+  for (const path of ['/', '/login', '/privacy.html']) {
+    const html = await (await fetch(origin + path)).text();
+    assert.match(html, /property="og:title"/, path);
+    assert.match(html, /name="twitter:card"/, path);
+    assert.match(html, /href="\/favicon\.ico"/, path);
+    assert.match(html, /name="theme-color"/, path);
+  }
+  const home = await (await fetch(origin + '/')).text();
+  assert.match(home, /rel="canonical" href="https:\/\/3bot-blog\.vercel\.app\/"/);
+  assert.doesNotMatch(home, /غير محدود/);
 });
