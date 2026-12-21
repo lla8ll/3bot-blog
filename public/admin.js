@@ -7,6 +7,7 @@ const cancelDelete = document.querySelector('#cancelDelete');
 
 const TYPE_LABELS = { text: 'منشور نصي', image: 'صورة', video: 'فيديو', poll: 'استطلاع رأي' };
 let pendingDeleteId = null;
+let adminTotpEnabled = false;
 
 function make(tag, className, text) {
   const node = document.createElement(tag);
@@ -106,6 +107,21 @@ function renderLogin(message) {
   input.name = 'password';
   input.required = true;
   input.autocomplete = 'current-password';
+  let totpInput = null;
+  let totpLabel = null;
+  if (adminTotpEnabled) {
+    totpLabel = make('label', 'field-label', 'رمز التحقق من تطبيق المصادقة');
+    totpLabel.setAttribute('for', 'adminTotpCode');
+    totpInput = document.createElement('input');
+    totpInput.type = 'text';
+    totpInput.id = 'adminTotpCode';
+    totpInput.name = 'totpCode';
+    totpInput.required = true;
+    totpInput.inputMode = 'numeric';
+    totpInput.autocomplete = 'one-time-code';
+    totpInput.maxLength = 6;
+    totpInput.placeholder = '123456';
+  }
   const button = make('button', 'button button-primary', 'دخول');
   button.type = 'submit';
   button.id = 'loginSubmit';
@@ -116,7 +132,7 @@ function renderLogin(message) {
     status.textContent = message;
     status.className = 'form-message error';
   }
-  card.append(label, input, button, status);
+  card.append(label, input, ...(totpInput ? [totpLabel, totpInput] : []), button, status);
   card.addEventListener('submit', onLogin);
   main.replaceChildren(card);
   input.focus();
@@ -131,7 +147,8 @@ async function onLogin(event) {
   button.textContent = 'جارٍ التحقق...';
   status.textContent = '';
   try {
-    await api('/api/admin/login', { method: 'POST', body: JSON.stringify({ password: input.value }) });
+    const totpInput = document.querySelector('#adminTotpCode');
+    await api('/api/admin/login', { method: 'POST', body: JSON.stringify({ password: input.value, totpCode: totpInput?.value || '' }) });
     showToast('تم تسجيل الدخول بنجاح.', 'success');
     await showDashboard();
   } catch (error) {
@@ -380,6 +397,7 @@ logoutButton.addEventListener('click', async () => {
 async function boot() {
   try {
     const status = await api('/api/admin/status');
+    adminTotpEnabled = Boolean(status.totpEnabled);
     if (!status.enabled) return renderDisabled();
     if (status.authenticated) return showDashboard();
     renderLogin();

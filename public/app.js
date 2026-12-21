@@ -61,17 +61,6 @@ async function uploadMediaToCloudinary(file, type) {
 }
 
 
-function getVoterId() {
-  let id = localStorage.getItem('3bot-voter-id');
-  if (!id) {
-    id = crypto.randomUUID ? crypto.randomUUID() : 'xxxxxxxx-xxxx-4xxx-yxxx-xxxxxxxxxxxx'.replace(/[xy]/g, (char) => {
-      const random = Math.random() * 16 | 0;
-      return (char === 'x' ? random : (random & 0x3 | 0x8)).toString(16);
-    });
-    localStorage.setItem('3bot-voter-id', id);
-  }
-  return id;
-}
 
 function addOption(value = '') {
   if (optionsHost.children.length >= MAX_OPTIONS) return;
@@ -246,25 +235,30 @@ function renderPost(post) {
 function renderPoll(card, post) {
   const options = post.options || [];
   const total = options.reduce((sum, option) => sum + Number(option.votes || 0), 0);
-  const voted = localStorage.getItem(`3bot-voted-${post.id}`) === 'yes';
+  // The server-signed voter cookie is the identity; localStorage only
+  // remembers which option to highlight as "your vote" (legacy value: 'yes').
+  const storedVote = localStorage.getItem(`3bot-voted-${post.id}`);
+  const voted = Boolean(storedVote);
   const list = make('div', 'poll-list');
   for (const option of options) {
+    const mine = storedVote === String(option.id);
     const button = document.createElement('button');
-    button.type = 'button'; button.className = `poll-option${voted ? ' voted' : ''}`; button.disabled = voted;
+    button.type = 'button'; button.className = `poll-option${voted ? ' voted' : ''}${mine ? ' mine' : ''}`;
+    button.setAttribute('aria-pressed', String(mine));
     const ratio = total ? Math.round((Number(option.votes) / total) * 100) : 0;
     const bar = make('span', 'poll-bar'); bar.style.width = `${ratio}%`;
-    button.append(bar, make('span', 'poll-option-label', option.label), make('span', 'poll-vote-count', voted || total ? `${ratio}% · ${option.votes}` : 'صوّت'));
+    button.append(bar, make('span', 'poll-option-label', mine ? `${option.label} ✓ صوتك` : option.label), make('span', 'poll-vote-count', voted || total ? `${ratio}% · ${option.votes}` : 'صوّت'));
     button.addEventListener('click', async () => {
       button.disabled = true;
       try {
         const response = await fetch(`/api/posts/${encodeURIComponent(post.id)}/vote`, {
-          method: 'POST', headers: {'Content-Type':'application/json'},
-          body: JSON.stringify({optionId: option.id, voterId: getVoterId()})
+          method: 'POST', credentials: 'same-origin', headers: {'Content-Type':'application/json'},
+          body: JSON.stringify({optionId: option.id})
         });
         const result = await response.json();
         if (!response.ok) throw new Error(result.error || 'تعذر تسجيل التصويت.');
-        localStorage.setItem(`3bot-voted-${post.id}`, 'yes');
-        showToast('تم تسجيل صوتك بنجاح.', 'success');
+        localStorage.setItem(`3bot-voted-${post.id}`, String(option.id));
+        showToast(result.changed ? 'تم تغيير صوتك بنجاح.' : 'تم تسجيل صوتك بنجاح.', 'success');
         await loadPosts();
       } catch (error) {
         button.disabled = false;
@@ -273,7 +267,7 @@ function renderPoll(card, post) {
     });
     list.append(button);
   }
-  card.append(list, make('p', 'vote-hint', voted ? 'تم تسجيل تصويتك من هذا المتصفح.' : 'يمكن التصويت مرة واحدة من هذا المتصفح.'));
+  card.append(list, make('p', 'vote-hint', voted ? 'صوتك مسجل من هذا المتصفح، ويمكنك تغيير اختيارك.' : 'يمكن التصويت مرة واحدة من هذا المتصفح، وتغيير الاختيار لاحقًا.'));
 }
 
 function applyProfileHeader(data) {

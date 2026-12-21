@@ -25,7 +25,14 @@ import {
   ownerKeyForPublisher,
   rateLimitKey,
   rateWindowStart,
-  shouldTrustProxy
+  shouldTrustProxy,
+  decodeBase32,
+  evaluateTotpConfig,
+  evaluateTurnstileConfig,
+  signVoterId,
+  totpCode,
+  verifyTotp,
+  verifyVoterCookie
 } from '../server.js';
 
 test('media ownership: only the pending owner may attach, with matching type', () => {
@@ -111,7 +118,8 @@ test('browser policies protect HTML, private API responses and writes', async (t
   for (const path of ['/', '/register', '/settings', '/admin', '/privacy.html']) {
     const page = await fetch(origin + path);
     assert.equal(page.status, 200);
-    assert.match(page.headers.get('content-security-policy'), /script-src 'self';/);
+    assert.match(page.headers.get('content-security-policy'), /script-src 'self' https:\/\/challenges\.cloudflare\.com;/);
+    assert.match(page.headers.get('content-security-policy'), /frame-src https:\/\/challenges\.cloudflare\.com;/);
     assert.equal(page.headers.get('x-frame-options'), 'DENY');
     assert.equal(page.headers.get('strict-transport-security'), 'max-age=31536000; includeSubDomains');
     for (const { key, value } of headers) assert.equal(page.headers.get(key), value);
@@ -230,4 +238,64 @@ test('HSTS is declared identically by the server and vercel.json', async () => {
   const headers = config.headers.find((rule) => rule.source === '/(.*)').headers;
   const hsts = headers.find((header) => header.key === 'Strict-Transport-Security');
   assert.equal(hsts?.value, HSTS_HEADER_VALUE);
+});
+
+test('voter cookie: only server-signed ids verify, tampering is rejected', () => {
+  const secret = 'test-voter-secret-0123456789abcdef';
+  const id = '123e4567-e89b-42d3-a456-426614174000';
+  const cookie = signVoterId(id, secret);
+  assert.equal(verifyVoterCookie(cookie, secret), id);
+  // Forged free-form id (the old client voterId attack) and tampered values.
+  assert.equal(verifyVoterCookie(id, secret), null);
+  assert.equal(verifyVoterCookie(`${id}.forged`, secret), null);
+  assert.equal(verifyVoterCookie(signVoterId(id, 'another-secret'), secret), null);
+  assert.equal(verifyVoterCookie(cookie.replace(id, '123e4567-e89b-42d3-a456-426614174001'), secret), null);
+  assert.equal(verifyVoterCookie('', secret), null);
+  assert.equal(verifyVoterCookie(undefined, secret), null);
+});
+
+test('vote rate-limit decision: generous ceilings, retry-after when exceeded', () => {
+  const windowMs = 15 * 60 * 1000;
+  const windowStart = rateWindowStart(1_700_000_000_000, windowMs);
+  assert.equal(decideRateLimit({ hitCount: 60, limit: 60, windowStart, windowMs, nowMs: windowStart + 1000 }).allowed, true);
+  const over = decideRateLimit({ hitCount: 61, limit: 60, windowStart, windowMs, nowMs: windowStart + 1000 });
+  assert.equal(over.allowed, false);
+  assert.ok(over.retryAfterSec > 0);
+  assert.notEqual(rateLimitKey('poll-vote', 'ip:1.2.3.4'), rateLimitKey('poll-vote-post', 'ip:1.2.3.4:post:9'));
+});
+
+test('TOTP matches RFC vectors and accepts only the neighbouring window', () => {
+  const secretBytes = Buffer.from('12345678901234567890', 'ascii');
+  // RFC 4226 Appendix D.
+  assert.equal(totpCode(secretBytes, 0), '755224');
+  assert.equal(totpCode(secretBytes, 1), '287082');
+  assert.equal(totpCode(secretBytes, 2), '359152');
+  const base32 = 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ';
+  assert.deepEqual(decodeBase32(base32), secretBytes);
+  // RFC 6238: T=59s is counter 1.
+  assert.equal(verifyTotp(base32, '287082', 59000), 1);
+  assert.equal(verifyTotp(base32, '755224', 59000), 0);
+  assert.equal(verifyTotp(base32, '359152', 59000), 2);
+  assert.equal(verifyTotp(base32, '000000', 59000), null);
+  assert.equal(verifyTotp(base32, '28708', 59000), null);
+  assert.equal(verifyTotp('not!base32', '287082', 59000), null);
+});
+
+test('optional anti-abuse config: absent is off, half-set fails closed in production', () => {
+  assert.deepEqual(evaluateTurnstileConfig({}), { enabled: false, misconfigured: false, siteKey: null, blocked: false });
+  const full = evaluateTurnstileConfig({ TURNSTILE_SITE_KEY: 'site', TURNSTILE_SECRET_KEY: 'secret' });
+  assert.equal(full.enabled, true);
+  assert.equal(full.siteKey, 'site');
+  const halfDev = evaluateTurnstileConfig({ TURNSTILE_SITE_KEY: 'site' });
+  assert.equal(halfDev.misconfigured, true);
+  assert.equal(halfDev.blocked, false);
+  assert.equal(halfDev.siteKey, null);
+  assert.equal(evaluateTurnstileConfig({ TURNSTILE_SECRET_KEY: 'secret', VERCEL: '1' }).blocked, true);
+
+  assert.deepEqual(evaluateTotpConfig({}), { enabled: false, invalid: false, blocked: false });
+  assert.equal(evaluateTotpConfig({ ADMIN_TOTP_SECRET: 'GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ' }).enabled, true);
+  const badDev = evaluateTotpConfig({ ADMIN_TOTP_SECRET: 'short' });
+  assert.equal(badDev.invalid, true);
+  assert.equal(badDev.blocked, false);
+  assert.equal(evaluateTotpConfig({ ADMIN_TOTP_SECRET: '!!!', NODE_ENV: 'production' }).blocked, true);
 });
