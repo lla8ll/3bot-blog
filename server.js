@@ -729,6 +729,139 @@ function isOwnedCloudinaryAsset(url, publicId, expectedType) {
   }
 }
 
+
+// --- Cloudflare R2 media storage (optional; Cloudinary remains fallback) ---
+// When all five R2_* variables are set, R2 is the default upload provider.
+// Legacy Cloudinary assets keep working for display, verification of any
+// still-pending upload, and deletion. R2 object ids are stored in the same
+// media_uploads/posts/users columns with an "r2:" prefix.
+
+export const R2_ENV_VARS = ['R2_ACCOUNT_ID', 'R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY', 'R2_BUCKET', 'R2_PUBLIC_URL'];
+
+export function isR2Configured(env = process.env) {
+  return R2_ENV_VARS.every((name) => String(env?.[name] || '').trim());
+}
+
+export function mediaProvider(env = process.env) {
+  if (isR2Configured(env)) return 'r2';
+  if (env?.CLOUDINARY_CLOUD_NAME && env?.CLOUDINARY_API_KEY && env?.CLOUDINARY_API_SECRET) return 'cloudinary';
+  return null;
+}
+
+export const R2_CONTENT_TYPES = {
+  image: { 'image/jpeg': 'jpg', 'image/png': 'png', 'image/webp': 'webp', 'image/gif': 'gif' },
+  video: { 'video/mp4': 'mp4', 'video/webm': 'webm' }
+};
+
+export function r2ExtensionFor(contentType, resourceType) {
+  return R2_CONTENT_TYPES[resourceType]?.[String(contentType || '').toLowerCase()] || null;
+}
+
+export function r2ObjectKey(ownerKey, resourceType, contentType, uuid = crypto.randomUUID()) {
+  const ext = r2ExtensionFor(contentType, resourceType);
+  if (!ext || !ownerKey) return null;
+  const owner = String(ownerKey).replace(':', '-').replace(/[^a-zA-Z0-9_-]/g, '');
+  if (!owner) return null;
+  return `posts/${owner}/${uuid}.${ext}`;
+}
+
+export function r2PublicUrl(key, env = process.env) {
+  const base = String(env?.R2_PUBLIC_URL || '').replace(/\/+$/, '');
+  if (!base || !key) return null;
+  return `${base}/${key.split('/').map(encodeURIComponent).join('/')}`;
+}
+
+export function isOwnedR2Asset(url, publicId, expectedType, env = process.env) {
+  if (!isR2Configured(env) || !url || !String(publicId || '').startsWith('r2:')) return false;
+  const key = String(publicId).slice(3);
+  const pattern = expectedType === 'video'
+    ? /^posts\/[a-zA-Z0-9_-]+\/[0-9a-f-]{36}\.(mp4|webm)$/i
+    : /^posts\/[a-zA-Z0-9_-]+\/[0-9a-f-]{36}\.(jpg|png|webp|gif)$/i;
+  if (!pattern.test(key)) return false;
+  return String(url) === r2PublicUrl(key, env);
+}
+
+function sha256Hex(value) { return crypto.createHash('sha256').update(value).digest('hex'); }
+function hmac(key, value) { return crypto.createHmac('sha256', key).update(value).digest(); }
+
+function r2SigningKey(secret, dateStamp) {
+  let key = hmac(`AWS4${secret}`, dateStamp);
+  key = hmac(key, 'auto');
+  key = hmac(key, 's3');
+  return hmac(key, 'aws4_request');
+}
+
+function encodeR2Path(bucket, key) {
+  return `/${[bucket, ...key.split('/')].map((part) => encodeURIComponent(part)).join('/')}`;
+}
+
+// Presigned PUT URL (SigV4, query-string auth) for direct browser upload.
+// Content-Type is signed, so the browser must send exactly that header.
+export function r2PresignedPutUrl({ key, contentType, expiresSec = 600, now = new Date(), env = process.env }) {
+  if (!isR2Configured(env) || !key || !contentType) return null;
+  const host = `${env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`;
+  const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, '');
+  const dateStamp = amzDate.slice(0, 8);
+  const scope = `${dateStamp}/auto/s3/aws4_request`;
+  const params = new URLSearchParams({
+    'X-Amz-Algorithm': 'AWS4-HMAC-SHA256',
+    'X-Amz-Credential': `${env.R2_ACCESS_KEY_ID}/${scope}`,
+    'X-Amz-Date': amzDate,
+    'X-Amz-Expires': String(expiresSec),
+    'X-Amz-SignedHeaders': 'content-type;host'
+  });
+  const canonicalQuery = [...params.entries()]
+    .sort(([a], [b]) => a.localeCompare(b))
+    .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join('&');
+  const canonicalRequest = [
+    'PUT', encodeR2Path(env.R2_BUCKET, key), canonicalQuery,
+    `content-type:${contentType}\nhost:${host}\n`, 'content-type;host', 'UNSIGNED-PAYLOAD'
+  ].join('\n');
+  const stringToSign = ['AWS4-HMAC-SHA256', amzDate, scope, sha256Hex(canonicalRequest)].join('\n');
+  const signature = crypto.createHmac('sha256', r2SigningKey(env.R2_SECRET_ACCESS_KEY, dateStamp))
+    .update(stringToSign).digest('hex');
+  return `https://${host}${encodeR2Path(env.R2_BUCKET, key)}?${canonicalQuery}&X-Amz-Signature=${signature}`;
+}
+
+// Signed HEAD/DELETE request headers (SigV4, Authorization header auth).
+export function r2SignedRequest({ method, key, now = new Date(), env = process.env }) {
+  if (!isR2Configured(env) || !key) return null;
+  const host = `${env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`;
+  const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, '');
+  const dateStamp = amzDate.slice(0, 8);
+  const scope = `${dateStamp}/auto/s3/aws4_request`;
+  const canonicalRequest = [
+    method, encodeR2Path(env.R2_BUCKET, key), '',
+    `host:${host}\nx-amz-content-sha256:UNSIGNED-PAYLOAD\nx-amz-date:${amzDate}\n`,
+    'host;x-amz-content-sha256;x-amz-date', 'UNSIGNED-PAYLOAD'
+  ].join('\n');
+  const stringToSign = ['AWS4-HMAC-SHA256', amzDate, scope, sha256Hex(canonicalRequest)].join('\n');
+  const signature = crypto.createHmac('sha256', r2SigningKey(env.R2_SECRET_ACCESS_KEY, dateStamp))
+    .update(stringToSign).digest('hex');
+  return {
+    url: `https://${host}${encodeR2Path(env.R2_BUCKET, key)}`,
+    headers: {
+      Authorization: `AWS4-HMAC-SHA256 Credential=${env.R2_ACCESS_KEY_ID}/${scope}, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=${signature}`,
+      'x-amz-content-sha256': 'UNSIGNED-PAYLOAD',
+      'x-amz-date': amzDate
+    }
+  };
+}
+
+export function evaluateR2Head(head, expectedType, maxBytes = maxMediaBytes) {
+  if (!head || typeof head !== 'object') return { ok: false, reason: 'missing' };
+  const bytes = Number(head.contentLength);
+  if (!Number.isFinite(bytes) || bytes < 0) return { ok: false, reason: 'missing' };
+  if (!r2ExtensionFor(head.contentType, expectedType)) return { ok: false, reason: 'format' };
+  if (bytes > maxBytes) return { ok: false, reason: 'too_large' };
+  return { ok: true, reason: null };
+}
+
+function isOwnedMediaAsset(url, publicId, expectedType) {
+  return isOwnedCloudinaryAsset(url, publicId, expectedType)
+    || isOwnedR2Asset(url, publicId, expectedType);
+}
+
 // --- Pure security helpers (exported for unit tests) ---
 
 export function ownerKeyForPublisher(publisher) {
@@ -1171,8 +1304,8 @@ app.disable('x-powered-by');
 app.use((req, res, next) => {
   res.setHeader('Content-Security-Policy', [
     "default-src 'self'", "script-src 'self' https://challenges.cloudflare.com", "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
-    "font-src 'self' https://fonts.gstatic.com", "img-src 'self' data: blob: https://res.cloudinary.com",
-    "media-src 'self' blob: https://res.cloudinary.com", "connect-src 'self' https://api.cloudinary.com https://challenges.cloudflare.com",
+    "font-src 'self' https://fonts.gstatic.com", "img-src 'self' data: blob: https://res.cloudinary.com https://*.r2.dev https://*.r2.cloudflarestorage.com",
+    "media-src 'self' blob: https://res.cloudinary.com https://*.r2.dev https://*.r2.cloudflarestorage.com", "connect-src 'self' https://api.cloudinary.com https://challenges.cloudflare.com https://*.r2.dev https://*.r2.cloudflarestorage.com",
     "frame-src https://challenges.cloudflare.com",
     "base-uri 'none'", "object-src 'none'", "frame-ancestors 'none'", "form-action 'self'"
   ].join('; '));
@@ -1743,7 +1876,7 @@ app.patch('/api/auth/profile', requireUser, async (req, res) => {
     } else {
       avatarUrl = String(req.body.avatarUrl || '').trim();
       avatarPublicId = String(req.body.avatarPublicId || '').trim();
-      if (!isCloudinaryConfigured() || !isOwnedCloudinaryAsset(avatarUrl, avatarPublicId, 'image')) {
+      if (!mediaProvider() || !isOwnedMediaAsset(avatarUrl, avatarPublicId, 'image')) {
         return res.status(400).json({ error: 'رابط الصورة الشخصية غير صالح أو لا ينتمي إلى حساب التخزين.' });
       }
       const prepared = await prepareSignedAttachment(avatarPublicId, ownerKey, 'image')
@@ -2000,6 +2133,26 @@ app.get('/api/posts/:id', async (req, res) => {
   }
 });
 
+async function destroyR2Asset(publicId) {
+  if (!String(publicId || '').startsWith('r2:') || !isR2Configured()) return false;
+  const signed = r2SignedRequest({ method: 'DELETE', key: String(publicId).slice(3) });
+  if (!signed) return false;
+  try {
+    const response = await fetch(signed.url, {
+      method: 'DELETE', headers: signed.headers, signal: AbortSignal.timeout(5000)
+    });
+    return response.ok || response.status === 404;
+  } catch {
+    return false;
+  }
+}
+
+async function destroyMediaAsset(publicId, postType) {
+  return String(publicId || '').startsWith('r2:')
+    ? destroyR2Asset(publicId)
+    : destroyCloudinaryAsset(publicId, postType);
+}
+
 async function destroyCloudinaryAsset(publicId, postType) {
   if (!publicId || !isCloudinaryConfigured()) return false;
   configureCloudinary();
@@ -2031,7 +2184,7 @@ async function releaseMediaAsset(publicId, postType) {
     if (await countMediaReferences(publicId) > 0) return;
     // Keep the ownership row if remote deletion failed so the asset stays
     // tracked instead of becoming an untracked orphan.
-    if (await destroyCloudinaryAsset(publicId, postType)) {
+    if (await destroyMediaAsset(publicId, postType)) {
       await pool.execute('DELETE FROM media_uploads WHERE public_id = ?', [publicId]);
     }
   } catch {
@@ -2053,7 +2206,7 @@ async function cleanupOrphanUploads(limit = 3) {
 
 // Serialize disposal with claimMediaUpload. A selected candidate may have
 // become attached while the cleanup worker was waiting for a connection.
-export async function discardPendingUpload(database, publicId, type, destroy = destroyCloudinaryAsset) {
+export async function discardPendingUpload(database, publicId, type, destroy = destroyMediaAsset) {
   const connection = await database.getConnection();
   try {
     await connection.beginTransaction();
@@ -2077,6 +2230,26 @@ export async function discardPendingUpload(database, publicId, type, destroy = d
 // format/type and within the size cap. Returns one of:
 // { ok: true } | { ok: false, kind: 'invalid' } | { ok: false, kind: 'transient' }
 async function verifySignedAsset(publicId, expectedType) {
+  if (String(publicId || '').startsWith('r2:')) {
+    if (!isR2Configured()) return { ok: false, kind: 'transient', reason: 'lookup_failed' };
+    const signed = r2SignedRequest({ method: 'HEAD', key: String(publicId).slice(3) });
+    let response;
+    try {
+      response = await fetch(signed.url, {
+        method: 'HEAD', headers: signed.headers, signal: AbortSignal.timeout(5000)
+      });
+    } catch {
+      return { ok: false, kind: 'transient', reason: 'lookup_failed' };
+    }
+    if (response.status === 404) return { ok: false, kind: 'invalid', reason: 'missing' };
+    if (!response.ok) return { ok: false, kind: 'transient', reason: 'lookup_failed' };
+    const evaluation = evaluateR2Head({
+      contentLength: response.headers.get('content-length'),
+      contentType: (response.headers.get('content-type') || '').split(';')[0].trim()
+    }, expectedType);
+    if (!evaluation.ok) return { ok: false, kind: 'invalid', reason: evaluation.reason };
+    return { ok: true };
+  }
   configureCloudinary();
   let resource;
   try {
@@ -2127,6 +2300,35 @@ async function claimMediaUpload(connection, publicId, ownerKey, expectedType) {
 }
 
 app.post('/api/uploads/sign', requirePublisher, uploadSignLimiter, async (req, res) => {
+  const requestedType = String(req.body?.resourceType || '');
+  if (isR2Configured()) {
+    if (requestedType !== 'image' && requestedType !== 'video') {
+      return res.status(400).json({ error: 'نوع الملف غير صالح.' });
+    }
+    const contentType = String(req.body?.contentType || '').toLowerCase();
+    const ownerKey = ownerKeyForPublisher(req.publisher);
+    const key = r2ObjectKey(ownerKey, requestedType, contentType);
+    if (!key) return res.status(400).json({ error: 'صيغة الملف غير مدعومة أو لا تطابق نوع المشاركة.' });
+    const publicId = `r2:${key}`;
+    try {
+      await pool.execute(
+        "INSERT INTO media_uploads (public_id, owner_key, resource_type, status) VALUES (?, ?, ?, 'pending')",
+        [publicId, ownerKey, requestedType]
+      );
+      await cleanupOrphanUploads().catch(() => {});
+    } catch {
+      return res.status(500).json({ error: 'تعذر تجهيز رفع الملف الآن. حاول مجددًا.' });
+    }
+    return res.json({
+      provider: 'r2',
+      uploadUrl: r2PresignedPutUrl({ key, contentType }),
+      mediaUrl: r2PublicUrl(key),
+      mediaPublicId: publicId,
+      contentType,
+      resourceType: requestedType,
+      maxFileBytes: maxMediaBytes
+    });
+  }
   if (!isCloudinaryConfigured()) {
     return res.status(503).json({ error: 'رفع الوسائط غير متاح حاليًا لأن خدمة التخزين غير مُعدّة.' });
   }
@@ -2169,6 +2371,7 @@ app.post('/api/uploads/sign', requirePublisher, uploadSignLimiter, async (req, r
   );
   const cloudName = process.env.CLOUDINARY_CLOUD_NAME;
   res.json({
+    provider: 'cloudinary',
     cloudName,
     apiKey: process.env.CLOUDINARY_API_KEY,
     timestamp,
@@ -2209,8 +2412,8 @@ app.post('/api/posts', requirePublisher, createPostLimiter, async (req, res) => 
     const providedUrl = String(req.body?.mediaUrl || '').trim();
     const providedId = String(req.body?.mediaPublicId || '').trim();
     if (!providedUrl || !providedId) return res.status(400).json({ error: 'اختر ملف الوسائط المطلوب.' });
-    if (!isCloudinaryConfigured()) return res.status(503).json({ error: 'رفع الوسائط غير متاح حاليًا لأن خدمة التخزين غير مُعدّة.' });
-    if (!isOwnedCloudinaryAsset(providedUrl, providedId, type)) {
+    if (!mediaProvider()) return res.status(503).json({ error: 'رفع الوسائط غير متاح حاليًا لأن خدمة التخزين غير مُعدّة.' });
+    if (!isOwnedMediaAsset(providedUrl, providedId, type)) {
       return res.status(400).json({ error: 'رابط الوسائط غير صالح أو لا ينتمي إلى حساب التخزين.' });
     }
     const prepared = await prepareSignedAttachment(providedId, ownerKey, type)

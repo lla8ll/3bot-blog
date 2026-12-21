@@ -45,7 +45,15 @@ import {
   encodePostCursor,
   excerptContent,
   parsePageLimit,
-  shortAltText
+  shortAltText,
+  evaluateR2Head,
+  isOwnedR2Asset,
+  isR2Configured,
+  mediaProvider,
+  r2ObjectKey,
+  r2PresignedPutUrl,
+  r2PublicUrl,
+  r2SignedRequest
 } from '../server.js';
 
 test('media ownership: only the pending owner may attach, with matching type', () => {
@@ -531,4 +539,60 @@ test('short alt text collapses whitespace and caps length', () => {
   assert.equal(shortAltText('  مرحبا\nبالعالم  '), 'مرحبا بالعالم');
   assert.equal(shortAltText(''), 'صورة منشورة');
   assert.ok([...shortAltText('أ'.repeat(300))].length <= 120);
+});
+
+
+const R2_TEST_ENV = {
+  R2_ACCOUNT_ID: 'testaccount',
+  R2_ACCESS_KEY_ID: 'TESTACCESSKEY',
+  R2_SECRET_ACCESS_KEY: 'test-secret-not-real',
+  R2_BUCKET: '3bot-blog-media',
+  R2_PUBLIC_URL: 'https://pub-test.r2.dev'
+};
+
+test('R2 provider decision: all five vars win, partial config falls back', () => {
+  assert.equal(isR2Configured(R2_TEST_ENV), true);
+  assert.equal(mediaProvider(R2_TEST_ENV), 'r2');
+  const partial = { ...R2_TEST_ENV, R2_BUCKET: '' };
+  assert.equal(isR2Configured(partial), false);
+  assert.equal(mediaProvider({ ...partial, CLOUDINARY_CLOUD_NAME: 'c', CLOUDINARY_API_KEY: 'k', CLOUDINARY_API_SECRET: 's' }), 'cloudinary');
+  assert.equal(mediaProvider({}), null);
+});
+
+test('R2 object keys carry the owner prefix and a type-matched extension', () => {
+  const uuid = '123e4567-e89b-12d3-a456-426614174000';
+  assert.equal(r2ObjectKey('user:7', 'image', 'image/png', uuid), `posts/user-7/${uuid}.png`);
+  assert.equal(r2ObjectKey('admin', 'video', 'video/mp4', uuid), `posts/admin/${uuid}.mp4`);
+  assert.equal(r2ObjectKey('user:7', 'image', 'video/mp4', uuid), null);
+  assert.equal(r2ObjectKey('user:7', 'image', 'image/svg+xml', uuid), null);
+  assert.equal(r2PublicUrl(`posts/user-7/${uuid}.png`, R2_TEST_ENV),
+    `https://pub-test.r2.dev/posts/user-7/${uuid}.png`);
+  assert.equal(isOwnedR2Asset(`https://pub-test.r2.dev/posts/user-7/${uuid}.png`, `r2:posts/user-7/${uuid}.png`, 'image', R2_TEST_ENV), true);
+  assert.equal(isOwnedR2Asset('https://evil.example/x.png', `r2:posts/user-7/${uuid}.png`, 'image', R2_TEST_ENV), false);
+  assert.equal(isOwnedR2Asset(`https://pub-test.r2.dev/posts/user-7/${uuid}.png`, `r2:posts/user-7/${uuid}.png`, 'video', R2_TEST_ENV), false);
+});
+
+test('R2 SigV4 presigned PUT and signed HEAD are deterministic and scoped', () => {
+  const now = new Date('2026-12-21T00:00:00Z');
+  const key = 'posts/user-7/123e4567-e89b-12d3-a456-426614174000.png';
+  const url = r2PresignedPutUrl({ key, contentType: 'image/png', now, env: R2_TEST_ENV });
+  assert.ok(url.startsWith(`https://testaccount.r2.cloudflarestorage.com/3bot-blog-media/${key}?`));
+  assert.match(url, /X-Amz-Algorithm=AWS4-HMAC-SHA256/);
+  assert.match(url, /X-Amz-Expires=600/);
+  assert.match(url, /X-Amz-SignedHeaders=content-type%3Bhost/);
+  assert.match(url, /X-Amz-Signature=[0-9a-f]{64}$/);
+  assert.equal(url, r2PresignedPutUrl({ key, contentType: 'image/png', now, env: R2_TEST_ENV }));
+  assert.notEqual(url, r2PresignedPutUrl({ key, contentType: 'image/jpeg', now, env: R2_TEST_ENV }));
+  const head = r2SignedRequest({ method: 'HEAD', key, now, env: R2_TEST_ENV });
+  assert.equal(head.url, `https://testaccount.r2.cloudflarestorage.com/3bot-blog-media/${key}`);
+  assert.match(head.headers.Authorization, /^AWS4-HMAC-SHA256 Credential=TESTACCESSKEY\/20261221\/auto\/s3\/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=[0-9a-f]{64}$/);
+  assert.equal(r2PresignedPutUrl({ key, contentType: 'image/png', now, env: {} }), null);
+});
+
+test('R2 HEAD evaluation enforces type and the 25MB cap', () => {
+  assert.deepEqual(evaluateR2Head({ contentLength: '1024', contentType: 'image/png' }, 'image'), { ok: true, reason: null });
+  assert.equal(evaluateR2Head({ contentLength: String(26 * 1024 * 1024), contentType: 'image/png' }, 'image').reason, 'too_large');
+  assert.equal(evaluateR2Head({ contentLength: '10', contentType: 'text/html' }, 'image').reason, 'format');
+  assert.equal(evaluateR2Head({ contentLength: '10', contentType: 'video/mp4' }, 'image').reason, 'format');
+  assert.equal(evaluateR2Head({}, 'image').reason, 'missing');
 });
