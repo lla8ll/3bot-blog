@@ -142,9 +142,9 @@ form.addEventListener('submit', async (event) => {
     showMessage('تم تسجيل الدخول. جارٍ فتح صفحتك...', false);
     location.href = `/u/${encodeURIComponent(data.user.username)}`;
   } catch (error) {
-    showMessage(error.message || 'تعذر الاتصال بالموقع. حاول مجددًا.');
     submitButton.disabled = false;
     setMode(mode, { updateUrl: false });
+    showMessage(error.message || 'تعذر الاتصال بالموقع. حاول مجددًا.');
   }
 });
 

@@ -165,6 +165,7 @@ async function initializeSchema() {
     avatar_public_id VARCHAR(255) NULL,
     password_hash VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
     recovery_code_hash VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL,
+    session_version INT UNSIGNED NOT NULL DEFAULT 0,
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     UNIQUE KEY uq_users_username (username)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
@@ -197,6 +198,22 @@ async function initializeSchema() {
     INDEX idx_poll_votes_option (option_id),
     CONSTRAINT fk_poll_votes_post FOREIGN KEY (post_id) REFERENCES posts(id) ON DELETE CASCADE,
     CONSTRAINT fk_poll_votes_option FOREIGN KEY (option_id) REFERENCES poll_options(id) ON DELETE CASCADE
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
+  await pool.query(`CREATE TABLE IF NOT EXISTS media_uploads (
+    public_id VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL PRIMARY KEY,
+    owner_key VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    resource_type ENUM('image','video') NOT NULL,
+    status ENUM('pending','attached') NOT NULL DEFAULT 'pending',
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    attached_at TIMESTAMP NULL DEFAULT NULL,
+    INDEX idx_media_uploads_owner_status (owner_key, status),
+    INDEX idx_media_uploads_status_created (status, created_at)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
+  await pool.query(`CREATE TABLE IF NOT EXISTS rate_limits (
+    rate_key VARCHAR(191) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY,
+    window_start BIGINT NOT NULL,
+    hit_count INT UNSIGNED NOT NULL DEFAULT 0,
+    INDEX idx_rate_limits_window (window_start)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
   await ensureMediaPublicIdColumn();
   await ensureIsHiddenColumn();
@@ -260,7 +277,8 @@ async function ensureUserProfileColumns() {
     ['bio', 'VARCHAR(300) NULL'],
     ['avatar_url', 'VARCHAR(512) NULL'],
     ['avatar_public_id', 'VARCHAR(255) NULL'],
-    ['recovery_code_hash', 'VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL']
+    ['recovery_code_hash', 'VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL'],
+    ['session_version', 'INT UNSIGNED NOT NULL DEFAULT 0']
   ];
   for (const [name, definition] of columns) {
     const [rows] = await pool.query(
@@ -349,6 +367,73 @@ function isOwnedCloudinaryAsset(url, publicId, expectedType) {
   }
 }
 
+// --- Pure security helpers (exported for unit tests) ---
+
+export function ownerKeyForPublisher(publisher) {
+  if (!publisher) return null;
+  if (publisher.isAdmin) return 'admin';
+  const id = publisher.authorId ?? publisher.user?.id;
+  return id == null ? null : `user:${id}`;
+}
+
+export function canAttachMedia(row, ownerKey, resourceType) {
+  return Boolean(
+    row
+    && ownerKey
+    && row.owner_key === ownerKey
+    && row.status === 'pending'
+    && row.resource_type === resourceType
+  );
+}
+
+const ALLOWED_CLOUDINARY_FORMATS = {
+  image: new Set(['jpg', 'jpeg', 'png', 'webp', 'gif']),
+  video: new Set(['mp4', 'webm'])
+};
+
+export function evaluateCloudinaryAsset(resource, expectedType, maxBytes = maxMediaBytes) {
+  if (!resource || typeof resource !== 'object') return { ok: false, reason: 'missing' };
+  if (resource.resource_type !== expectedType) return { ok: false, reason: 'type' };
+  const format = String(resource.format || '').toLowerCase();
+  if (!ALLOWED_CLOUDINARY_FORMATS[expectedType]?.has(format)) return { ok: false, reason: 'format' };
+  const bytes = Number(resource.bytes);
+  if (!Number.isFinite(bytes) || bytes < 0) return { ok: false, reason: 'missing' };
+  if (bytes > maxBytes) return { ok: false, reason: 'too_large' };
+  return { ok: true, reason: null };
+}
+
+export function isSessionVersionCurrent(tokenVersion, databaseVersion) {
+  const token = tokenVersion == null ? 0 : Number(tokenVersion);
+  const database = databaseVersion == null ? 0 : Number(databaseVersion);
+  return Number.isInteger(token) && token >= 0 && token === database;
+}
+
+export function adminPasswordFingerprint(
+  password = process.env.ADMIN_PASSWORD,
+  secret = process.env.SESSION_SECRET
+) {
+  if (!password || !secret) return null;
+  return crypto.createHmac('sha256', String(secret))
+    .update(`admin-password:${String(password)}`)
+    .digest('hex');
+}
+
+export function rateWindowStart(nowMs, windowMs) {
+  return Math.floor(nowMs / windowMs) * windowMs;
+}
+
+export function rateLimitKey(scope, part) {
+  return crypto.createHash('sha256').update(`${scope}\0${String(part ?? '')}`).digest('hex');
+}
+
+export function decideRateLimit({ hitCount, limit, windowStart, windowMs, nowMs }) {
+  const allowed = Number(hitCount) <= Number(limit);
+  const retryAfterSec = allowed
+    ? 0
+    : Math.max(1, Math.ceil((Number(windowStart) + Number(windowMs) - Number(nowMs)) / 1000));
+  return { allowed, retryAfterSec };
+}
+
 function isAdminEnabled() {
   return Boolean(process.env.ADMIN_PASSWORD && process.env.SESSION_SECRET);
 }
@@ -426,13 +511,13 @@ function safeEqualString(provided, expected) {
   return contentEqual && a.length === b.length;
 }
 
-function signSession(payload) {
+export function signSession(payload) {
   const body = Buffer.from(JSON.stringify(payload)).toString('base64url');
   const sig = crypto.createHmac('sha256', process.env.SESSION_SECRET).update(body).digest('base64url');
   return `${body}.${sig}`;
 }
 
-function verifySession(token) {
+export function verifySession(token) {
   if (!token || !process.env.SESSION_SECRET) return null;
   try {
     const dot = String(token).indexOf('.');
@@ -500,7 +585,12 @@ function clearUserSessionCookie(req, res) {
 function readAdminSession(req) {
   if (!isAdminEnabled()) return null;
   const payload = verifySession(parseCookies(req)[SESSION_COOKIE]);
-  return payload?.role === 'admin' ? payload : null;
+  if (payload?.role !== 'admin') return null;
+  // Sessions issued before the fingerprint existed are rejected on purpose:
+  // changing ADMIN_PASSWORD must invalidate every admin session.
+  const expected = adminPasswordFingerprint();
+  if (!payload.pf || !expected || !safeEqualString(payload.pf, expected)) return null;
+  return payload;
 }
 
 function readUserSession(req) {
@@ -514,10 +604,12 @@ async function loadCurrentUser(req) {
   const session = readUserSession(req);
   if (!session) return null;
   const [rows] = await pool.execute(
-    'SELECT id, username, display_name AS displayName, bio, avatar_url AS avatarUrl, created_at AS createdAt FROM users WHERE id = ?',
+    'SELECT id, username, display_name AS displayName, bio, avatar_url AS avatarUrl, session_version AS sessionVersion, created_at AS createdAt FROM users WHERE id = ?',
     [String(session.sub)]
   );
-  return rows.length ? publicUser(rows[0]) : null;
+  if (!rows.length) return null;
+  if (!isSessionVersionCurrent(session.sv, rows[0].sessionVersion)) return null;
+  return publicUser(rows[0]);
 }
 
 function requireAdmin(req, res, next) {
@@ -573,7 +665,6 @@ app.use((req, res, next) => {
 const skipDatabasePaths = new Set([
   '/api/admin/session',
   '/api/admin/status',
-  '/api/admin/login',
   '/api/admin/logout',
   '/api/auth/logout'
 ]);
@@ -588,6 +679,9 @@ app.use((req, res, next) => {
 });
 app.use(express.json({ limit: JSON_BODY_LIMIT }));
 
+// The general API limiter stays in memory (best-effort flood protection only).
+// Sensitive routes use the database-backed limiter below so limits hold across
+// every serverless instance.
 const apiLimiter = rateLimit({
   windowMs: 15 * 60 * 1000,
   limit: 120,
@@ -595,50 +689,130 @@ const apiLimiter = rateLimit({
   legacyHeaders: false,
   message: { error: 'طلبات كثيرة خلال فترة قصيرة. حاول مجددًا بعد قليل.' }
 });
-const createPostLimiter = rateLimit({
+
+function requestIp(req) {
+  return String(req.ip || req.socket?.remoteAddress || 'unknown').replace(/^::ffff:/, '');
+}
+
+async function incrementRateLimit(key, windowStart) {
+  // Atomic fixed-window increment. Assignments in ON DUPLICATE KEY UPDATE are
+  // evaluated left to right, so hit_count sees the previous window_start.
+  await pool.execute(
+    `INSERT INTO rate_limits (rate_key, window_start, hit_count) VALUES (?, ?, 1)
+     ON DUPLICATE KEY UPDATE
+       hit_count = IF(window_start < VALUES(window_start), 1, hit_count + 1),
+       window_start = GREATEST(window_start, VALUES(window_start))`,
+    [key, windowStart]
+  );
+  const [rows] = await pool.execute(
+    'SELECT window_start AS windowStart, hit_count AS hitCount FROM rate_limits WHERE rate_key = ?',
+    [key]
+  );
+  return rows[0] || { windowStart, hitCount: 1 };
+}
+
+async function decrementRateLimit(key, windowStart) {
+  await pool.execute(
+    'UPDATE rate_limits SET hit_count = GREATEST(hit_count - 1, 0) WHERE rate_key = ? AND window_start = ?',
+    [key, windowStart]
+  );
+}
+
+function cleanupRateLimitsOpportunistically(nowMs) {
+  if (Math.random() >= 0.02) return;
+  pool.execute('DELETE FROM rate_limits WHERE window_start < ?', [nowMs - 7 * 24 * 60 * 60 * 1000])
+    .catch(() => {});
+}
+
+// keysFor(req) returns the raw key parts (e.g. IP, username); only their
+// SHA-256 hashes are stored. With skipSuccessfulRequests the hit is rolled
+// back when the response succeeds, so only failures count.
+function dbRateLimit({ scope, windowMs, limit, message, keysFor, skipSuccessfulRequests = false }) {
+  return async (req, res, next) => {
+    if (!pool) {
+      return res.status(503).json({ error: 'تعذر التحقق من حدود المحاولات الآن. حاول مجددًا بعد قليل.' });
+    }
+    const nowMs = Date.now();
+    const windowStart = rateWindowStart(nowMs, windowMs);
+    const keys = [...new Set(keysFor(req).filter((part) => part != null && part !== ''))]
+      .map((part) => rateLimitKey(scope, part));
+    try {
+      let retryAfterSec = 0;
+      for (const key of keys) {
+        const row = await incrementRateLimit(key, windowStart);
+        const decision = decideRateLimit({
+          hitCount: row.hitCount,
+          limit,
+          windowStart: Number(row.windowStart),
+          windowMs,
+          nowMs
+        });
+        if (!decision.allowed) retryAfterSec = Math.max(retryAfterSec, decision.retryAfterSec);
+      }
+      cleanupRateLimitsOpportunistically(nowMs);
+      if (retryAfterSec > 0) {
+        res.setHeader('Retry-After', String(retryAfterSec));
+        return res.status(429).json({ error: message });
+      }
+      if (skipSuccessfulRequests) {
+        res.on('finish', () => {
+          if (res.statusCode < 400) {
+            for (const key of keys) decrementRateLimit(key, windowStart).catch(() => {});
+          }
+        });
+      }
+      return next();
+    } catch {
+      // Fail closed: never let a database error bypass the limit.
+      return res.status(503).json({ error: 'تعذر التحقق من حدود المحاولات الآن. حاول مجددًا بعد قليل.' });
+    }
+  };
+}
+
+const createPostLimiter = dbRateLimit({
+  scope: 'create-post',
   windowMs: 15 * 60 * 1000,
   limit: 12,
-  standardHeaders: 'draft-8',
-  legacyHeaders: false,
-  message: { error: 'وصلت إلى حد النشر المؤقت. حاول مجددًا بعد قليل.' }
+  message: 'وصلت إلى حد النشر المؤقت. حاول مجددًا بعد قليل.',
+  keysFor: (req) => [`ip:${requestIp(req)}`, ownerKeyForPublisher(req.publisher) ? `owner:${ownerKeyForPublisher(req.publisher)}` : null]
 });
-const uploadSignLimiter = rateLimit({
+const uploadSignLimiter = dbRateLimit({
+  scope: 'upload-sign',
   windowMs: 15 * 60 * 1000,
   limit: 20,
-  standardHeaders: 'draft-8',
-  legacyHeaders: false,
-  message: { error: 'طلبات كثيرة لتجهيز رفع الملفات. حاول مجددًا بعد قليل.' }
+  message: 'طلبات كثيرة لتجهيز رفع الملفات. حاول مجددًا بعد قليل.',
+  keysFor: (req) => [`ip:${requestIp(req)}`, ownerKeyForPublisher(req.publisher) ? `owner:${ownerKeyForPublisher(req.publisher)}` : null]
 });
-const loginLimiter = rateLimit({
+const loginLimiter = dbRateLimit({
+  scope: 'admin-login',
   windowMs: 15 * 60 * 1000,
   limit: 5,
-  standardHeaders: 'draft-8',
-  legacyHeaders: false,
   skipSuccessfulRequests: true,
-  message: { error: 'محاولات كثيرة لتسجيل الدخول. حاول مجددًا بعد 15 دقيقة.' }
+  message: 'محاولات كثيرة لتسجيل الدخول. حاول مجددًا بعد 15 دقيقة.',
+  keysFor: (req) => [`ip:${requestIp(req)}`]
 });
-const registerLimiter = rateLimit({
+const registerLimiter = dbRateLimit({
+  scope: 'register',
   windowMs: 60 * 60 * 1000,
   limit: 5,
-  standardHeaders: 'draft-8',
-  legacyHeaders: false,
-  message: { error: 'تم إنشاء حسابات كثيرة من هذا الاتصال. حاول مجددًا بعد ساعة.' }
+  message: 'تم إنشاء حسابات كثيرة من هذا الاتصال. حاول مجددًا بعد ساعة.',
+  keysFor: (req) => [`ip:${requestIp(req)}`]
 });
-const userLoginLimiter = rateLimit({
+const userLoginLimiter = dbRateLimit({
+  scope: 'user-login',
   windowMs: 15 * 60 * 1000,
   limit: 10,
-  standardHeaders: 'draft-8',
-  legacyHeaders: false,
   skipSuccessfulRequests: true,
-  message: { error: 'محاولات كثيرة لتسجيل الدخول. حاول مجددًا بعد 15 دقيقة.' }
+  message: 'محاولات كثيرة لتسجيل الدخول. حاول مجددًا بعد 15 دقيقة.',
+  keysFor: (req) => [`ip:${requestIp(req)}`, normalizeUsername(req.body?.username) ? `user:${normalizeUsername(req.body?.username)}` : null]
 });
-const recoverLimiter = rateLimit({
+const recoverLimiter = dbRateLimit({
+  scope: 'recover',
   windowMs: 15 * 60 * 1000,
   limit: 5,
-  standardHeaders: 'draft-8',
-  legacyHeaders: false,
   skipSuccessfulRequests: true,
-  message: { error: 'محاولات استعادة كثيرة. حاول مجددًا بعد 15 دقيقة.' }
+  message: 'محاولات استعادة كثيرة. حاول مجددًا بعد 15 دقيقة.',
+  keysFor: (req) => [`ip:${requestIp(req)}`, normalizeUsername(req.body?.username) ? `user:${normalizeUsername(req.body?.username)}` : null]
 });
 app.use('/api/', apiLimiter);
 
@@ -737,7 +911,7 @@ app.post('/api/auth/register', registerLimiter, async (req, res) => {
       [username, displayName, passwordHash, recoveryCodeHash]
     );
     const user = { id: String(result.insertId), username, displayName, bio: '', avatarUrl: null };
-    const token = signSession({ role: 'user', sub: user.id, exp: Date.now() + USER_SESSION_MAX_AGE_MS });
+    const token = signSession({ role: 'user', sub: user.id, sv: 0, exp: Date.now() + USER_SESSION_MAX_AGE_MS });
     setUserSessionCookie(req, res, token);
     res.status(201).json({ user, recoveryCode });
   } catch (error) {
@@ -759,7 +933,7 @@ app.post('/api/auth/login', userLoginLimiter, async (req, res) => {
   }
   try {
     const [rows] = await pool.execute(
-      'SELECT id, username, display_name AS displayName, password_hash AS passwordHash, created_at AS createdAt FROM users WHERE username = ?',
+      'SELECT id, username, display_name AS displayName, password_hash AS passwordHash, session_version AS sessionVersion, created_at AS createdAt FROM users WHERE username = ?',
       [username]
     );
     const row = rows[0] || null;
@@ -768,7 +942,7 @@ app.post('/api/auth/login', userLoginLimiter, async (req, res) => {
       return res.status(401).json({ error: 'اسم المستخدم أو كلمة المرور غير صحيحة.' });
     }
     const user = publicUser(row);
-    const token = signSession({ role: 'user', sub: user.id, exp: Date.now() + USER_SESSION_MAX_AGE_MS });
+    const token = signSession({ role: 'user', sub: user.id, sv: Number(row.sessionVersion || 0), exp: Date.now() + USER_SESSION_MAX_AGE_MS });
     setUserSessionCookie(req, res, token);
     res.json({ user });
   } catch {
@@ -817,11 +991,15 @@ app.post('/api/auth/recover', recoverLimiter, async (req, res) => {
     const newRecoveryCode = generateRecoveryCode();
     const recoveryCodeHash = await hashPassword(normalizeRecoveryCode(newRecoveryCode));
     await pool.execute(
-      'UPDATE users SET password_hash = ?, recovery_code_hash = ? WHERE id = ?',
+      'UPDATE users SET password_hash = ?, recovery_code_hash = ?, session_version = session_version + 1 WHERE id = ?',
       [passwordHash, recoveryCodeHash, String(row.id)]
     );
+    const [versionRows] = await pool.execute(
+      'SELECT session_version AS sessionVersion FROM users WHERE id = ?',
+      [String(row.id)]
+    );
     const user = publicUser(row);
-    const token = signSession({ role: 'user', sub: user.id, exp: Date.now() + USER_SESSION_MAX_AGE_MS });
+    const token = signSession({ role: 'user', sub: user.id, sv: Number(versionRows[0]?.sessionVersion || 0), exp: Date.now() + USER_SESSION_MAX_AGE_MS });
     setUserSessionCookie(req, res, token);
     res.json({ user, recoveryCode: newRecoveryCode });
   } catch {
@@ -843,9 +1021,16 @@ app.post('/api/auth/password', requireUser, async (req, res) => {
     const passwordOk = rows.length && await verifyPassword(currentPassword, rows[0].passwordHash);
     if (!passwordOk) return res.status(401).json({ error: 'كلمة المرور الحالية غير صحيحة.' });
     await pool.execute(
-      'UPDATE users SET password_hash = ? WHERE id = ?',
+      'UPDATE users SET password_hash = ?, session_version = session_version + 1 WHERE id = ?',
       [await hashPassword(newPassword), req.currentUser.id]
     );
+    const [versionRows] = await pool.execute(
+      'SELECT session_version AS sessionVersion FROM users WHERE id = ?',
+      [req.currentUser.id]
+    );
+    // Re-issue the current session at the new version; all other sessions die.
+    const token = signSession({ role: 'user', sub: req.currentUser.id, sv: Number(versionRows[0]?.sessionVersion || 0), exp: Date.now() + USER_SESSION_MAX_AGE_MS });
+    setUserSessionCookie(req, res, token);
     res.json({ ok: true });
   } catch {
     res.status(500).json({ error: 'تعذر تغيير كلمة المرور الآن.' });
@@ -882,6 +1067,7 @@ app.patch('/api/auth/profile', requireUser, async (req, res) => {
     return res.status(400).json({ error: 'النبذة يجب ألا تتجاوز 300 حرف.' });
   }
   const hasAvatarField = Object.prototype.hasOwnProperty.call(req.body || {}, 'avatarUrl');
+  const ownerKey = `user:${req.currentUser.id}`;
   let avatarUrl;
   let avatarPublicId;
   if (hasAvatarField) {
@@ -894,34 +1080,50 @@ app.patch('/api/auth/profile', requireUser, async (req, res) => {
       if (!isCloudinaryConfigured() || !isOwnedCloudinaryAsset(avatarUrl, avatarPublicId, 'image')) {
         return res.status(400).json({ error: 'رابط الصورة الشخصية غير صالح أو لا ينتمي إلى حساب التخزين.' });
       }
+      const prepared = await prepareSignedAttachment(avatarPublicId, ownerKey, 'image')
+        .catch(() => ({ ok: false, status: 500, error: 'تعذر التحقق من الصورة الآن. حاول مجددًا.' }));
+      if (!prepared.ok) return res.status(prepared.status).json({ error: prepared.error });
     }
   }
+  let connection;
   try {
-    const [rows] = await pool.execute(
-      'SELECT avatar_url AS avatarUrl, avatar_public_id AS avatarPublicId FROM users WHERE id = ?',
+    connection = await pool.getConnection();
+    await connection.beginTransaction();
+    const [rows] = await connection.execute(
+      'SELECT avatar_url AS avatarUrl, avatar_public_id AS avatarPublicId FROM users WHERE id = ? FOR UPDATE',
       [req.currentUser.id]
     );
     const previous = rows[0] || {};
     if (hasAvatarField) {
-      await pool.execute(
+      if (avatarPublicId && !await claimMediaUpload(connection, avatarPublicId, ownerKey, 'image')) {
+        await connection.rollback();
+        return res.status(400).json({ error: 'هذه الصورة لا تتبع حسابك أو سبق استخدامها. ارفعها مجددًا.' });
+      }
+      await connection.execute(
         'UPDATE users SET display_name = ?, bio = ?, avatar_url = ?, avatar_public_id = ? WHERE id = ?',
         [displayName, bio || null, avatarUrl, avatarPublicId, req.currentUser.id]
       );
-      if (previous.avatarPublicId && previous.avatarPublicId !== avatarPublicId) {
-        await destroyCloudinaryAsset(previous.avatarPublicId, 'image');
-      }
     } else {
-      await pool.execute(
+      await connection.execute(
         'UPDATE users SET display_name = ?, bio = ? WHERE id = ?',
         [displayName, bio || null, req.currentUser.id]
       );
       avatarUrl = previous.avatarUrl || null;
     }
+    await connection.commit();
+    connection.release();
+    connection = null;
+    if (hasAvatarField && previous.avatarPublicId && previous.avatarPublicId !== avatarPublicId) {
+      await releaseMediaAsset(previous.avatarPublicId, 'image');
+    }
     res.json({
       user: { ...req.currentUser, displayName, bio, avatarUrl: avatarUrl || null }
     });
   } catch {
+    if (connection) await connection.rollback().catch(() => {});
     res.status(500).json({ error: 'تعذر حفظ صفحتك الآن. حاول مجددًا.' });
+  } finally {
+    connection?.release();
   }
 });
 
@@ -1006,17 +1208,117 @@ async function storeMedia(file, expectedType) {
 }
 
 async function destroyCloudinaryAsset(publicId, postType) {
-  if (!publicId || !isCloudinaryConfigured()) return;
+  if (!publicId || !isCloudinaryConfigured()) return false;
   configureCloudinary();
   const resourceType = postType === 'video' ? 'video' : 'image';
   try {
-    await cloudinary.uploader.destroy(publicId, { resource_type: resourceType, invalidate: true });
+    const result = await cloudinary.uploader.destroy(publicId, { resource_type: resourceType, invalidate: true });
+    return result?.result === 'ok' || result?.result === 'not found';
   } catch {
     // Keep the database delete even if remote deletion fails.
+    return false;
   }
 }
 
-app.post('/api/uploads/sign', uploadSignLimiter, requirePublisher, (req, res) => {
+async function countMediaReferences(publicId) {
+  const [rows] = await pool.execute(
+    `SELECT
+       (SELECT COUNT(*) FROM posts WHERE media_public_id = ?) +
+       (SELECT COUNT(*) FROM users WHERE avatar_public_id = ?) AS refs`,
+    [publicId, publicId]
+  );
+  return Number(rows[0]?.refs || 0);
+}
+
+// Destroy the remote asset only when nothing references it anymore, and drop
+// its ownership row. Legacy assets without a row are handled the same way.
+async function releaseMediaAsset(publicId, postType) {
+  if (!publicId) return;
+  try {
+    if (await countMediaReferences(publicId) > 0) return;
+    // Keep the ownership row if remote deletion failed so the asset stays
+    // tracked instead of becoming an untracked orphan.
+    if (await destroyCloudinaryAsset(publicId, postType)) {
+      await pool.execute('DELETE FROM media_uploads WHERE public_id = ?', [publicId]);
+    }
+  } catch {
+    // Best effort: a leftover asset is preferable to failing the request.
+  }
+}
+
+async function cleanupOrphanUploads(limit = 3) {
+  const [rows] = await pool.execute(
+    `SELECT public_id AS publicId, resource_type AS resourceType
+     FROM media_uploads
+     WHERE status = 'pending' AND created_at < (NOW() - INTERVAL 24 HOUR)
+     ORDER BY created_at ASC LIMIT ${Number(limit)}`
+  );
+  await Promise.all(rows.map(async (row) => {
+    if (await destroyCloudinaryAsset(row.publicId, row.resourceType)) {
+      await pool.execute(
+        "DELETE FROM media_uploads WHERE public_id = ? AND status = 'pending'",
+        [row.publicId]
+      ).catch(() => {});
+    }
+  }));
+}
+
+// Verify a signed-upload asset actually exists in Cloudinary with an allowed
+// format/type and within the size cap. Returns one of:
+// { ok: true } | { ok: false, kind: 'invalid' } | { ok: false, kind: 'transient' }
+async function verifySignedAsset(publicId, expectedType) {
+  configureCloudinary();
+  let resource;
+  try {
+    resource = await cloudinary.api.resource(publicId, { resource_type: expectedType });
+  } catch (error) {
+    if (error?.http_code === 404 || error?.error?.http_code === 404) {
+      return { ok: false, kind: 'invalid', reason: 'missing' };
+    }
+    return { ok: false, kind: 'transient', reason: 'lookup_failed' };
+  }
+  const evaluation = evaluateCloudinaryAsset(resource, expectedType);
+  if (!evaluation.ok) return { ok: false, kind: 'invalid', reason: evaluation.reason };
+  return { ok: true };
+}
+
+// Shared gate for attaching a signed upload: ownership row must be pending and
+// belong to the caller, then the remote asset is verified (H4). Invalid
+// assets are destroyed and their row removed; transient lookup failures keep
+// the row so the user can retry. Returns { ok } or { ok:false, status, error }.
+async function prepareSignedAttachment(publicId, ownerKey, expectedType) {
+  const [rows] = await pool.execute(
+    'SELECT public_id, owner_key, resource_type, status FROM media_uploads WHERE public_id = ?',
+    [publicId]
+  );
+  if (!canAttachMedia(rows[0], ownerKey, expectedType)) {
+    return { ok: false, status: 400, error: 'هذه الوسائط لا تتبع حسابك أو سبق استخدامها. ارفع الملف مجددًا.' };
+  }
+  const verification = await verifySignedAsset(publicId, expectedType);
+  if (verification.ok) return { ok: true };
+  if (verification.kind === 'transient') {
+    return { ok: false, status: 502, error: 'تعذر التحقق من الملف المرفوع الآن. حاول مجددًا.' };
+  }
+  if (await destroyCloudinaryAsset(publicId, expectedType)) {
+    await pool.execute('DELETE FROM media_uploads WHERE public_id = ?', [publicId]).catch(() => {});
+  }
+  if (verification.reason === 'too_large') {
+    return { ok: false, status: 413, error: 'حجم الملف يتجاوز الحد الأقصى وهو 25 ميغابايت.' };
+  }
+  return { ok: false, status: 400, error: 'صيغة الملف غير مدعومة أو لا تطابق نوع المشاركة.' };
+}
+
+// Atomically claim a pending upload inside the caller's transaction.
+async function claimMediaUpload(connection, publicId, ownerKey, expectedType) {
+  const [result] = await connection.execute(
+    `UPDATE media_uploads SET status = 'attached', attached_at = NOW()
+     WHERE public_id = ? AND owner_key = ? AND resource_type = ? AND status = 'pending'`,
+    [publicId, ownerKey, expectedType]
+  );
+  return result.affectedRows === 1;
+}
+
+app.post('/api/uploads/sign', requirePublisher, uploadSignLimiter, async (req, res) => {
   if (!isCloudinaryConfigured()) {
     return res.status(503).json({ error: 'رفع الوسائط غير متاح حاليًا لأن خدمة التخزين غير مُعدّة.' });
   }
@@ -1030,11 +1332,23 @@ app.post('/api/uploads/sign', uploadSignLimiter, requirePublisher, (req, res) =>
   const timestamp = Math.floor(Date.now() / 1000);
   const publicId = crypto.randomUUID();
   const allowedFormats = resourceType === 'video' ? VIDEO_FORMATS : IMAGE_FORMATS;
+  try {
+    // Record ownership before issuing the signature; only this owner may
+    // later attach the asset. Also sweep a few day-old orphan uploads.
+    await pool.execute(
+      "INSERT INTO media_uploads (public_id, owner_key, resource_type, status) VALUES (?, ?, ?, 'pending')",
+      [`${MEDIA_FOLDER}/${publicId}`, ownerKeyForPublisher(req.publisher), resourceType]
+    );
+    await cleanupOrphanUploads().catch(() => {});
+  } catch {
+    return res.status(500).json({ error: 'تعذر تجهيز رفع الملف الآن. حاول مجددًا.' });
+  }
   const paramsToSign = {
     timestamp,
     folder: MEDIA_FOLDER,
     public_id: publicId,
-    allowed_formats: allowedFormats
+    allowed_formats: allowedFormats,
+    overwrite: false
   };
   configureCloudinary();
   // Browser unsigned/signed uploads are verified by Cloudinary with SHA-1 and signature version 1
@@ -1055,12 +1369,13 @@ app.post('/api/uploads/sign', uploadSignLimiter, requirePublisher, (req, res) =>
     publicId,
     resourceType,
     allowedFormats,
+    overwrite: false,
     maxFileBytes: maxMediaBytes,
     uploadUrl: `https://api.cloudinary.com/v1_1/${encodeURIComponent(cloudName)}/${resourceType}/upload`
   });
 });
 
-app.post('/api/posts', createPostLimiter, requirePublisher, parseMultipartPost, async (req, res) => {
+app.post('/api/posts', requirePublisher, createPostLimiter, parseMultipartPost, async (req, res) => {
   const type = String(req.body?.type || '');
   const content = String(req.body?.content || '').trim();
   if (!postTypes.has(type)) return res.status(400).json({ error: 'نوع المشاركة غير صالح.' });
@@ -1080,12 +1395,16 @@ app.post('/api/posts', createPostLimiter, requirePublisher, parseMultipartPost, 
 
   let mediaUrl = null;
   let mediaPublicId = null;
+  let signedAttachment = false;
+  let serverUploaded = false;
+  const ownerKey = ownerKeyForPublisher(req.publisher);
   if (type === 'image' || type === 'video') {
     if (req.file) {
       try {
         const stored = await storeMedia(req.file, type);
         mediaUrl = stored.url;
         mediaPublicId = stored.publicId;
+        serverUploaded = true;
       } catch (error) {
         if (error.message === 'unsupported_media') return res.status(415).json({ error: 'صيغة الملف غير مدعومة أو لا تطابق نوع المشاركة.' });
         if (error.message === 'storage_unavailable') return res.status(503).json({ error: 'رفع الوسائط غير متاح حاليًا لأن خدمة التخزين غير مُعدّة.' });
@@ -1099,8 +1418,12 @@ app.post('/api/posts', createPostLimiter, requirePublisher, parseMultipartPost, 
       if (!isOwnedCloudinaryAsset(providedUrl, providedId, type)) {
         return res.status(400).json({ error: 'رابط الوسائط غير صالح أو لا ينتمي إلى حساب التخزين.' });
       }
+      const prepared = await prepareSignedAttachment(providedId, ownerKey, type)
+        .catch(() => ({ ok: false, status: 500, error: 'تعذر التحقق من الوسائط الآن. حاول مجددًا.' }));
+      if (!prepared.ok) return res.status(prepared.status).json({ error: prepared.error });
       mediaUrl = providedUrl;
       mediaPublicId = providedId;
+      signedAttachment = true;
     }
   }
 
@@ -1108,6 +1431,16 @@ app.post('/api/posts', createPostLimiter, requirePublisher, parseMultipartPost, 
   try {
     connection = await pool.getConnection();
     await connection.beginTransaction();
+    if (signedAttachment && !await claimMediaUpload(connection, mediaPublicId, ownerKey, type)) {
+      await connection.rollback();
+      return res.status(400).json({ error: 'هذه الوسائط لا تتبع حسابك أو سبق استخدامها. ارفع الملف مجددًا.' });
+    }
+    if (serverUploaded) {
+      await connection.execute(
+        "INSERT INTO media_uploads (public_id, owner_key, resource_type, status, attached_at) VALUES (?, ?, ?, 'attached', NOW())",
+        [mediaPublicId, ownerKey, type]
+      );
+    }
     const [result] = await connection.execute(
       'INSERT INTO posts (author_id, post_type, content, media_url, media_public_id) VALUES (?, ?, ?, ?, ?)',
       [req.publisher?.authorId || null, type, content, mediaUrl, mediaPublicId]
@@ -1120,6 +1453,9 @@ app.post('/api/posts', createPostLimiter, requirePublisher, parseMultipartPost, 
     res.status(201).json({ id: String(postId) });
   } catch {
     if (connection) await connection.rollback().catch(() => {});
+    if (serverUploaded && mediaPublicId) {
+      await destroyCloudinaryAsset(mediaPublicId, type).catch(() => {});
+    }
     res.status(500).json({ error: 'تعذر حفظ المشاركة الآن.' });
   } finally {
     connection?.release();
@@ -1184,7 +1520,7 @@ app.delete('/api/posts/:id', async (req, res) => {
     await connection.commit();
     connection.release();
     connection = null;
-    await destroyCloudinaryAsset(post.media_public_id, post.post_type);
+    await releaseMediaAsset(post.media_public_id, post.post_type);
     res.json({ ok: true });
   } catch {
     if (connection) await connection.rollback().catch(() => {});
@@ -1210,7 +1546,7 @@ app.post('/api/admin/login', loginLimiter, (req, res) => {
   if (!safeEqualString(password, process.env.ADMIN_PASSWORD)) {
     return res.status(401).json({ error: 'كلمة المرور غير صحيحة.' });
   }
-  const token = signSession({ role: 'admin', exp: Date.now() + SESSION_MAX_AGE_MS });
+  const token = signSession({ role: 'admin', pf: adminPasswordFingerprint(), exp: Date.now() + SESSION_MAX_AGE_MS });
   setSessionCookie(req, res, token);
   res.json({ ok: true });
 });
@@ -1266,7 +1602,7 @@ app.delete('/api/admin/posts/:id', requireAdmin, async (req, res) => {
     await connection.commit();
     connection.release();
     connection = null;
-    await destroyCloudinaryAsset(post.media_public_id, post.post_type);
+    await releaseMediaAsset(post.media_public_id, post.post_type);
     res.json({ ok: true });
   } catch {
     if (connection) await connection.rollback().catch(() => {});

@@ -49,6 +49,7 @@ async function uploadMediaToCloudinary(file, type) {
   payload.append('folder', sign.folder);
   payload.append('public_id', sign.publicId);
   payload.append('allowed_formats', sign.allowedFormats);
+  payload.append('overwrite', String(sign.overwrite));
 
   const uploadResponse = await fetch(sign.uploadUrl, { method: 'POST', body: payload });
   const uploaded = await uploadResponse.json().catch(() => ({}));
