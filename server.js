@@ -34,6 +34,45 @@ const RESERVED_USERNAMES = new Set([
 ]);
 const MAX_CONTENT_LENGTH = 100000;
 const JSON_BODY_LIMIT = '2mb';
+export const SITE_ORIGIN = 'https://3bot-blog.vercel.app';
+
+// A browser navigation to an unknown path gets the Arabic 404 page; API and
+// JSON callers keep the JSON error shape.
+export function wantsHtmlNotFound(pathname, acceptHeader) {
+  if (String(pathname || '').startsWith('/api')) return false;
+  return String(acceptHeader || '').includes('text/html');
+}
+
+export function buildRobotsTxt(origin = SITE_ORIGIN) {
+  return [
+    'User-agent: *',
+    'Allow: /',
+    'Disallow: /admin',
+    'Disallow: /api/',
+    'Disallow: /settings',
+    '',
+    `Sitemap: ${origin}/sitemap.xml`,
+    ''
+  ].join('\n');
+}
+
+export function escapeXml(value) {
+  return String(value ?? '')
+    .replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;').replace(/'/g, '&apos;');
+}
+
+export function buildSitemapXml(entries, origin = SITE_ORIGIN) {
+  const urls = entries.map((entry) => {
+    const lastmod = entry.lastmod ? `\n    <lastmod>${escapeXml(entry.lastmod)}</lastmod>` : '';
+    return `  <url>\n    <loc>${escapeXml(origin + entry.path)}</loc>${lastmod}\n  </url>`;
+  }).join('\n');
+  return `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls}\n</urlset>\n`;
+}
+
+export function baseSitemapEntries() {
+  return [{ path: '/' }, { path: '/privacy.html' }];
+}
 
 const ENV_KEYS_TO_CLEAN = [
   'CLOUDINARY_CLOUD_NAME',
@@ -2573,8 +2612,58 @@ app.get('/admin', (_req, res) => {
   res.sendFile(path.join(publicDir, 'admin.html'));
 });
 
+app.get('/robots.txt', (_req, res) => {
+  res.setHeader('Cache-Control', 'public, max-age=3600');
+  res.type('text/plain; charset=utf-8').send(buildRobotsTxt());
+});
+
+app.get('/sitemap.xml', async (_req, res) => {
+  const entries = baseSitemapEntries();
+  try {
+    await ensureSchema();
+    const [users] = await pool.query(
+      'SELECT username, created_at AS createdAt FROM users WHERE is_banned = 0 ORDER BY created_at DESC LIMIT 500'
+    );
+    for (const user of users) {
+      entries.push({
+        path: `/u/${encodeURIComponent(user.username)}`,
+        lastmod: user.createdAt instanceof Date ? user.createdAt.toISOString().slice(0, 10) : undefined
+      });
+    }
+    const [posts] = await pool.query(
+      `SELECT p.id, p.created_at AS createdAt, u.username
+       FROM posts p JOIN users u ON u.id = p.author_id
+       WHERE p.is_hidden = 0 AND u.is_banned = 0
+       ORDER BY p.created_at DESC LIMIT 500`
+    );
+    for (const post of posts) {
+      entries.push({
+        path: `/u/${encodeURIComponent(post.username)}#post-${post.id}`,
+        lastmod: post.createdAt instanceof Date ? post.createdAt.toISOString().slice(0, 10) : undefined
+      });
+    }
+  } catch {
+    // Sitemap stays valid with the static pages when the database is down.
+  }
+  res.setHeader('Cache-Control', 'public, max-age=3600');
+  res.type('application/xml; charset=utf-8').send(buildSitemapXml(entries));
+});
+
+// Browsers accept the PNG icon bytes at the conventional .ico URL; serving
+// the existing site icon avoids shipping a separate binary asset.
+app.get('/favicon.ico', (_req, res) => {
+  res.setHeader('Cache-Control', 'public, max-age=604800');
+  res.type('image/x-icon');
+  res.sendFile(path.join(publicDir, 'icons', 'icon-192.png'));
+});
+
 app.use(express.static(publicDir, { index: 'index.html', etag: true, setHeaders: (res) => res.setHeader('Cache-Control', 'no-cache') }));
-app.use((_req, res) => res.status(404).json({ error: 'الصفحة غير موجودة.' }));
+app.use((req, res) => {
+  if (wantsHtmlNotFound(req.path, req.get('accept'))) {
+    return res.status(404).sendFile(path.join(publicDir, '404.html'));
+  }
+  return res.status(404).json({ error: 'الصفحة غير موجودة.' });
+});
 app.use((error, _req, res, _next) => {
   if (error?.type === 'entity.parse.failed') {
     return res.status(400).json({ error: 'بيانات الطلب غير صالحة.' });

@@ -662,6 +662,8 @@ textarea::placeholder,
 .feed { display: grid; gap: 14px; }
 
 .loading-state,
+.empty-cta p { margin: 0 0 16px; }
+.empty-cta .button { text-decoration: none; }
 .empty-state {
   color: var(--muted);
   text-align: center;
