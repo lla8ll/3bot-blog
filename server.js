@@ -87,9 +87,7 @@ function logCloudinaryConfigCheck() {
   const issues = cloudinarySecretIssues(secret, process.env.CLOUDINARY_API_KEY);
   if (!issues.length) return;
   console.error(
-    'Cloudinary configuration warning: API_SECRET looks malformed (%s). Length=%s. Paste the real secret from the Cloudinary console, not the masked value.',
-    issues.join(','),
-    secret.length
+    'Cloudinary configuration warning: check the server-side credentials.'
   );
 }
 
@@ -657,9 +655,32 @@ async function requireUser(req, res, next) {
 app.set('trust proxy', 1);
 app.disable('x-powered-by');
 app.use((req, res, next) => {
+  res.setHeader('Content-Security-Policy', [
+    "default-src 'self'", "script-src 'self'", "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+    "font-src 'self' https://fonts.gstatic.com", "img-src 'self' data: blob: https://res.cloudinary.com",
+    "media-src 'self' blob: https://res.cloudinary.com", "connect-src 'self' https://api.cloudinary.com",
+    "base-uri 'none'", "object-src 'none'", "frame-ancestors 'none'", "form-action 'self'"
+  ].join('; '));
+  res.setHeader('X-Frame-Options', 'DENY');
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  next();
+});
+app.use('/api', (req, res, next) => {
+  res.setHeader('Cache-Control', 'private, no-store');
+  res.on('finish', () => {
+    if (req.method === 'GET' || !req.route?.path) return;
+    if (req.route.path.startsWith('/api/admin/') || req.route.path.startsWith('/api/auth/')) {
+      console.info(JSON.stringify({ event: 'account-action', route: req.route.path, status: res.statusCode }));
+    }
+  });
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
+    const site = req.get('Sec-Fetch-Site');
+    if (site && site !== 'same-origin' && site !== 'none') {
+      return res.status(403).json({ error: 'الطلب غير مسموح من هذا الموقع.' });
+    }
+  }
   next();
 });
 const skipDatabasePaths = new Set([
@@ -672,7 +693,7 @@ const skipDatabasePaths = new Set([
 app.use((req, res, next) => {
   if (skipDatabasePaths.has(req.path) || (req.path !== '/_health' && !req.path.startsWith('/api/'))) return next();
   ensureSchema().then(() => next()).catch((error) => {
-    console.error('Database initialization failed:', error?.code || error?.message || 'unknown');
+    console.error('Database initialization failed:', error?.code || 'unknown');
     if (req.path === '/_health') return res.status(503).json({ ok: false });
     res.status(503).json({ error: 'تعذر الاتصال بقاعدة البيانات.' });
   });
@@ -979,7 +1000,7 @@ app.post('/api/auth/recover', recoverLimiter, async (req, res) => {
   }
   try {
     const [rows] = await pool.execute(
-      'SELECT id, username, display_name AS displayName, bio, avatar_url AS avatarUrl, recovery_code_hash AS recoveryCodeHash, created_at AS createdAt FROM users WHERE username = ?',
+      'SELECT id, username, display_name AS displayName, bio, avatar_url AS avatarUrl, recovery_code_hash AS recoveryCodeHash, session_version AS sessionVersion, created_at AS createdAt FROM users WHERE username = ?',
       [username]
     );
     const row = rows[0] || null;
@@ -990,16 +1011,16 @@ app.post('/api/auth/recover', recoverLimiter, async (req, res) => {
     const passwordHash = await hashPassword(newPassword);
     const newRecoveryCode = generateRecoveryCode();
     const recoveryCodeHash = await hashPassword(normalizeRecoveryCode(newRecoveryCode));
-    await pool.execute(
-      'UPDATE users SET password_hash = ?, recovery_code_hash = ?, session_version = session_version + 1 WHERE id = ?',
-      [passwordHash, recoveryCodeHash, String(row.id)]
+    // Only the request that consumes this exact code may issue a new session.
+    const [updated] = await pool.execute(
+      'UPDATE users SET password_hash = ?, recovery_code_hash = ?, session_version = session_version + 1 WHERE id = ? AND recovery_code_hash = ? AND session_version = ?',
+      [passwordHash, recoveryCodeHash, String(row.id), row.recoveryCodeHash, row.sessionVersion]
     );
-    const [versionRows] = await pool.execute(
-      'SELECT session_version AS sessionVersion FROM users WHERE id = ?',
-      [String(row.id)]
-    );
+    if (updated.affectedRows !== 1) {
+      return res.status(401).json({ error: 'اسم المستخدم أو رمز الاستعادة غير صحيح.' });
+    }
     const user = publicUser(row);
-    const token = signSession({ role: 'user', sub: user.id, sv: Number(versionRows[0]?.sessionVersion || 0), exp: Date.now() + USER_SESSION_MAX_AGE_MS });
+    const token = signSession({ role: 'user', sub: user.id, sv: Number(row.sessionVersion) + 1, exp: Date.now() + USER_SESSION_MAX_AGE_MS });
     setUserSessionCookie(req, res, token);
     res.json({ user, recoveryCode: newRecoveryCode });
   } catch {
@@ -1015,21 +1036,18 @@ app.post('/api/auth/password', requireUser, async (req, res) => {
   }
   try {
     const [rows] = await pool.execute(
-      'SELECT password_hash AS passwordHash FROM users WHERE id = ?',
+      'SELECT password_hash AS passwordHash, session_version AS sessionVersion FROM users WHERE id = ?',
       [req.currentUser.id]
     );
     const passwordOk = rows.length && await verifyPassword(currentPassword, rows[0].passwordHash);
     if (!passwordOk) return res.status(401).json({ error: 'كلمة المرور الحالية غير صحيحة.' });
-    await pool.execute(
-      'UPDATE users SET password_hash = ?, session_version = session_version + 1 WHERE id = ?',
-      [await hashPassword(newPassword), req.currentUser.id]
+    const [updated] = await pool.execute(
+      'UPDATE users SET password_hash = ?, session_version = session_version + 1 WHERE id = ? AND session_version = ?',
+      [await hashPassword(newPassword), req.currentUser.id, rows[0].sessionVersion]
     );
-    const [versionRows] = await pool.execute(
-      'SELECT session_version AS sessionVersion FROM users WHERE id = ?',
-      [req.currentUser.id]
-    );
+    if (updated.affectedRows !== 1) return res.status(401).json({ error: 'أعد تسجيل الدخول.' });
     // Re-issue the current session at the new version; all other sessions die.
-    const token = signSession({ role: 'user', sub: req.currentUser.id, sv: Number(versionRows[0]?.sessionVersion || 0), exp: Date.now() + USER_SESSION_MAX_AGE_MS });
+    const token = signSession({ role: 'user', sub: req.currentUser.id, sv: Number(rows[0].sessionVersion) + 1, exp: Date.now() + USER_SESSION_MAX_AGE_MS });
     setUserSessionCookie(req, res, token);
     res.json({ ok: true });
   } catch {
@@ -1041,16 +1059,17 @@ app.post('/api/auth/recovery-code', requireUser, async (req, res) => {
   const password = String(req.body?.password || '');
   try {
     const [rows] = await pool.execute(
-      'SELECT password_hash AS passwordHash FROM users WHERE id = ?',
+      'SELECT password_hash AS passwordHash, session_version AS sessionVersion FROM users WHERE id = ?',
       [req.currentUser.id]
     );
     const passwordOk = rows.length && await verifyPassword(password, rows[0].passwordHash);
     if (!passwordOk) return res.status(401).json({ error: 'كلمة المرور غير صحيحة.' });
     const recoveryCode = generateRecoveryCode();
-    await pool.execute(
-      'UPDATE users SET recovery_code_hash = ? WHERE id = ?',
-      [await hashPassword(normalizeRecoveryCode(recoveryCode)), req.currentUser.id]
+    const [updated] = await pool.execute(
+      'UPDATE users SET recovery_code_hash = ? WHERE id = ? AND session_version = ?',
+      [await hashPassword(normalizeRecoveryCode(recoveryCode)), req.currentUser.id, rows[0].sessionVersion]
     );
+    if (updated.affectedRows !== 1) return res.status(401).json({ error: 'أعد تسجيل الدخول.' });
     res.json({ recoveryCode });
   } catch {
     res.status(500).json({ error: 'تعذر إنشاء رمز استعادة جديد الآن.' });
@@ -1196,6 +1215,7 @@ async function storeMedia(file, expectedType) {
     const result = await uploadBufferToCloudinary(file.buffer, {
       folder: MEDIA_FOLDER,
       public_id: crypto.randomUUID(),
+      overwrite: false,
       resource_type: resourceType,
       allowed_formats: expectedType === 'video' ? VIDEO_FORMATS : IMAGE_FORMATS,
       timeout: 60000
@@ -1212,7 +1232,7 @@ async function destroyCloudinaryAsset(publicId, postType) {
   configureCloudinary();
   const resourceType = postType === 'video' ? 'video' : 'image';
   try {
-    const result = await cloudinary.uploader.destroy(publicId, { resource_type: resourceType, invalidate: true });
+    const result = await cloudinary.uploader.destroy(publicId, { resource_type: resourceType, invalidate: true, timeout: 5000 });
     return result?.result === 'ok' || result?.result === 'not found';
   } catch {
     // Keep the database delete even if remote deletion fails.
@@ -1220,8 +1240,8 @@ async function destroyCloudinaryAsset(publicId, postType) {
   }
 }
 
-async function countMediaReferences(publicId) {
-  const [rows] = await pool.execute(
+async function countMediaReferences(publicId, connection = pool) {
+  const [rows] = await connection.execute(
     `SELECT
        (SELECT COUNT(*) FROM posts WHERE media_public_id = ?) +
        (SELECT COUNT(*) FROM users WHERE avatar_public_id = ?) AS refs`,
@@ -1253,14 +1273,31 @@ async function cleanupOrphanUploads(limit = 3) {
      WHERE status = 'pending' AND created_at < (NOW() - INTERVAL 24 HOUR)
      ORDER BY created_at ASC LIMIT ${Number(limit)}`
   );
-  await Promise.all(rows.map(async (row) => {
-    if (await destroyCloudinaryAsset(row.publicId, row.resourceType)) {
-      await pool.execute(
-        "DELETE FROM media_uploads WHERE public_id = ? AND status = 'pending'",
-        [row.publicId]
-      ).catch(() => {});
+  for (const row of rows) {
+    await discardPendingUpload(pool, row.publicId, row.resourceType);
+  }
+}
+
+// Serialize disposal with claimMediaUpload. A selected candidate may have
+// become attached while the cleanup worker was waiting for a connection.
+export async function discardPendingUpload(database, publicId, type, destroy = destroyCloudinaryAsset) {
+  const connection = await database.getConnection();
+  try {
+    await connection.beginTransaction();
+    const [pending] = await connection.execute(
+      "SELECT public_id FROM media_uploads WHERE public_id = ? AND resource_type = ? AND status = 'pending' FOR UPDATE",
+      [publicId, type]
+    );
+    if (pending.length && await countMediaReferences(publicId, connection) === 0 && await destroy(publicId, type)) {
+      await connection.execute("DELETE FROM media_uploads WHERE public_id = ? AND status = 'pending'", [publicId]);
     }
-  }));
+    await connection.commit();
+  } catch (error) {
+    await connection.rollback().catch(() => {});
+    throw error;
+  } finally {
+    connection.release();
+  }
 }
 
 // Verify a signed-upload asset actually exists in Cloudinary with an allowed
@@ -1299,9 +1336,7 @@ async function prepareSignedAttachment(publicId, ownerKey, expectedType) {
   if (verification.kind === 'transient') {
     return { ok: false, status: 502, error: 'تعذر التحقق من الملف المرفوع الآن. حاول مجددًا.' };
   }
-  if (await destroyCloudinaryAsset(publicId, expectedType)) {
-    await pool.execute('DELETE FROM media_uploads WHERE public_id = ?', [publicId]).catch(() => {});
-  }
+  await discardPendingUpload(pool, publicId, expectedType).catch(() => {});
   if (verification.reason === 'too_large') {
     return { ok: false, status: 413, error: 'حجم الملف يتجاوز الحد الأقصى وهو 25 ميغابايت.' };
   }
@@ -1323,7 +1358,7 @@ app.post('/api/uploads/sign', requirePublisher, uploadSignLimiter, async (req, r
     return res.status(503).json({ error: 'رفع الوسائط غير متاح حاليًا لأن خدمة التخزين غير مُعدّة.' });
   }
   if ((process.env.CLOUDINARY_API_SECRET || '').includes('*')) {
-    return res.status(500).json({ error: 'إعداد التخزين غير صالح. يبدو أن سر Cloudinary نُسخ بشكل غير صحيح. الصق القيمة الحقيقية من لوحة Cloudinary، وليس القيمة المقنّعة التي تحتوي على علامة *.' });
+    return res.status(500).json({ error: 'رفع الوسائط غير متاح حاليًا. تواصل مع مسؤول الموقع.' });
   }
   const resourceType = String(req.body?.resourceType || '');
   if (resourceType !== 'image' && resourceType !== 'video') {
@@ -1641,6 +1676,9 @@ app.get('/admin', (_req, res) => {
 app.use(express.static(publicDir, { index: 'index.html', etag: true, setHeaders: (res) => res.setHeader('Cache-Control', 'no-cache') }));
 app.use((_req, res) => res.status(404).json({ error: 'الصفحة غير موجودة.' }));
 app.use((error, _req, res, _next) => {
+  if (error?.type === 'entity.parse.failed') {
+    return res.status(400).json({ error: 'بيانات الطلب غير صالحة.' });
+  }
   if (error instanceof multer.MulterError) {
     if (error.code === 'LIMIT_FILE_SIZE') return res.status(413).json({ error: 'حجم الملف يتجاوز الحد الأقصى وهو 25 ميغابايت.' });
     return res.status(400).json({ error: 'تعذر قراءة ملف الوسائط.' });

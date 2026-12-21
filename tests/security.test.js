@@ -17,6 +17,7 @@ import {
   adminPasswordFingerprint,
   canAttachMedia,
   decideRateLimit,
+  discardPendingUpload,
   evaluateCloudinaryAsset,
   isSessionVersionCurrent,
   ownerKeyForPublisher,
@@ -94,4 +95,58 @@ test('rate limit window alignment, key hashing and decisions', () => {
   const blocked = decideRateLimit({ hitCount: 11, limit: 10, windowStart: windowMs * 3, windowMs, nowMs });
   assert.equal(blocked.allowed, false);
   assert.equal(blocked.retryAfterSec, 14 * 60);
+});
+
+test('browser policies protect HTML, private API responses and writes', async (t) => {
+  const server = app.listen(0, '127.0.0.1');
+  t.after(() => server.close());
+  await new Promise((resolve) => server.once('listening', resolve));
+  const origin = 'http://127.0.0.1:' + server.address().port;
+  for (const path of ['/', '/register', '/settings', '/admin', '/privacy.html']) {
+    const page = await fetch(origin + path);
+    assert.equal(page.status, 200);
+    assert.match(page.headers.get('content-security-policy'), /script-src 'self';/);
+    assert.equal(page.headers.get('x-frame-options'), 'DENY');
+    const html = await page.text();
+    assert.match(html, /src="\/initial-theme.js"/);
+    assert.doesNotMatch(html, /<script>/i);
+  }
+  const url = origin + '/api/auth/logout';
+  const response = await fetch(url, { method: 'POST' });
+  assert.equal(response.status, 200);
+  assert.match(response.headers.get('cache-control'), /no-store/);
+  const blocked = await fetch(url, { method: 'POST', headers: { 'Sec-Fetch-Site': 'cross-site' } });
+  assert.equal(blocked.status, 403);
+  assert.equal(blocked.headers.has('set-cookie'), false);
+  const invalid = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{' });
+  assert.equal(invalid.status, 400);
+});
+
+test('cleanup rechecks ownership and references under lock and preserves failed uploads', async () => {
+  for (const [pending, refs, success] of [[false, 0, true], [true, 1, true], [true, 0, false], [true, 0, true]]) {
+    let locked = false, destroyed = false, removed = false, released = false;
+    const connection = {
+      async beginTransaction() {},
+      async execute(sql) {
+        if (sql.includes('FOR UPDATE')) {
+          locked = true;
+          return [pending ? [{}] : []];
+        }
+        assert.ok(locked);
+        if (sql.includes('COUNT(*)')) return [[{ refs }]];
+        assert.match(sql, /DELETE FROM media_uploads/);
+        removed = true;
+      },
+      async commit() { locked = false; },
+      release() { released = true; }
+    };
+    await discardPendingUpload({ getConnection: async () => connection }, 'test', 'image', async () => {
+      assert.ok(locked);
+      destroyed = true;
+      return success;
+    });
+    assert.equal(destroyed, pending && refs === 0);
+    assert.equal(removed, destroyed && success);
+    assert.ok(released && !locked);
+  }
 });
