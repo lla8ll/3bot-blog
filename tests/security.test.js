@@ -31,6 +31,15 @@ import {
   evaluateTurnstileConfig,
   signVoterId,
   totpCode,
+  ACCOUNT_DELETE_CONFIRMATION,
+  buildAccountExport,
+  buildAuditEntry,
+  isAccountDeleteConfirmed,
+  isBannedUserRow,
+  isReservedDisplayName,
+  normalizeDisplayName,
+  reporterKeyFor,
+  validateReportReason,
   verifyTotp,
   verifyVoterCookie
 } from '../server.js';
@@ -298,4 +307,96 @@ test('optional anti-abuse config: absent is off, half-set fails closed in produc
   assert.equal(badDev.invalid, true);
   assert.equal(badDev.blocked, false);
   assert.equal(evaluateTotpConfig({ ADMIN_TOTP_SECRET: '!!!', NODE_ENV: 'production' }).blocked, true);
+});
+
+
+test('reserved display names: impersonation lookalikes are rejected, ordinary names pass', () => {
+  for (const name of [
+    '3bot', '3Bot', 'مدونة 3bot', 'مدونة3bot!', 'مَدُونَة 3bot', 'مدونةـ3bot',
+    'الإدارة', 'ادارة', 'Admin', 'administrator', 'المشرف', 'صاحب المدونة',
+    'فريق 3bot', 'الحساب الرسمي', 'أهلًا بكم في مدونة 3bot'
+  ]) {
+    assert.equal(isReservedDisplayName(name), true, name);
+  }
+  for (const name of ['عبدالله', 'سارة محمد', 'محب الكتب', 'مدونتي الخاصة', 'أبو فهد', 'bot lover']) {
+    assert.equal(isReservedDisplayName(name), false, name);
+  }
+  assert.equal(normalizeDisplayName('مَدُونَةـ 3bot!'), 'مدونه3bot');
+  assert.equal(normalizeDisplayName(''), '');
+});
+
+test('ban state, report identity and reason validation', () => {
+  assert.equal(isBannedUserRow({ isBanned: 1 }), true);
+  assert.equal(isBannedUserRow({ is_banned: 1 }), true);
+  assert.equal(isBannedUserRow({ isBanned: 0 }), false);
+  assert.equal(isBannedUserRow(null), false);
+  const byUser = reporterKeyFor({ userId: '7', voterId: 'v-1' });
+  assert.match(byUser, /^[0-9a-f]{64}$/);
+  assert.equal(byUser, reporterKeyFor({ userId: '7' }));
+  assert.notEqual(byUser, reporterKeyFor({ voterId: 'v-1' }));
+  assert.equal(reporterKeyFor({}), null);
+  assert.equal(validateReportReason('  محتوى   مخالف '), 'محتوى مخالف');
+  assert.equal(validateReportReason(''), null);
+  assert.equal(validateReportReason('x'.repeat(501)), null);
+  assert.equal(validateReportReason('x'.repeat(500)).length, 500);
+});
+
+test('audit entries clip reasons and never carry secrets or bodies', () => {
+  const entry = buildAuditEntry({
+    actor: 'admin', action: 'user.ban', targetType: 'user', targetId: 42,
+    reason: 'r'.repeat(400)
+  });
+  assert.equal(entry.actor, 'admin');
+  assert.equal(entry.targetId, '42');
+  assert.equal(entry.reason.length, 300);
+  assert.deepEqual(Object.keys(entry).sort(), ['action', 'actor', 'reason', 'targetId', 'targetType']);
+  assert.equal(buildAuditEntry({ action: 'post.hide' }).actor, 'admin');
+});
+
+test('account export shape excludes hashes and includes posts and votes', () => {
+  const payload = buildAccountExport({
+    user: {
+      id: 7, username: 'sara', display_name: 'سارة', bio: 'نبذة',
+      avatar_url: null, created_at: new Date('2026-12-01T00:00:00Z'),
+      password_hash: 'scrypt$secret', recovery_code_hash: 'scrypt$secret2'
+    },
+    posts: [{
+      id: 9, post_type: 'poll', content: 'سؤال؟', media_url: null, is_hidden: 1,
+      created_at: new Date('2026-12-02T00:00:00Z'),
+      options: [{ id: 3, label: 'نعم', votes: 2 }]
+    }],
+    votes: [{ post_id: 11, option_id: 5, created_at: new Date('2026-12-03T00:00:00Z') }],
+    exportedAt: new Date('2026-12-21T00:00:00Z')
+  });
+  assert.equal(payload.account.username, 'sara');
+  assert.equal(payload.posts[0].isHidden, true);
+  assert.equal(payload.posts[0].options[0].votes, 2);
+  assert.equal(payload.votesCast[0].postId, '11');
+  const serialized = JSON.stringify(payload);
+  assert.equal(serialized.includes('scrypt'), false);
+  assert.equal(isAccountDeleteConfirmed(ACCOUNT_DELETE_CONFIRMATION), true);
+  assert.equal(isAccountDeleteConfirmed(' حذف حسابي '), true);
+  assert.equal(isAccountDeleteConfirmed('حذف'), false);
+  assert.equal(isAccountDeleteConfirmed(''), false);
+});
+
+test('public pages link the privacy policy and settings expose export/delete', async (t) => {
+  const server = app.listen(0, '127.0.0.1');
+  t.after(() => server.close());
+  await new Promise((resolve) => server.once('listening', resolve));
+  const origin = 'http://127.0.0.1:' + server.address().port;
+  for (const path of ['/', '/login', '/register', '/recover', '/settings', '/privacy.html']) {
+    const page = await fetch(origin + path);
+    assert.equal(page.status, 200, path);
+    const html = await page.text();
+    assert.match(html, /href="\/privacy\.html"/, path);
+  }
+  const settings = await (await fetch(origin + '/settings')).text();
+  assert.match(settings, /id="exportData"/);
+  assert.match(settings, /id="deleteAccountForm"/);
+  const privacy = await (await fetch(origin + '/privacy.html')).text();
+  for (const processor of ['Vercel', 'TiDB', 'Cloudinary', 'Google Fonts', 'Turnstile']) {
+    assert.match(privacy, new RegExp(processor), processor);
+  }
+  assert.match(privacy, /21 ديسمبر 2026/);
 });

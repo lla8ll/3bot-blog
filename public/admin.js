@@ -316,7 +316,10 @@ async function showDashboard() {
   const list = make('div', 'admin-list');
   list.id = 'adminList';
   list.append(make('p', 'loading-state', 'جارٍ تحميل المشاركات...'));
-  main.replaceChildren(intro, list);
+  const moderation = make('div', 'admin-moderation');
+  moderation.id = 'adminModeration';
+  main.replaceChildren(intro, list, moderation);
+  renderModerationSections(moderation);
   try {
     const data = await api('/api/admin/posts');
     list.replaceChildren();
@@ -407,3 +410,198 @@ async function boot() {
 }
 
 boot();
+
+
+const AUDIT_ACTION_LABELS = {
+  'post.hide': 'إخفاء منشور',
+  'post.unhide': 'إظهار منشور',
+  'post.delete': 'حذف منشور',
+  'user.ban': 'حظر مستخدم',
+  'user.unban': 'إلغاء حظر مستخدم',
+  'report.hide': 'حسم بلاغ بإخفاء المنشور',
+  'report.resolve': 'حسم بلاغ',
+  'report.dismiss': 'رفض بلاغ',
+  'account.delete': 'حذف حساب ذاتي'
+};
+
+function sectionShell(title, id) {
+  const section = make('section', 'admin-section');
+  section.setAttribute('aria-label', title);
+  const heading = make('div', 'section-heading admin-toolbar');
+  const titles = document.createElement('div');
+  titles.append(make('h2', 'admin-section-title', title));
+  heading.append(titles);
+  const body = make('div', 'admin-list');
+  body.id = id;
+  body.append(make('p', 'loading-state', 'جارٍ التحميل...'));
+  section.append(heading, body);
+  return { section, heading, body };
+}
+
+function renderModerationSections(host) {
+  const reports = sectionShell('البلاغات المفتوحة', 'adminReports');
+  const users = sectionShell('المستخدمون', 'adminUsers');
+  const audit = sectionShell('سجل التدقيق', 'adminAudit');
+  const search = document.createElement('input');
+  search.type = 'search';
+  search.className = 'auth-input admin-user-search';
+  search.placeholder = 'ابحث باسم المستخدم أو الاسم الظاهر...';
+  search.setAttribute('aria-label', 'بحث المستخدمين');
+  let searchTimer;
+  search.addEventListener('input', () => {
+    window.clearTimeout(searchTimer);
+    searchTimer = window.setTimeout(() => loadAdminUsers(users.body, search.value.trim()), 300);
+  });
+  users.heading.append(search);
+  host.replaceChildren(reports.section, users.section, audit.section);
+  loadAdminReports(reports.body);
+  loadAdminUsers(users.body, '');
+  loadAdminAudit(audit.body);
+}
+
+async function loadAdminReports(body) {
+  try {
+    const data = await api('/api/admin/reports?status=open');
+    body.replaceChildren();
+    const reports = data.reports || [];
+    if (!reports.length) {
+      body.append(make('p', 'empty-state', 'لا توجد بلاغات مفتوحة.'));
+      return;
+    }
+    for (const report of reports) body.append(renderReport(report, body));
+  } catch (error) {
+    body.replaceChildren(make('p', 'empty-state', error.message || 'تعذر تحميل البلاغات.'));
+  }
+}
+
+function renderReport(report, body) {
+  const card = make('article', 'admin-post admin-report');
+  const content = make('div', 'admin-post-body');
+  const meta = make('div', 'admin-post-meta');
+  meta.append(make('span', 'post-kind', TYPE_LABELS[report.post.type] || 'مشاركة'));
+  meta.append(make('span', 'admin-post-author',
+    report.post.author ? `${report.post.author.displayName} (@${report.post.author.username})` : 'مدونة 3bot'));
+  if (report.post.isHidden) meta.append(make('span', 'admin-hidden-badge', 'مخفي'));
+  meta.append(make('time', '', formatDate(report.createdAt)));
+  content.append(meta);
+  content.append(make('p', 'admin-post-content', previewText(report.post.content)));
+  content.append(make('p', 'admin-report-reason',
+    `سبب البلاغ: ${report.reason || 'بدون سبب'}${report.reporterUsername ? ` · المُبلِّغ @${report.reporterUsername}` : ' · مُبلِّغ زائر'}`));
+  const actions = make('div', 'admin-post-actions');
+  const decisions = [
+    ['hide', 'إخفاء المنشور وحسم البلاغ', 'button button-danger'],
+    ['resolve', 'حسم دون إخفاء', 'button button-outline'],
+    ['dismiss', 'رفض البلاغ', 'button button-outline']
+  ];
+  for (const [action, label, className] of decisions) {
+    const button = make('button', className, label);
+    button.type = 'button';
+    button.addEventListener('click', async () => {
+      button.disabled = true;
+      try {
+        await api(`/api/admin/reports/${encodeURIComponent(report.id)}`, {
+          method: 'PATCH',
+          body: JSON.stringify({ action })
+        });
+        showToast('تم حسم البلاغ.', 'success');
+        card.remove();
+        if (!body.children.length) body.append(make('p', 'empty-state', 'لا توجد بلاغات مفتوحة.'));
+        refreshAdminAudit();
+        if (action === 'hide') showDashboard();
+      } catch (error) {
+        button.disabled = false;
+        showToast(error.message, 'error');
+      }
+    });
+    actions.append(button);
+  }
+  content.append(actions);
+  card.append(content);
+  return card;
+}
+
+async function loadAdminUsers(body, query) {
+  try {
+    const data = await api(`/api/admin/users?q=${encodeURIComponent(query)}`);
+    body.replaceChildren();
+    const users = data.users || [];
+    if (!users.length) {
+      body.append(make('p', 'empty-state', 'لا يوجد مستخدمون مطابقون.'));
+      return;
+    }
+    for (const user of users) body.append(renderAdminUser(user, body, query));
+  } catch (error) {
+    body.replaceChildren(make('p', 'empty-state', error.message || 'تعذر تحميل المستخدمين.'));
+  }
+}
+
+function renderAdminUser(user, body, query) {
+  const card = make('article', `admin-post admin-user${user.isBanned ? ' admin-post--hidden' : ''}`);
+  const content = make('div', 'admin-post-body');
+  const meta = make('div', 'admin-post-meta');
+  const name = make('a', 'admin-post-author', `${user.displayName} (@${user.username})`);
+  name.href = `/u/${encodeURIComponent(user.username)}`;
+  meta.append(name);
+  if (user.isBanned) meta.append(make('span', 'admin-hidden-badge', 'محظور'));
+  meta.append(make('time', '', formatDate(user.createdAt)));
+  content.append(meta);
+  content.append(make('p', 'admin-post-content',
+    `${user.postCount} منشور${user.isBanned && user.banReason ? ` · سبب الحظر: ${user.banReason}` : ''}`));
+  const actions = make('div', 'admin-post-actions');
+  const toggle = make('button', user.isBanned ? 'button button-outline' : 'button button-danger',
+    user.isBanned ? 'إلغاء الحظر' : 'حظر المستخدم');
+  toggle.type = 'button';
+  toggle.addEventListener('click', async () => {
+    let reason = '';
+    if (!user.isBanned) {
+      reason = window.prompt(`حظر @${user.username}؟ ستُخفى منشوراته عن العامة وتُبطل جلساته فورًا. سبب الحظر (اختياري):`, '');
+      if (reason === null) return;
+    } else if (!window.confirm(`إلغاء حظر @${user.username} وإعادة منشوراته للعامة؟`)) {
+      return;
+    }
+    toggle.disabled = true;
+    try {
+      await api(`/api/admin/users/${encodeURIComponent(user.id)}/ban`, {
+        method: 'PATCH',
+        body: JSON.stringify({ banned: !user.isBanned, reason: reason.trim() })
+      });
+      showToast(user.isBanned ? 'تم إلغاء الحظر.' : 'تم حظر المستخدم.', 'success');
+      await loadAdminUsers(body, query);
+      refreshAdminAudit();
+      showDashboard();
+    } catch (error) {
+      toggle.disabled = false;
+      showToast(error.message, 'error');
+    }
+  });
+  actions.append(toggle);
+  content.append(actions);
+  card.append(content);
+  return card;
+}
+
+async function loadAdminAudit(body) {
+  try {
+    const data = await api('/api/admin/audit');
+    body.replaceChildren();
+    const entries = data.entries || [];
+    if (!entries.length) {
+      body.append(make('p', 'empty-state', 'لا توجد إجراءات مسجلة بعد.'));
+      return;
+    }
+    for (const entry of entries) {
+      const line = make('p', 'admin-audit-line',
+        `${formatDate(entry.createdAt)} · ${AUDIT_ACTION_LABELS[entry.action] || entry.action}` +
+        `${entry.targetId ? ` · الهدف ${entry.targetType || ''} ${entry.targetId}` : ''}` +
+        ` · الفاعل ${entry.actor}${entry.reason ? ` · ${entry.reason}` : ''}`);
+      body.append(line);
+    }
+  } catch (error) {
+    body.replaceChildren(make('p', 'empty-state', error.message || 'تعذر تحميل سجل التدقيق.'));
+  }
+}
+
+function refreshAdminAudit() {
+  const body = document.querySelector('#adminAudit');
+  if (body) loadAdminAudit(body);
+}

@@ -255,3 +255,15 @@
   .modal-actions { flex-direction: column-reverse; }
   .modal-actions .button { width: 100%; }
 }
+
+.admin-moderation { display: grid; gap: 28px; margin-top: 32px; }
+.admin-section-title { margin: 0; font-size: 1.25rem; }
+.admin-user-search { max-width: 320px; }
+.admin-report-reason { margin: 0; opacity: 0.85; }
+.admin-audit-line {
+  margin: 0;
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  font-size: 0.9rem;
+}

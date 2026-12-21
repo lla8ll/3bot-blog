@@ -349,6 +349,9 @@ async function initializeSchema() {
     password_hash VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
     recovery_code_hash VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL,
     session_version INT UNSIGNED NOT NULL DEFAULT 0,
+    is_banned TINYINT(1) NOT NULL DEFAULT 0,
+    banned_at TIMESTAMP NULL DEFAULT NULL,
+    ban_reason VARCHAR(300) NULL,
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     UNIQUE KEY uq_users_username (username)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
@@ -397,6 +400,31 @@ async function initializeSchema() {
     window_start BIGINT NOT NULL,
     hit_count INT UNSIGNED NOT NULL DEFAULT 0,
     INDEX idx_rate_limits_window (window_start)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
+  await pool.query(`CREATE TABLE IF NOT EXISTS post_reports (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    post_id BIGINT UNSIGNED NOT NULL,
+    reporter_user_id BIGINT UNSIGNED NULL,
+    reporter_key VARCHAR(191) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
+    reason VARCHAR(500) NULL,
+    status ENUM('open','resolved','dismissed') NOT NULL DEFAULT 'open',
+    open_flag TINYINT(1) NULL DEFAULT 1,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    resolved_at TIMESTAMP NULL DEFAULT NULL,
+    UNIQUE KEY uq_report_open (post_id, reporter_key, open_flag),
+    INDEX idx_reports_status_created (status, created_at),
+    INDEX idx_reports_post (post_id),
+    CONSTRAINT fk_reports_post FOREIGN KEY (post_id) REFERENCES posts(id) ON DELETE CASCADE
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
+  await pool.query(`CREATE TABLE IF NOT EXISTS audit_log (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    actor VARCHAR(64) NOT NULL,
+    action VARCHAR(64) NOT NULL,
+    target_type VARCHAR(32) NULL,
+    target_id VARCHAR(64) NULL,
+    reason VARCHAR(300) NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_audit_created (created_at)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
   await ensureMediaPublicIdColumn();
   await ensureIsHiddenColumn();
@@ -461,7 +489,10 @@ async function ensureUserProfileColumns() {
     ['avatar_url', 'VARCHAR(512) NULL'],
     ['avatar_public_id', 'VARCHAR(255) NULL'],
     ['recovery_code_hash', 'VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL'],
-    ['session_version', 'INT UNSIGNED NOT NULL DEFAULT 0']
+    ['session_version', 'INT UNSIGNED NOT NULL DEFAULT 0'],
+    ['is_banned', 'TINYINT(1) NOT NULL DEFAULT 0'],
+    ['banned_at', 'TIMESTAMP NULL DEFAULT NULL'],
+    ['ban_reason', 'VARCHAR(300) NULL']
   ];
   for (const [name, definition] of columns) {
     const [rows] = await pool.query(
@@ -656,6 +687,113 @@ export function validateUsername(value) {
   return username;
 }
 
+// Display-name impersonation guard. Normalization strips Arabic diacritics and
+// tatweel, unifies common letter variants, and drops spaces/punctuation so
+// lookalikes such as «مدونة 3bot!» or «الإدارة» cannot slip through.
+export function normalizeDisplayName(value) {
+  return String(value || '')
+    .normalize('NFKD')
+    .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
+    .replace(/[إأآٱ]/g, 'ا')
+    .replace(/ى/g, 'ي')
+    .replace(/ة/g, 'ه')
+    .replace(/ؤ/g, 'و')
+    .replace(/ئ/g, 'ي')
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}]/gu, '');
+}
+
+const RESERVED_DISPLAY_NAMES = new Set([
+  '3bot', '3botblog', 'blog3bot', 'مدونه3bot', 'مدونه', 'المدونه',
+  'admin', 'administrator', 'الاداره', 'اداره', 'الادمن', 'ادمن',
+  'المشرف', 'مشرف', 'المشرفالعام', 'صاحبالمدونه', 'مالكالمدونه',
+  'فريق3bot', 'فريقالمدونه', 'الدعم', 'دعم', 'support', 'official',
+  'الحسابالرسمي', 'رسمي', 'النظام', 'system', 'root'
+].map(normalizeDisplayName));
+
+export function isReservedDisplayName(value) {
+  const normalized = normalizeDisplayName(value);
+  if (!normalized) return false;
+  if (RESERVED_DISPLAY_NAMES.has(normalized)) return true;
+  // The blog's own brand embedded anywhere reads as impersonation.
+  return normalized.includes('مدونه3bot') || normalized.includes('3botblog');
+}
+
+export function isBannedUserRow(row) {
+  return Boolean(row && Number(row.isBanned ?? row.is_banned ?? 0) === 1);
+}
+
+// Reporter identity for duplicate-report prevention. Only a hash is stored.
+export function reporterKeyFor({ userId = null, voterId = null } = {}) {
+  const raw = userId ? `user:${userId}` : (voterId ? `voter:${voterId}` : null);
+  if (!raw) return null;
+  return crypto.createHash('sha256').update(`post-report:${raw}`).digest('hex');
+}
+
+export function validateReportReason(value) {
+  const reason = String(value ?? '').trim().replace(/\s+/g, ' ');
+  if ([...reason].length > 500) return null;
+  return reason || null;
+}
+
+export const ACCOUNT_DELETE_CONFIRMATION = 'حذف حسابي';
+
+export function isAccountDeleteConfirmed(value) {
+  return String(value || '').trim() === ACCOUNT_DELETE_CONFIRMATION;
+}
+
+// Audit entries never carry secrets or post bodies; reasons are clipped.
+export function buildAuditEntry({ actor, action, targetType, targetId, reason = null }) {
+  const clip = (value, max) => String(value ?? '').trim().slice(0, max) || null;
+  return {
+    actor: clip(actor, 64) || 'admin',
+    action: clip(action, 64),
+    targetType: clip(targetType, 32),
+    targetId: clip(targetId, 64),
+    reason: clip(reason, 300)
+  };
+}
+
+function isoOrNull(value) {
+  if (!value) return null;
+  const date = value instanceof Date ? value : new Date(value);
+  return Number.isNaN(date.valueOf()) ? null : date.toISOString();
+}
+
+// Shape of the self-service data export. Password/recovery hashes and other
+// users' data are deliberately excluded.
+export function buildAccountExport({ user, posts = [], votes = [], exportedAt = new Date() }) {
+  return {
+    exportedAt: isoOrNull(exportedAt),
+    account: {
+      id: String(user.id),
+      username: user.username,
+      displayName: user.displayName ?? user.display_name,
+      bio: user.bio || '',
+      avatarUrl: user.avatarUrl ?? user.avatar_url ?? null,
+      createdAt: isoOrNull(user.createdAt ?? user.created_at)
+    },
+    posts: posts.map((post) => ({
+      id: String(post.id),
+      type: post.type ?? post.post_type,
+      content: post.content,
+      mediaUrl: post.mediaUrl ?? post.media_url ?? null,
+      isHidden: Boolean(Number(post.isHidden ?? post.is_hidden ?? 0)),
+      createdAt: isoOrNull(post.createdAt ?? post.created_at),
+      options: (post.options || []).map((option) => ({
+        id: String(option.id),
+        label: option.label ?? option.option_label,
+        votes: Number(option.votes ?? option.votes_count ?? 0)
+      }))
+    })),
+    votesCast: votes.map((vote) => ({
+      postId: String(vote.postId ?? vote.post_id),
+      optionId: String(vote.optionId ?? vote.option_id),
+      createdAt: isoOrNull(vote.createdAt ?? vote.created_at)
+    }))
+  };
+}
+
 export async function hashPassword(password) {
   const salt = crypto.randomBytes(16);
   const derived = await scryptAsync(String(password), salt, 64);
@@ -807,12 +945,38 @@ async function loadCurrentUser(req) {
   const session = readUserSession(req);
   if (!session) return null;
   const [rows] = await pool.execute(
-    'SELECT id, username, display_name AS displayName, bio, avatar_url AS avatarUrl, session_version AS sessionVersion, created_at AS createdAt FROM users WHERE id = ?',
+    'SELECT id, username, display_name AS displayName, bio, avatar_url AS avatarUrl, session_version AS sessionVersion, is_banned AS isBanned, created_at AS createdAt FROM users WHERE id = ?',
     [String(session.sub)]
   );
   if (!rows.length) return null;
   if (!isSessionVersionCurrent(session.sv, rows[0].sessionVersion)) return null;
+  // Banning also bumps session_version; this is defence in depth so a banned
+  // account can never act through a still-valid-looking token.
+  if (isBannedUserRow(rows[0])) return null;
   return publicUser(rows[0]);
+}
+
+// Raw session row (including ban state) for routes that must distinguish a
+// banned signed-in user from an anonymous visitor, e.g. voting.
+async function loadSessionBanState(req) {
+  const session = readUserSession(req);
+  if (!session) return null;
+  const [rows] = await pool.execute(
+    'SELECT id, is_banned AS isBanned, session_version AS sessionVersion FROM users WHERE id = ?',
+    [String(session.sub)]
+  );
+  if (!rows.length) return null;
+  // Ban state is reported even when the token version is stale: banning bumps
+  // session_version, so requiring a version match would hide the ban.
+  return rows[0];
+}
+
+async function insertAudit(executor, entry) {
+  const row = buildAuditEntry(entry);
+  await executor.execute(
+    'INSERT INTO audit_log (actor, action, target_type, target_id, reason) VALUES (?, ?, ?, ?, ?)',
+    [row.actor, row.action, row.targetType, row.targetId, row.reason]
+  );
 }
 
 function requireAdmin(req, res, next) {
@@ -1053,6 +1217,35 @@ const votePostLimiter = dbRateLimit({
   message: 'تصويتات كثيرة على هذا الاستطلاع خلال فترة قصيرة. حاول مجددًا بعد قليل.',
   keysFor: (req) => [`ip:${requestIp(req)}:post:${String(req.params.id || '')}`]
 });
+const reportLimiter = dbRateLimit({
+  scope: 'post-report',
+  windowMs: 15 * 60 * 1000,
+  limit: 20,
+  message: 'بلاغات كثيرة خلال فترة قصيرة. حاول مجددًا بعد قليل.',
+  keysFor: (req) => [`ip:${requestIp(req)}`]
+});
+const reportPostLimiter = dbRateLimit({
+  scope: 'post-report-post',
+  windowMs: 15 * 60 * 1000,
+  limit: 5,
+  message: 'بلاغات كثيرة على هذا المنشور خلال فترة قصيرة. حاول مجددًا بعد قليل.',
+  keysFor: (req) => [`ip:${requestIp(req)}:post:${String(req.params.id || '')}`]
+});
+const accountExportLimiter = dbRateLimit({
+  scope: 'account-export',
+  windowMs: 60 * 60 * 1000,
+  limit: 5,
+  message: 'طلبات تصدير كثيرة. حاول مجددًا بعد ساعة.',
+  keysFor: (req) => [`ip:${requestIp(req)}`, req.currentUser ? `user:${req.currentUser.id}` : null]
+});
+const accountDeleteLimiter = dbRateLimit({
+  scope: 'account-delete',
+  windowMs: 15 * 60 * 1000,
+  limit: 5,
+  skipSuccessfulRequests: true,
+  message: 'محاولات كثيرة لحذف الحساب. حاول مجددًا بعد 15 دقيقة.',
+  keysFor: (req) => [`ip:${requestIp(req)}`, req.currentUser ? `user:${req.currentUser.id}` : null]
+});
 app.use('/api/', apiLimiter);
 
 const mediaUpload = multer({
@@ -1092,7 +1285,11 @@ function mapPost(post, optionsByPost) {
 async function loadPostsWithOptions(limit, { includeHidden = false, authorId = null } = {}) {
   const conditions = [];
   const params = [];
-  if (!includeHidden) conditions.push('p.is_hidden = 0');
+  if (!includeHidden) {
+    conditions.push('p.is_hidden = 0');
+    // A banned author's posts disappear from public views but stay for admin.
+    conditions.push('(p.author_id IS NULL OR COALESCE(u.is_banned, 0) = 0)');
+  }
   if (authorId != null) {
     conditions.push('p.author_id = ?');
     params.push(String(authorId));
@@ -1174,6 +1371,9 @@ app.post('/api/auth/register', registerLimiter, requireTurnstile, async (req, re
   if (!displayName || [...displayName].length > 60) {
     return res.status(400).json({ error: 'اكتب اسمًا ظاهرًا لا يتجاوز 60 حرفًا.' });
   }
+  if (isReservedDisplayName(displayName)) {
+    return res.status(400).json({ error: 'هذا الاسم الظاهر محجوز لإدارة المدونة. اختر اسمًا آخر.' });
+  }
   if (password.length < 8 || password.length > 128) {
     return res.status(400).json({ error: 'كلمة المرور يجب أن تكون بين 8 و128 حرفًا.' });
   }
@@ -1206,13 +1406,16 @@ app.post('/api/auth/login', userLoginLimiter, async (req, res) => {
   }
   try {
     const [rows] = await pool.execute(
-      'SELECT id, username, display_name AS displayName, password_hash AS passwordHash, session_version AS sessionVersion, created_at AS createdAt FROM users WHERE username = ?',
+      'SELECT id, username, display_name AS displayName, password_hash AS passwordHash, session_version AS sessionVersion, is_banned AS isBanned, created_at AS createdAt FROM users WHERE username = ?',
       [username]
     );
     const row = rows[0] || null;
     const passwordOk = await verifyPassword(password, row?.passwordHash || DUMMY_PASSWORD_HASH);
     if (!row || !passwordOk) {
       return res.status(401).json({ error: 'اسم المستخدم أو كلمة المرور غير صحيحة.' });
+    }
+    if (isBannedUserRow(row)) {
+      return res.status(403).json({ error: 'هذا الحساب محظور من إدارة المدونة ولا يمكن تسجيل الدخول به.' });
     }
     const user = publicUser(row);
     const token = signSession({ role: 'user', sub: user.id, sv: Number(row.sessionVersion || 0), exp: Date.now() + USER_SESSION_MAX_AGE_MS });
@@ -1250,13 +1453,16 @@ app.post('/api/auth/recover', recoverLimiter, requireTurnstile, async (req, res)
   }
   try {
     const [rows] = await pool.execute(
-      'SELECT id, username, display_name AS displayName, bio, avatar_url AS avatarUrl, recovery_code_hash AS recoveryCodeHash, session_version AS sessionVersion, created_at AS createdAt FROM users WHERE username = ?',
+      'SELECT id, username, display_name AS displayName, bio, avatar_url AS avatarUrl, recovery_code_hash AS recoveryCodeHash, session_version AS sessionVersion, is_banned AS isBanned, created_at AS createdAt FROM users WHERE username = ?',
       [username]
     );
     const row = rows[0] || null;
     const codeOk = await verifyPassword(recoveryCode, row?.recoveryCodeHash || DUMMY_PASSWORD_HASH);
     if (!row || !row.recoveryCodeHash || !codeOk) {
       return res.status(401).json({ error: 'اسم المستخدم أو رمز الاستعادة غير صحيح.' });
+    }
+    if (isBannedUserRow(row)) {
+      return res.status(403).json({ error: 'هذا الحساب محظور من إدارة المدونة ولا يمكن استعادته.' });
     }
     const passwordHash = await hashPassword(newPassword);
     const newRecoveryCode = generateRecoveryCode();
@@ -1332,6 +1538,11 @@ app.patch('/api/auth/profile', requireUser, async (req, res) => {
   if (!displayName || [...displayName].length > 60) {
     return res.status(400).json({ error: 'اكتب اسمًا ظاهرًا لا يتجاوز 60 حرفًا.' });
   }
+  // Existing display names are grandfathered; only a change to a reserved
+  // name is rejected.
+  if (displayName !== req.currentUser.displayName && isReservedDisplayName(displayName)) {
+    return res.status(400).json({ error: 'هذا الاسم الظاهر محجوز لإدارة المدونة. اختر اسمًا آخر.' });
+  }
   if ([...bio].length > 300) {
     return res.status(400).json({ error: 'النبذة يجب ألا تتجاوز 300 حرف.' });
   }
@@ -1396,6 +1607,121 @@ app.patch('/api/auth/profile', requireUser, async (req, res) => {
   }
 });
 
+app.get('/api/auth/export', requireUser, accountExportLimiter, async (req, res) => {
+  try {
+    const [userRows] = await pool.execute(
+      'SELECT id, username, display_name AS displayName, bio, avatar_url AS avatarUrl, created_at AS createdAt FROM users WHERE id = ?',
+      [req.currentUser.id]
+    );
+    if (!userRows.length) return res.status(404).json({ error: 'الحساب غير موجود.' });
+    const posts = await loadPostsWithOptions(1000, { authorId: req.currentUser.id, includeHidden: true });
+    // Votes are keyed by the signed voter cookie, not the account; include
+    // this browser's votes when the cookie is present.
+    const voterId = verifyVoterCookie(parseCookies(req)[VOTER_COOKIE]);
+    let votes = [];
+    if (voterId) {
+      const [voteRows] = await pool.execute(
+        'SELECT post_id AS postId, option_id AS optionId, created_at AS createdAt FROM poll_votes WHERE voter_id = ? ORDER BY created_at DESC LIMIT 1000',
+        [voterId]
+      );
+      votes = voteRows;
+    }
+    const payload = buildAccountExport({ user: userRows[0], posts, votes });
+    res.setHeader('Content-Disposition', `attachment; filename="3bot-blog-${req.currentUser.username}-export.json"`);
+    res.type('application/json').send(JSON.stringify(payload, null, 2));
+  } catch {
+    res.status(500).json({ error: 'تعذر تصدير بياناتك الآن. حاول مجددًا.' });
+  }
+});
+
+app.post('/api/auth/delete-account', requireUser, accountDeleteLimiter, async (req, res) => {
+  const password = String(req.body?.password || '');
+  if (!isAccountDeleteConfirmed(req.body?.confirmation)) {
+    return res.status(400).json({ error: `اكتب «${ACCOUNT_DELETE_CONFIRMATION}» للتأكيد. حذف الحساب نهائي ولا يمكن التراجع عنه.` });
+  }
+  let connection;
+  const mediaToRelease = [];
+  try {
+    const [rows] = await pool.execute(
+      'SELECT id, username, avatar_public_id AS avatarPublicId, password_hash AS passwordHash FROM users WHERE id = ?',
+      [req.currentUser.id]
+    );
+    if (!rows.length) return res.status(404).json({ error: 'الحساب غير موجود.' });
+    if (!await verifyPassword(password, rows[0].passwordHash)) {
+      return res.status(401).json({ error: 'كلمة المرور غير صحيحة.' });
+    }
+    const voterId = verifyVoterCookie(parseCookies(req)[VOTER_COOKIE]);
+    connection = await pool.getConnection();
+    await connection.beginTransaction();
+    const [locked] = await connection.execute('SELECT id FROM users WHERE id = ? FOR UPDATE', [req.currentUser.id]);
+    if (!locked.length) {
+      await connection.rollback();
+      return res.status(404).json({ error: 'الحساب غير موجود.' });
+    }
+    // Collect owned media before rows disappear; remote assets are released
+    // after commit under the H1 reference rules (shared assets survive).
+    const [postMedia] = await connection.execute(
+      'SELECT media_public_id AS publicId, post_type AS postType FROM posts WHERE author_id = ? AND media_public_id IS NOT NULL',
+      [req.currentUser.id]
+    );
+    const [ownedMedia] = await connection.execute(
+      'SELECT public_id AS publicId, resource_type AS resourceType FROM media_uploads WHERE owner_key = ?',
+      [`user:${req.currentUser.id}`]
+    );
+    const seen = new Set();
+    for (const item of [
+      ...postMedia.map((row) => ({ publicId: row.publicId, type: row.postType })),
+      ...ownedMedia.map((row) => ({ publicId: row.publicId, type: row.resourceType })),
+      ...(rows[0].avatarPublicId ? [{ publicId: rows[0].avatarPublicId, type: 'image' }] : [])
+    ]) {
+      if (item.publicId && !seen.has(item.publicId)) {
+        seen.add(item.publicId);
+        mediaToRelease.push(item);
+      }
+    }
+    // This browser's votes on other people's polls: unwind the counters,
+    // then remove the vote rows. Votes on own polls cascade with the posts.
+    if (voterId) {
+      const [castVotes] = await connection.execute(
+        `SELECT pv.option_id AS optionId FROM poll_votes pv
+         JOIN posts p ON p.id = pv.post_id
+         WHERE pv.voter_id = ? AND (p.author_id IS NULL OR p.author_id <> ?)`,
+        [voterId, req.currentUser.id]
+      );
+      for (const vote of castVotes) {
+        await connection.execute(
+          'UPDATE poll_options SET votes_count = GREATEST(votes_count - 1, 0) WHERE id = ?',
+          [String(vote.optionId)]
+        );
+      }
+      await connection.execute('DELETE FROM poll_votes WHERE voter_id = ?', [voterId]);
+    }
+    await connection.execute('DELETE FROM post_reports WHERE reporter_user_id = ?', [req.currentUser.id]);
+    // Posts cascade to poll options, votes on them, and reports about them.
+    await connection.execute('DELETE FROM posts WHERE author_id = ?', [req.currentUser.id]);
+    await connection.execute('DELETE FROM users WHERE id = ?', [req.currentUser.id]);
+    await insertAudit(connection, {
+      actor: `user:${req.currentUser.id}`,
+      action: 'account.delete',
+      targetType: 'user',
+      targetId: req.currentUser.id
+    });
+    await connection.commit();
+    connection.release();
+    connection = null;
+    clearUserSessionCookie(req, res);
+    for (const item of mediaToRelease) {
+      await releaseMediaAsset(item.publicId, item.type);
+    }
+    res.json({ ok: true });
+  } catch {
+    if (connection) await connection.rollback().catch(() => {});
+    res.status(500).json({ error: 'تعذر حذف الحساب الآن. لم يُحذف شيء، حاول مجددًا.' });
+  } finally {
+    connection?.release();
+  }
+});
+
 app.get('/api/users/:username', async (req, res) => {
   const username = normalizeUsername(req.params.username);
   if (!USERNAME_PATTERN.test(username)) {
@@ -1403,7 +1729,7 @@ app.get('/api/users/:username', async (req, res) => {
   }
   try {
     const [rows] = await pool.execute(
-      'SELECT id, username, display_name AS displayName, bio, avatar_url AS avatarUrl, created_at AS createdAt FROM users WHERE username = ?',
+      'SELECT id, username, display_name AS displayName, bio, avatar_url AS avatarUrl, is_banned AS isBanned, created_at AS createdAt FROM users WHERE username = ?',
       [username]
     );
     if (!rows.length) return res.status(404).json({ error: 'هذا المستخدم غير موجود.' });
@@ -1411,6 +1737,9 @@ app.get('/api/users/:username', async (req, res) => {
     const currentUser = isUserAuthEnabled() ? await loadCurrentUser(req) : null;
     const isOwner = Boolean(currentUser && currentUser.id === profile.id);
     const isAdmin = Boolean(readAdminSession(req));
+    if (isBannedUserRow(rows[0]) && !isAdmin) {
+      return res.status(404).json({ error: 'هذا المستخدم غير موجود.' });
+    }
     const posts = await loadPostsWithOptions(100, {
       authorId: profile.id,
       includeHidden: isOwner || isAdmin
@@ -1753,6 +2082,10 @@ app.post('/api/posts/:id/vote', voteLimiter, votePostLimiter, async (req, res) =
   if (!/^\d{1,20}$/.test(postId) || !/^\d{1,20}$/.test(optionId)) {
     return res.status(400).json({ error: 'بيانات التصويت غير صالحة.' });
   }
+  const banState = isUserAuthEnabled() ? await loadSessionBanState(req).catch(() => null) : null;
+  if (banState && isBannedUserRow(banState)) {
+    return res.status(403).json({ error: 'هذا الحساب محظور ولا يمكنه التصويت.' });
+  }
   // Identity comes from the server-signed voter cookie only; any voterId in
   // the request body is ignored. A missing/forged cookie gets a fresh one.
   let voterId = verifyVoterCookie(parseCookies(req)[VOTER_COOKIE]);
@@ -1762,7 +2095,12 @@ app.post('/api/posts/:id/vote', voteLimiter, votePostLimiter, async (req, res) =
   try {
     connection = await pool.getConnection();
     await connection.beginTransaction();
-    const [poll] = await connection.execute("SELECT id FROM posts WHERE id = ? AND post_type = 'poll' AND is_hidden = 0 FOR UPDATE", [postId]);
+    const [poll] = await connection.execute(
+      `SELECT p.id FROM posts p LEFT JOIN users u ON u.id = p.author_id
+       WHERE p.id = ? AND p.post_type = 'poll' AND p.is_hidden = 0
+         AND (p.author_id IS NULL OR COALESCE(u.is_banned, 0) = 0) FOR UPDATE`,
+      [postId]
+    );
     if (!poll.length) { await connection.rollback(); return res.status(404).json({ error: 'الاستطلاع غير موجود.' }); }
     const [option] = await connection.execute('SELECT id FROM poll_options WHERE id = ? AND post_id = ? FOR UPDATE', [optionId, postId]);
     if (!option.length) { await connection.rollback(); return res.status(400).json({ error: 'الخيار لا يتبع هذا الاستطلاع.' }); }
@@ -1791,6 +2129,52 @@ app.post('/api/posts/:id/vote', voteLimiter, votePostLimiter, async (req, res) =
     res.status(500).json({ error: 'تعذر تسجيل التصويت الآن.' });
   } finally {
     connection?.release();
+  }
+});
+
+app.post('/api/posts/:id/report', reportLimiter, reportPostLimiter, async (req, res) => {
+  const postId = String(req.params.id);
+  if (!/^\d{1,20}$/.test(postId)) return res.status(400).json({ error: 'معرّف المنشور غير صالح.' });
+  const reason = validateReportReason(req.body?.reason);
+  if (reason === null && String(req.body?.reason || '').trim()) {
+    return res.status(400).json({ error: 'سبب البلاغ طويل جدًا. اختصره إلى 500 حرف أو أقل.' });
+  }
+  try {
+    const currentUser = isUserAuthEnabled() ? await loadCurrentUser(req) : null;
+    const [rows] = await pool.execute(
+      `SELECT p.id, p.author_id AS authorId FROM posts p
+       LEFT JOIN users u ON u.id = p.author_id
+       WHERE p.id = ? AND p.is_hidden = 0
+         AND (p.author_id IS NULL OR COALESCE(u.is_banned, 0) = 0)`,
+      [postId]
+    );
+    if (!rows.length) return res.status(404).json({ error: 'المنشور غير موجود.' });
+    if (currentUser && String(rows[0].authorId || '') === currentUser.id) {
+      return res.status(400).json({ error: 'لا يمكنك الإبلاغ عن منشورك. يمكنك حذفه بنفسك.' });
+    }
+    // Reporter identity: the account when signed in, otherwise the signed
+    // voter cookie (issued here when missing, exactly like voting).
+    let voterId = verifyVoterCookie(parseCookies(req)[VOTER_COOKIE]);
+    const issueCookie = !currentUser && !voterId;
+    if (!currentUser && !voterId) voterId = crypto.randomUUID();
+    const reporterKey = reporterKeyFor({ userId: currentUser?.id || null, voterId });
+    try {
+      await pool.execute(
+        'INSERT INTO post_reports (post_id, reporter_user_id, reporter_key, reason) VALUES (?, ?, ?, ?)',
+        [postId, currentUser?.id || null, reporterKey, reason]
+      );
+    } catch (error) {
+      if (error?.code === 'ER_DUP_ENTRY') {
+        return res.status(409).json({ error: 'سبق أن بلّغت عن هذا المنشور، وبلاغك قيد المراجعة.' });
+      }
+      throw error;
+    }
+    if (issueCookie) {
+      res.setHeader('Set-Cookie', cookieOptions(req, signVoterId(voterId), VOTER_COOKIE_MAX_AGE_SEC, VOTER_COOKIE));
+    }
+    res.status(201).json({ ok: true });
+  } catch {
+    res.status(500).json({ error: 'تعذر إرسال البلاغ الآن. حاول مجددًا.' });
   }
 });
 
@@ -1896,13 +2280,32 @@ app.patch('/api/admin/posts/:id/visibility', requireAdmin, async (req, res) => {
     return res.status(400).json({ error: 'قيمة الإخفاء غير صالحة.' });
   }
   const isHidden = req.body.hidden;
+  let connection;
   try {
-    const [rows] = await pool.execute('SELECT id FROM posts WHERE id = ?', [postId]);
-    if (!rows.length) return res.status(404).json({ error: 'المنشور غير موجود.' });
-    await pool.execute('UPDATE posts SET is_hidden = ? WHERE id = ?', [isHidden ? 1 : 0, postId]);
+    connection = await pool.getConnection();
+    await connection.beginTransaction();
+    const [rows] = await connection.execute('SELECT id FROM posts WHERE id = ? FOR UPDATE', [postId]);
+    if (!rows.length) {
+      await connection.rollback();
+      return res.status(404).json({ error: 'المنشور غير موجود.' });
+    }
+    await connection.execute('UPDATE posts SET is_hidden = ? WHERE id = ?', [isHidden ? 1 : 0, postId]);
+    await insertAudit(connection, {
+      actor: 'admin',
+      action: isHidden ? 'post.hide' : 'post.unhide',
+      targetType: 'post',
+      targetId: postId,
+      reason: validateReportReason(req.body?.reason)
+    });
+    await connection.commit();
+    connection.release();
+    connection = null;
     res.json({ ok: true, id: postId, isHidden });
   } catch {
+    if (connection) await connection.rollback().catch(() => {});
     res.status(500).json({ error: 'تعذر تحديث ظهور المنشور الآن.' });
+  } finally {
+    connection?.release();
   }
 });
 
@@ -1923,6 +2326,12 @@ app.delete('/api/admin/posts/:id', requireAdmin, async (req, res) => {
     }
     const post = rows[0];
     await connection.execute('DELETE FROM posts WHERE id = ?', [postId]);
+    await insertAudit(connection, {
+      actor: 'admin',
+      action: 'post.delete',
+      targetType: 'post',
+      targetId: postId
+    });
     await connection.commit();
     connection.release();
     connection = null;
@@ -1933,6 +2342,208 @@ app.delete('/api/admin/posts/:id', requireAdmin, async (req, res) => {
     res.status(500).json({ error: 'تعذر حذف المنشور الآن.' });
   } finally {
     connection?.release();
+  }
+});
+
+app.get('/api/admin/users', requireAdmin, async (req, res) => {
+  const query = String(req.query.q || '').trim().slice(0, 60);
+  try {
+    const like = `%${query.replace(/[%_\\]/g, '\\$&')}%`;
+    const [rows] = await pool.query(
+      `SELECT u.id, u.username, u.display_name AS displayName, u.avatar_url AS avatarUrl,
+              u.is_banned AS isBanned, u.banned_at AS bannedAt, u.ban_reason AS banReason,
+              u.created_at AS createdAt,
+              (SELECT COUNT(*) FROM posts p WHERE p.author_id = u.id) AS postCount
+       FROM users u
+       WHERE (? = '' OR u.username LIKE ? OR u.display_name LIKE ?)
+       ORDER BY u.created_at DESC, u.id DESC LIMIT 100`,
+      [query, like, like]
+    );
+    res.json({
+      users: rows.map((row) => ({
+        id: String(row.id),
+        username: row.username,
+        displayName: row.displayName,
+        avatarUrl: row.avatarUrl || null,
+        isBanned: isBannedUserRow(row),
+        bannedAt: row.bannedAt instanceof Date ? row.bannedAt.toISOString() : row.bannedAt,
+        banReason: row.banReason || null,
+        postCount: Number(row.postCount || 0),
+        createdAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : row.createdAt
+      }))
+    });
+  } catch {
+    res.status(500).json({ error: 'تعذر تحميل المستخدمين الآن.' });
+  }
+});
+
+app.patch('/api/admin/users/:id/ban', requireAdmin, async (req, res) => {
+  const userId = String(req.params.id);
+  if (!/^\d{1,20}$/.test(userId)) return res.status(400).json({ error: 'معرّف المستخدم غير صالح.' });
+  if (typeof req.body?.banned !== 'boolean') {
+    return res.status(400).json({ error: 'قيمة الحظر غير صالحة.' });
+  }
+  const banned = req.body.banned;
+  const reason = validateReportReason(req.body?.reason);
+  if (reason === null && String(req.body?.reason || '').trim()) {
+    return res.status(400).json({ error: 'سبب الحظر طويل جدًا.' });
+  }
+  let connection;
+  try {
+    connection = await pool.getConnection();
+    await connection.beginTransaction();
+    const [rows] = await connection.execute(
+      'SELECT id, username, is_banned AS isBanned FROM users WHERE id = ? FOR UPDATE',
+      [userId]
+    );
+    if (!rows.length) {
+      await connection.rollback();
+      return res.status(404).json({ error: 'المستخدم غير موجود.' });
+    }
+    if (isBannedUserRow(rows[0]) !== banned) {
+      // Bumping session_version kills every existing session immediately;
+      // unban bumps too so pre-ban tokens stay dead.
+      await connection.execute(
+        `UPDATE users
+         SET is_banned = ?, banned_at = ?, ban_reason = ?,
+             session_version = session_version + 1
+         WHERE id = ?`,
+        [banned ? 1 : 0, banned ? new Date() : null, banned ? reason : null, userId]
+      );
+      await insertAudit(connection, {
+        actor: 'admin',
+        action: banned ? 'user.ban' : 'user.unban',
+        targetType: 'user',
+        targetId: userId,
+        reason: banned ? reason : null
+      });
+    }
+    await connection.commit();
+    connection.release();
+    connection = null;
+    res.json({ ok: true, id: userId, isBanned: banned });
+  } catch {
+    if (connection) await connection.rollback().catch(() => {});
+    res.status(500).json({ error: 'تعذر تحديث حالة المستخدم الآن.' });
+  } finally {
+    connection?.release();
+  }
+});
+
+app.get('/api/admin/reports', requireAdmin, async (req, res) => {
+  const status = ['open', 'resolved', 'dismissed', 'all'].includes(String(req.query.status))
+    ? String(req.query.status)
+    : 'open';
+  try {
+    const [rows] = await pool.query(
+      `SELECT r.id, r.post_id AS postId, r.reason, r.status,
+              r.created_at AS createdAt, r.resolved_at AS resolvedAt,
+              p.post_type AS postType, p.content AS postContent, p.is_hidden AS postHidden,
+              pu.username AS postAuthorUsername, pu.display_name AS postAuthorDisplayName,
+              ru.username AS reporterUsername
+       FROM post_reports r
+       JOIN posts p ON p.id = r.post_id
+       LEFT JOIN users pu ON pu.id = p.author_id
+       LEFT JOIN users ru ON ru.id = r.reporter_user_id
+       WHERE (? = 'all' OR r.status = ?)
+       ORDER BY r.created_at DESC, r.id DESC LIMIT 200`,
+      [status, status]
+    );
+    res.json({
+      reports: rows.map((row) => ({
+        id: String(row.id),
+        postId: String(row.postId),
+        reason: row.reason || null,
+        status: row.status,
+        createdAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : row.createdAt,
+        resolvedAt: row.resolvedAt instanceof Date ? row.resolvedAt.toISOString() : row.resolvedAt,
+        post: {
+          type: row.postType,
+          content: String(row.postContent || '').slice(0, 300),
+          isHidden: Boolean(Number(row.postHidden)),
+          author: row.postAuthorUsername
+            ? { username: row.postAuthorUsername, displayName: row.postAuthorDisplayName }
+            : null
+        },
+        reporterUsername: row.reporterUsername || null
+      }))
+    });
+  } catch {
+    res.status(500).json({ error: 'تعذر تحميل البلاغات الآن.' });
+  }
+});
+
+app.patch('/api/admin/reports/:id', requireAdmin, async (req, res) => {
+  const reportId = String(req.params.id);
+  if (!/^\d{1,20}$/.test(reportId)) return res.status(400).json({ error: 'معرّف البلاغ غير صالح.' });
+  const action = String(req.body?.action || '');
+  if (!['hide', 'resolve', 'dismiss'].includes(action)) {
+    return res.status(400).json({ error: 'إجراء البلاغ غير صالح.' });
+  }
+  let connection;
+  try {
+    connection = await pool.getConnection();
+    await connection.beginTransaction();
+    const [rows] = await connection.execute(
+      'SELECT id, post_id AS postId, status FROM post_reports WHERE id = ? FOR UPDATE',
+      [reportId]
+    );
+    if (!rows.length) {
+      await connection.rollback();
+      return res.status(404).json({ error: 'البلاغ غير موجود.' });
+    }
+    const report = rows[0];
+    if (report.status !== 'open') {
+      await connection.rollback();
+      return res.status(409).json({ error: 'هذا البلاغ محسوم من قبل.' });
+    }
+    if (action === 'hide') {
+      await connection.execute('UPDATE posts SET is_hidden = 1 WHERE id = ?', [String(report.postId)]);
+    }
+    const nextStatus = action === 'dismiss' ? 'dismissed' : 'resolved';
+    await connection.execute(
+      'UPDATE post_reports SET status = ?, open_flag = NULL, resolved_at = NOW() WHERE id = ?',
+      [nextStatus, reportId]
+    );
+    await insertAudit(connection, {
+      actor: 'admin',
+      action: `report.${action}`,
+      targetType: 'report',
+      targetId: reportId,
+      reason: validateReportReason(req.body?.reason)
+    });
+    await connection.commit();
+    connection.release();
+    connection = null;
+    res.json({ ok: true, id: reportId, status: nextStatus, postId: String(report.postId) });
+  } catch {
+    if (connection) await connection.rollback().catch(() => {});
+    res.status(500).json({ error: 'تعذر حسم البلاغ الآن.' });
+  } finally {
+    connection?.release();
+  }
+});
+
+app.get('/api/admin/audit', requireAdmin, async (_req, res) => {
+  try {
+    const [rows] = await pool.query(
+      `SELECT id, actor, action, target_type AS targetType, target_id AS targetId,
+              reason, created_at AS createdAt
+       FROM audit_log ORDER BY created_at DESC, id DESC LIMIT 100`
+    );
+    res.json({
+      entries: rows.map((row) => ({
+        id: String(row.id),
+        actor: row.actor,
+        action: row.action,
+        targetType: row.targetType,
+        targetId: row.targetId,
+        reason: row.reason || null,
+        createdAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : row.createdAt
+      }))
+    });
+  } catch {
+    res.status(500).json({ error: 'تعذر تحميل سجل التدقيق الآن.' });
   }
 });
 

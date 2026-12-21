@@ -219,3 +219,66 @@ async function init() {
 }
 
 init();
+
+
+const exportButton = document.querySelector('#exportData');
+const exportMessage = document.querySelector('#exportMessage');
+exportButton?.addEventListener('click', async () => {
+  exportButton.disabled = true;
+  exportMessage.textContent = '';
+  try {
+    const response = await fetch('/api/auth/export', {
+      credentials: 'same-origin',
+      headers: { Accept: 'application/json' }
+    });
+    if (!response.ok) {
+      const data = await response.json().catch(() => ({}));
+      throw new Error(data.error || 'تعذر تصدير بياناتك الآن.');
+    }
+    const blob = await response.blob();
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = `3bot-blog-${currentUser?.username || 'account'}-export.json`;
+    document.body.append(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+    showMessage(exportMessage, 'تم تنزيل نسخة بياناتك.');
+  } catch (error) {
+    showMessage(exportMessage, error.message || 'تعذر تصدير بياناتك الآن.', true);
+  } finally {
+    exportButton.disabled = false;
+  }
+});
+
+const deleteForm = document.querySelector('#deleteAccountForm');
+const deleteMessage = document.querySelector('#deleteMessage');
+deleteForm?.addEventListener('submit', async (event) => {
+  event.preventDefault();
+  const password = document.querySelector('#deletePassword').value;
+  const confirmation = document.querySelector('#deleteConfirmation').value.trim();
+  if (confirmation !== 'حذف حسابي') {
+    return showMessage(deleteMessage, 'اكتب «حذف حسابي» تمامًا للتأكيد. الحذف نهائي ولا يمكن التراجع عنه.', true);
+  }
+  if (!window.confirm('حذف حسابك وكل منشوراتك نهائيًا؟ لا يمكن التراجع عن هذا الإجراء.')) return;
+  const button = document.querySelector('#deleteAccount');
+  button.disabled = true;
+  button.textContent = 'جارٍ حذف الحساب...';
+  deleteMessage.textContent = '';
+  try {
+    const response = await fetch('/api/auth/delete-account', {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ password, confirmation })
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || 'تعذر حذف الحساب الآن.');
+    location.replace('/');
+  } catch (error) {
+    showMessage(deleteMessage, error.message || 'تعذر حذف الحساب الآن.', true);
+    button.disabled = false;
+    button.textContent = 'حذف حسابي نهائيًا';
+  }
+});
