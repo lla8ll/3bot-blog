@@ -19,10 +19,13 @@ import {
   decideRateLimit,
   discardPendingUpload,
   evaluateCloudinaryAsset,
+  evaluateSecretStrength,
+  HSTS_HEADER_VALUE,
   isSessionVersionCurrent,
   ownerKeyForPublisher,
   rateLimitKey,
-  rateWindowStart
+  rateWindowStart,
+  shouldTrustProxy
 } from '../server.js';
 
 test('media ownership: only the pending owner may attach, with matching type', () => {
@@ -110,6 +113,7 @@ test('browser policies protect HTML, private API responses and writes', async (t
     assert.equal(page.status, 200);
     assert.match(page.headers.get('content-security-policy'), /script-src 'self';/);
     assert.equal(page.headers.get('x-frame-options'), 'DENY');
+    assert.equal(page.headers.get('strict-transport-security'), 'max-age=31536000; includeSubDomains');
     for (const { key, value } of headers) assert.equal(page.headers.get(key), value);
     const html = await page.text();
     assert.match(html, /src="\/initial-theme.js"/);
@@ -176,4 +180,54 @@ test('worker upgrades retain unrelated caches and leave API requests to the netw
   await task;
   assert.deepEqual(removed, ['3bot-blog-v1']);
   handlers.fetch({ request: { method: 'GET', url: 'https://example.test/api/auth/me' }, respondWith: assert.fail });
+});
+
+test('secret strength: weak secrets fail closed only in production', () => {
+  const strong = { SESSION_SECRET: 's'.repeat(32), ADMIN_PASSWORD: 'a'.repeat(12) };
+  const weak = { SESSION_SECRET: 'short', ADMIN_PASSWORD: 'short' };
+
+  const prodStrong = evaluateSecretStrength({ ...strong, NODE_ENV: 'production' });
+  assert.equal(prodStrong.blocked, false);
+  assert.deepEqual(prodStrong.weak, []);
+
+  const prodWeak = evaluateSecretStrength({ ...weak, VERCEL: '1' });
+  assert.equal(prodWeak.production, true);
+  assert.equal(prodWeak.blocked, true);
+  assert.equal(prodWeak.sessionBlocked, true);
+  assert.equal(prodWeak.adminBlocked, true);
+  assert.deepEqual(prodWeak.weak, ['SESSION_SECRET', 'ADMIN_PASSWORD']);
+
+  // A weak admin password alone blocks only the admin, not user sessions.
+  const prodWeakAdmin = evaluateSecretStrength({ SESSION_SECRET: strong.SESSION_SECRET, ADMIN_PASSWORD: 'short', NODE_ENV: 'production' });
+  assert.equal(prodWeakAdmin.sessionBlocked, false);
+  assert.equal(prodWeakAdmin.adminBlocked, true);
+
+  // Development only warns: nothing is blocked.
+  const devWeak = evaluateSecretStrength({ ...weak });
+  assert.equal(devWeak.production, false);
+  assert.equal(devWeak.blocked, false);
+  assert.equal(devWeak.sessionBlocked, false);
+  assert.deepEqual(devWeak.weak, ['SESSION_SECRET', 'ADMIN_PASSWORD']);
+
+  // Missing secrets stay "feature disabled", never a strength failure.
+  const prodMissing = evaluateSecretStrength({ NODE_ENV: 'production' });
+  assert.equal(prodMissing.blocked, false);
+  assert.equal(prodMissing.sessionSecret.present, false);
+  assert.deepEqual(prodMissing.weak, []);
+});
+
+test('trust proxy only behind Vercel or an explicit opt-in', () => {
+  assert.equal(shouldTrustProxy({}), false);
+  assert.equal(shouldTrustProxy({ TRUST_PROXY: '0' }), false);
+  assert.equal(shouldTrustProxy({ TRUST_PROXY: '1' }), true);
+  assert.equal(shouldTrustProxy({ VERCEL: '1' }), true);
+});
+
+test('HSTS is declared identically by the server and vercel.json', async () => {
+  assert.equal(HSTS_HEADER_VALUE, 'max-age=31536000; includeSubDomains');
+  const { readFile } = await import('node:fs/promises');
+  const config = JSON.parse(await readFile(new URL('../vercel.json', import.meta.url), 'utf8'));
+  const headers = config.headers.find((rule) => rule.source === '/(.*)').headers;
+  const hsts = headers.find((header) => header.key === 'Strict-Transport-Security');
+  assert.equal(hsts?.value, HSTS_HEADER_VALUE);
 });
