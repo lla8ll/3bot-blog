@@ -99,11 +99,34 @@
           <p class="form-message" id="recoveryMessage" role="status" aria-live="polite"></p>
         </section>
       </section>
+
+      <hr class="settings-divider" />
+
+      <section aria-labelledby="dataTitle">
+        <h2 class="settings-subtitle" id="dataTitle">بياناتك وحذف الحساب</h2>
+        <p class="field-hint">صدّر نسخة JSON من بيانات حسابك ومنشوراتك وأصوات هذا المتصفح في أي وقت. راجع <a href="/privacy.html">سياسة الخصوصية</a> لمعرفة ما يُحفظ وكيف.</p>
+        <div class="settings-actions">
+          <button class="button button-outline" id="exportData" type="button">تصدير بياناتي (JSON)</button>
+        </div>
+        <p class="form-message" id="exportMessage" role="status" aria-live="polite"></p>
+
+        <form id="deleteAccountForm">
+          <p class="field-hint">حذف الحساب نهائي ولا يمكن التراجع عنه: سيُحذف حسابك وكل منشوراتك ووسائطك المملوكة وأصوات هذا المتصفح، وستخرج من جميع الجلسات.</p>
+          <label class="field-label" for="deletePassword">كلمة المرور للتأكيد</label>
+          <input class="auth-input" id="deletePassword" type="password" maxlength="128" autocomplete="current-password" required />
+          <label class="field-label" for="deleteConfirmation">اكتب «حذف حسابي» للتأكيد</label>
+          <input class="auth-input" id="deleteConfirmation" type="text" maxlength="30" autocomplete="off" placeholder="حذف حسابي" required />
+          <div class="settings-actions">
+            <button class="button button-danger" id="deleteAccount" type="submit">حذف حسابي نهائيًا</button>
+          </div>
+          <p class="form-message" id="deleteMessage" role="status" aria-live="polite"></p>
+        </form>
+      </section>
     </section>
   </main>
 
   <footer>
-    <p>© 2026 مدونة 3bot. جميع الحقوق محفوظة.</p>
+    <p>© 2026 مدونة 3bot. جميع الحقوق محفوظة. · <a href="/privacy.html">سياسة الخصوصية</a></p>
   </footer>
 </body>
 </html>

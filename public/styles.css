@@ -1247,3 +1247,23 @@ a.author-name:hover { color: var(--accent); }
   .settings-main { width: min(100% - 28px, 640px); }
   .avatar-editor { flex-direction: column; }
 }
+
+.report-post-button {
+  border: 1px solid var(--line);
+  background: transparent;
+  color: inherit;
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  cursor: pointer;
+  opacity: 0.75;
+}
+.report-post-button:hover:not(:disabled) { opacity: 1; border-color: var(--danger); color: var(--danger); }
+.report-post-button:disabled { opacity: 0.55; cursor: not-allowed; }
+.button-danger {
+  color: var(--danger-fg, #fff);
+  background: var(--danger);
+}
+.button-danger:hover:not(:disabled) { background: var(--danger-hover, var(--danger)); }
+footer a { color: inherit; text-decoration: underline; }

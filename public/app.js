@@ -181,6 +181,27 @@ function renderAuthor(post) {
   return wrap;
 }
 
+async function reportPost(post, button) {
+  const reason = window.prompt('سبب البلاغ (اختياري). سيصل بلاغك إلى إدارة المدونة لمراجعته:', '');
+  if (reason === null) return;
+  button.disabled = true;
+  try {
+    const response = await fetch(`/api/posts/${encodeURIComponent(post.id)}/report`, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ reason: reason.trim() })
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || 'تعذر إرسال البلاغ.');
+    showToast('وصل بلاغك إلى إدارة المدونة. شكرًا لك.', 'success');
+    button.textContent = 'تم الإبلاغ';
+  } catch (error) {
+    button.disabled = false;
+    showToast(error.message || 'تعذر إرسال البلاغ.', 'error');
+  }
+}
+
 async function deleteOwnPost(post, button) {
   if (!window.confirm('حذف هذا المنشور نهائيًا؟')) return;
   button.disabled = true;
@@ -218,6 +239,12 @@ function renderPost(post) {
     deleteButton.type = 'button';
     deleteButton.addEventListener('click', () => deleteOwnPost(post, deleteButton));
     metaEnd.append(deleteButton);
+  } else {
+    const reportButton = make('button', 'report-post-button', 'بلاغ');
+    reportButton.type = 'button';
+    reportButton.setAttribute('aria-label', 'الإبلاغ عن هذا المنشور');
+    reportButton.addEventListener('click', () => reportPost(post, reportButton));
+    metaEnd.append(reportButton);
   }
   meta.append(metaEnd);
   card.append(meta);
