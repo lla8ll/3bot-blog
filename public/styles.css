@@ -813,6 +813,7 @@ textarea::placeholder,
   margin: 10px 0 0;
 }
 .poll-option.voted { border-color: var(--poll-voted-border); }
+.poll-option.mine { outline: 2px solid var(--poll-voted-border); outline-offset: 1px; }
 .poll-option.voted .poll-bar {
   background: var(--poll-bar-voted);
 }

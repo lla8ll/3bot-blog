@@ -48,7 +48,10 @@ const ENV_KEYS_TO_CLEAN = [
   'DB_SSL',
   'DB_SSL_MODE',
   'ADMIN_PASSWORD',
-  'SESSION_SECRET'
+  'SESSION_SECRET',
+  'TURNSTILE_SITE_KEY',
+  'TURNSTILE_SECRET_KEY',
+  'ADMIN_TOTP_SECRET'
 ];
 
 export function cleanEnvValue(value) {
@@ -123,6 +126,132 @@ export function evaluateSecretStrength(env = process.env) {
   };
 }
 
+// --- Anti-abuse package: signed voter cookie, optional Turnstile, optional
+// admin TOTP. Turnstile/TOTP stay fully off until their env vars are set, so
+// the current production behaviour is unchanged until the owner opts in.
+export const VOTER_COOKIE = '3bot_voter';
+export const VOTER_COOKIE_MAX_AGE_SEC = 365 * 24 * 60 * 60;
+const VOTER_ID_PATTERN = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+// Fallback only when SESSION_SECRET is absent: cookies signed with a
+// per-process key simply stop verifying after a restart and are re-issued.
+const ephemeralVoterSecret = crypto.randomBytes(32).toString('hex');
+
+export function voterSigningSecret(env = process.env) {
+  return env.SESSION_SECRET || ephemeralVoterSecret;
+}
+
+export function signVoterId(voterId, secret = voterSigningSecret()) {
+  const sig = crypto.createHmac('sha256', String(secret))
+    .update(`voter:${voterId}`).digest('base64url');
+  return `${voterId}.${sig}`;
+}
+
+// Returns the voter id only for a cookie this server signed; a forged or
+// tampered value (the old free-form voterId attack) yields null.
+export function verifyVoterCookie(value, secret = voterSigningSecret()) {
+  if (!value) return null;
+  const dot = String(value).indexOf('.');
+  if (dot < 1) return null;
+  const voterId = String(value).slice(0, dot).toLowerCase();
+  const sig = String(value).slice(dot + 1);
+  if (!VOTER_ID_PATTERN.test(voterId)) return null;
+  const expected = crypto.createHmac('sha256', String(secret))
+    .update(`voter:${voterId}`).digest('base64url');
+  return safeEqualString(sig, expected) ? voterId : null;
+}
+
+export function evaluateTurnstileConfig(env = process.env) {
+  const siteKey = String(env.TURNSTILE_SITE_KEY || '').trim();
+  const secretKey = String(env.TURNSTILE_SECRET_KEY || '').trim();
+  const enabled = Boolean(siteKey && secretKey);
+  const misconfigured = Boolean(siteKey) !== Boolean(secretKey);
+  return {
+    enabled,
+    misconfigured,
+    siteKey: enabled ? siteKey : null,
+    blocked: misconfigured && isProductionEnv(env)
+  };
+}
+
+export function decodeBase32(value) {
+  const clean = String(value || '').toUpperCase().replace(/[\s=-]+/g, '');
+  if (!clean || !/^[A-Z2-7]+$/.test(clean)) return null;
+  const alphabet = 'ABCDEFGHIJKLMNOPQRSTUVWXYZ234567';
+  let bits = 0;
+  let bitCount = 0;
+  const bytes = [];
+  for (const char of clean) {
+    bits = (bits << 5) | alphabet.indexOf(char);
+    bitCount += 5;
+    if (bitCount >= 8) {
+      bytes.push((bits >>> (bitCount - 8)) & 0xff);
+      bitCount -= 8;
+    }
+  }
+  // A usable TOTP secret is at least 10 bytes (80 bits); shorter is invalid.
+  return bytes.length >= 10 ? Buffer.from(bytes) : null;
+}
+
+export function evaluateTotpConfig(env = process.env) {
+  const raw = String(env.ADMIN_TOTP_SECRET || '').trim();
+  if (!raw) return { enabled: false, invalid: false, blocked: false };
+  const secret = decodeBase32(raw);
+  const invalid = !secret;
+  return {
+    enabled: !invalid,
+    invalid,
+    blocked: invalid && isProductionEnv(env)
+  };
+}
+
+export function totpCode(secretBytes, counter, digits = 6) {
+  const message = Buffer.alloc(8);
+  message.writeBigUInt64BE(BigInt(counter));
+  const digest = crypto.createHmac('sha1', secretBytes).update(message).digest();
+  const offset = digest[digest.length - 1] & 0x0f;
+  const binary = ((digest[offset] & 0x7f) << 24)
+    | ((digest[offset + 1] & 0xff) << 16)
+    | ((digest[offset + 2] & 0xff) << 8)
+    | (digest[offset + 3] & 0xff);
+  return String(binary % (10 ** digits)).padStart(digits, '0');
+}
+
+// Returns the matched time-step counter (for replay prevention) or null.
+// Accepts the neighbouring steps to tolerate small clock drift.
+export function verifyTotp(secret, code, nowMs = Date.now()) {
+  const secretBytes = Buffer.isBuffer(secret) ? secret : decodeBase32(secret);
+  const clean = String(code || '').replace(/\s+/g, '');
+  if (!secretBytes || !/^\d{6}$/.test(clean)) return null;
+  const counter = Math.floor(nowMs / 30000);
+  for (const candidate of [counter - 1, counter, counter + 1]) {
+    if (candidate < 0) continue;
+    if (safeEqualString(totpCode(secretBytes, candidate), clean)) return candidate;
+  }
+  return null;
+}
+
+function logAntiAbuseConfigCheck() {
+  const turnstile = evaluateTurnstileConfig();
+  if (turnstile.misconfigured) {
+    const message = 'Turnstile configuration error: TURNSTILE_SITE_KEY and TURNSTILE_SECRET_KEY '
+      + 'must be set together; '
+      + (turnstile.blocked
+        ? 'registration and recovery are disabled until both are set.'
+        : 'this would disable registration and recovery in production.');
+    if (turnstile.blocked) console.error(message);
+    else console.warn(message);
+  }
+  const totp = evaluateTotpConfig();
+  if (totp.invalid) {
+    const message = 'ADMIN_TOTP_SECRET is not a valid base32 secret of at least 10 bytes; '
+      + (totp.blocked
+        ? 'admin login is disabled until it is fixed or removed.'
+        : 'this would disable admin login in production.');
+    if (totp.blocked) console.error(message);
+    else console.warn(message);
+  }
+}
+
 function logSecretStrengthCheck() {
   const report = evaluateSecretStrength();
   if (!report.weak.length) return;
@@ -147,6 +276,7 @@ function logCloudinaryConfigCheck() {
 
 normalizeProcessEnv();
 logSecretStrengthCheck();
+logAntiAbuseConfigCheck();
 logCloudinaryConfigCheck();
 
 function isTlsDisabled(sslMode) {
@@ -725,9 +855,10 @@ app.set('trust proxy', shouldTrustProxy() ? 1 : false);
 app.disable('x-powered-by');
 app.use((req, res, next) => {
   res.setHeader('Content-Security-Policy', [
-    "default-src 'self'", "script-src 'self'", "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
+    "default-src 'self'", "script-src 'self' https://challenges.cloudflare.com", "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
     "font-src 'self' https://fonts.gstatic.com", "img-src 'self' data: blob: https://res.cloudinary.com",
-    "media-src 'self' blob: https://res.cloudinary.com", "connect-src 'self' https://api.cloudinary.com",
+    "media-src 'self' blob: https://res.cloudinary.com", "connect-src 'self' https://api.cloudinary.com https://challenges.cloudflare.com",
+    "frame-src https://challenges.cloudflare.com",
     "base-uri 'none'", "object-src 'none'", "frame-ancestors 'none'", "form-action 'self'"
   ].join('; '));
   res.setHeader('Strict-Transport-Security', HSTS_HEADER_VALUE);
@@ -905,6 +1036,23 @@ const recoverLimiter = dbRateLimit({
   message: 'محاولات استعادة كثيرة. حاول مجددًا بعد 15 دقيقة.',
   keysFor: (req) => [`ip:${requestIp(req)}`, normalizeUsername(req.body?.username) ? `user:${normalizeUsername(req.body?.username)}` : null]
 });
+// Generous per-IP ceilings: one vote per signed cookie per poll is the real
+// integrity rule; this only slows cookie-clearing scripts without choking
+// shared NAT networks (schools, offices, carrier CGNAT).
+const voteLimiter = dbRateLimit({
+  scope: 'poll-vote',
+  windowMs: 15 * 60 * 1000,
+  limit: 60,
+  message: 'تصويتات كثيرة خلال فترة قصيرة. حاول مجددًا بعد قليل.',
+  keysFor: (req) => [`ip:${requestIp(req)}`]
+});
+const votePostLimiter = dbRateLimit({
+  scope: 'poll-vote-post',
+  windowMs: 15 * 60 * 1000,
+  limit: 30,
+  message: 'تصويتات كثيرة على هذا الاستطلاع خلال فترة قصيرة. حاول مجددًا بعد قليل.',
+  keysFor: (req) => [`ip:${requestIp(req)}:post:${String(req.params.id || '')}`]
+});
 app.use('/api/', apiLimiter);
 
 const mediaUpload = multer({
@@ -977,7 +1125,45 @@ async function loadPostsWithOptions(limit, { includeHidden = false, authorId = n
   return posts.map((post) => mapPost(post, optionsByPost));
 }
 
-app.post('/api/auth/register', registerLimiter, async (req, res) => {
+
+async function verifyTurnstileToken(token, ip) {
+  try {
+    const body = new URLSearchParams({
+      secret: String(process.env.TURNSTILE_SECRET_KEY || ''),
+      response: String(token || '')
+    });
+    if (ip && ip !== 'unknown') body.set('remoteip', ip);
+    const response = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/x-www-form-urlencoded' },
+      body,
+      signal: AbortSignal.timeout(5000)
+    });
+    if (!response.ok) return false;
+    const data = await response.json().catch(() => null);
+    return data?.success === true;
+  } catch {
+    // Timeout or network failure fails closed.
+    return false;
+  }
+}
+
+// Optional registration/recovery CAPTCHA: fully off until both Turnstile
+// keys are set; half-configured fails closed in production.
+async function requireTurnstile(req, res, next) {
+  const config = evaluateTurnstileConfig();
+  if (config.blocked) {
+    return res.status(503).json({ error: 'خطأ في إعداد الخادم يمنع إكمال العملية حاليًا. تواصل مع إدارة الموقع.' });
+  }
+  if (!config.enabled) return next();
+  const token = String(req.body?.turnstileToken || '');
+  if (!token || !(await verifyTurnstileToken(token, requestIp(req)))) {
+    return res.status(400).json({ error: 'أكمل التحقق الأمني ثم حاول مجددًا.' });
+  }
+  return next();
+}
+
+app.post('/api/auth/register', registerLimiter, requireTurnstile, async (req, res) => {
   if (sendAuthUnavailable(res, { disabledMessage: 'إنشاء الحسابات غير مفعّل حاليًا.' })) return;
   const username = validateUsername(req.body?.username);
   const displayName = String(req.body?.displayName || '').trim().replace(/\s+/g, ' ');
@@ -1045,13 +1231,13 @@ app.post('/api/auth/logout', (req, res) => {
 app.get('/api/auth/me', async (req, res) => {
   try {
     const user = isUserAuthEnabled() ? await loadCurrentUser(req) : null;
-    res.json({ user, admin: Boolean(readAdminSession(req)), accountsEnabled: isUserAuthEnabled() });
+    res.json({ user, admin: Boolean(readAdminSession(req)), accountsEnabled: isUserAuthEnabled(), turnstileSiteKey: evaluateTurnstileConfig().siteKey });
   } catch {
     res.status(500).json({ error: 'تعذر التحقق من تسجيل الدخول الآن.' });
   }
 });
 
-app.post('/api/auth/recover', recoverLimiter, async (req, res) => {
+app.post('/api/auth/recover', recoverLimiter, requireTurnstile, async (req, res) => {
   if (sendAuthUnavailable(res, { disabledMessage: 'استعادة الحساب غير مفعّلة حاليًا.' })) return;
   const username = normalizeUsername(req.body?.username);
   const recoveryCode = normalizeRecoveryCode(req.body?.recoveryCode);
@@ -1561,14 +1747,17 @@ app.post('/api/posts', requirePublisher, createPostLimiter, parseMultipartPost, 
   }
 });
 
-app.post('/api/posts/:id/vote', async (req, res) => {
+app.post('/api/posts/:id/vote', voteLimiter, votePostLimiter, async (req, res) => {
   const postId = String(req.params.id);
   const optionId = String(req.body?.optionId || '');
-  const voterId = String(req.body?.voterId || '').toLowerCase();
-  const uuidPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[1-8][0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
-  if (!/^\d{1,20}$/.test(postId) || !/^\d{1,20}$/.test(optionId) || !uuidPattern.test(voterId)) {
+  if (!/^\d{1,20}$/.test(postId) || !/^\d{1,20}$/.test(optionId)) {
     return res.status(400).json({ error: 'بيانات التصويت غير صالحة.' });
   }
+  // Identity comes from the server-signed voter cookie only; any voterId in
+  // the request body is ignored. A missing/forged cookie gets a fresh one.
+  let voterId = verifyVoterCookie(parseCookies(req)[VOTER_COOKIE]);
+  const issueCookie = !voterId;
+  if (!voterId) voterId = crypto.randomUUID();
   let connection;
   try {
     connection = await pool.getConnection();
@@ -1577,13 +1766,28 @@ app.post('/api/posts/:id/vote', async (req, res) => {
     if (!poll.length) { await connection.rollback(); return res.status(404).json({ error: 'الاستطلاع غير موجود.' }); }
     const [option] = await connection.execute('SELECT id FROM poll_options WHERE id = ? AND post_id = ? FOR UPDATE', [optionId, postId]);
     if (!option.length) { await connection.rollback(); return res.status(400).json({ error: 'الخيار لا يتبع هذا الاستطلاع.' }); }
-    await connection.execute('INSERT INTO poll_votes (post_id, option_id, voter_id) VALUES (?, ?, ?)', [postId, optionId, voterId]);
-    await connection.execute('UPDATE poll_options SET votes_count = votes_count + 1 WHERE id = ?', [optionId]);
+    const [existing] = await connection.execute(
+      'SELECT option_id AS optionId FROM poll_votes WHERE post_id = ? AND voter_id = ? FOR UPDATE',
+      [postId, voterId]
+    );
+    let changed = false;
+    if (!existing.length) {
+      await connection.execute('INSERT INTO poll_votes (post_id, option_id, voter_id) VALUES (?, ?, ?)', [postId, optionId, voterId]);
+      await connection.execute('UPDATE poll_options SET votes_count = votes_count + 1 WHERE id = ?', [optionId]);
+    } else if (String(existing[0].optionId) !== optionId) {
+      // Changing the choice moves the single vote; totals stay consistent.
+      await connection.execute('UPDATE poll_votes SET option_id = ? WHERE post_id = ? AND voter_id = ?', [optionId, postId, voterId]);
+      await connection.execute('UPDATE poll_options SET votes_count = GREATEST(votes_count - 1, 0) WHERE id = ?', [String(existing[0].optionId)]);
+      await connection.execute('UPDATE poll_options SET votes_count = votes_count + 1 WHERE id = ?', [optionId]);
+      changed = true;
+    }
     await connection.commit();
-    res.json({ ok: true });
+    if (issueCookie) {
+      res.setHeader('Set-Cookie', cookieOptions(req, signVoterId(voterId), VOTER_COOKIE_MAX_AGE_SEC, VOTER_COOKIE));
+    }
+    res.json({ ok: true, changed, optionId });
   } catch (error) {
     if (connection) await connection.rollback().catch(() => {});
-    if (error?.code === 'ER_DUP_ENTRY') return res.status(409).json({ error: 'تم تسجيل تصويتك لهذا الاستطلاع مسبقًا من هذا المتصفح.' });
     res.status(500).json({ error: 'تعذر تسجيل التصويت الآن.' });
   } finally {
     connection?.release();
@@ -1634,14 +1838,37 @@ app.get('/api/admin/session', (req, res) => {
 });
 
 app.get('/api/admin/status', (req, res) => {
-  res.json({ enabled: isAdminEnabled(), authenticated: Boolean(readAdminSession(req)) });
+  res.json({ enabled: isAdminEnabled(), authenticated: Boolean(readAdminSession(req)), totpEnabled: evaluateTotpConfig().enabled });
 });
 
-app.post('/api/admin/login', loginLimiter, (req, res) => {
+app.post('/api/admin/login', loginLimiter, async (req, res) => {
   if (sendAuthUnavailable(res, { admin: true, disabledMessage: 'لوحة الإدارة غير مفعّلة. عيّن ADMIN_PASSWORD وSESSION_SECRET في متغيرات البيئة.' })) return;
   const password = String(req.body?.password || '');
   if (!safeEqualString(password, process.env.ADMIN_PASSWORD)) {
     return res.status(401).json({ error: 'كلمة المرور غير صحيحة.' });
+  }
+  const totp = evaluateTotpConfig();
+  if (totp.blocked) {
+    return res.status(503).json({ error: 'خطأ في إعداد الخادم يمنع تسجيل الدخول حاليًا. تواصل مع إدارة الموقع.' });
+  }
+  if (totp.enabled) {
+    const counter = verifyTotp(process.env.ADMIN_TOTP_SECRET, req.body?.totpCode);
+    if (counter == null) {
+      return res.status(401).json({ error: 'رمز التحقق غير صحيح.' });
+    }
+    // Replay prevention: each time-step code may be consumed only once,
+    // recorded in the existing rate_limits table.
+    try {
+      const row = await incrementRateLimit(
+        rateLimitKey('admin-totp', `counter:${counter}`),
+        counter * 30000
+      );
+      if (Number(row.hitCount) > 1) {
+        return res.status(401).json({ error: 'رمز التحقق غير صحيح.' });
+      }
+    } catch {
+      return res.status(503).json({ error: 'تعذر التحقق من رمز الدخول الآن. حاول مجددًا بعد قليل.' });
+    }
   }
   const token = signSession({ role: 'admin', pf: adminPasswordFingerprint(), exp: Date.now() + SESSION_MAX_AGE_MS });
   setSessionCookie(req, res, token);

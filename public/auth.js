@@ -23,6 +23,34 @@ let mode = location.pathname === '/register'
   ? 'register'
   : (location.pathname === '/recover' ? 'recover' : 'login');
 let pendingProfileUrl = '/';
+let turnstileSiteKey = null;
+let turnstileWidgetId = null;
+
+function turnstileRequired() {
+  return Boolean(turnstileSiteKey) && (mode === 'register' || mode === 'recover');
+}
+
+function renderTurnstile() {
+  const host = document.querySelector('#turnstileWidget');
+  if (!host) return;
+  host.hidden = !turnstileRequired();
+  if (!turnstileRequired() || turnstileWidgetId !== null) return;
+  const render = () => {
+    if (turnstileWidgetId === null && window.turnstile) {
+      turnstileWidgetId = window.turnstile.render(host, { sitekey: turnstileSiteKey, language: 'ar' });
+    }
+  };
+  if (window.turnstile) return render();
+  const script = document.createElement('script');
+  script.src = 'https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit';
+  script.async = true;
+  script.onload = render;
+  document.head.append(script);
+}
+
+function resetTurnstile() {
+  if (turnstileWidgetId !== null && window.turnstile) window.turnstile.reset(turnstileWidgetId);
+}
 
 function setMode(nextMode, { updateUrl = true } = {}) {
   mode = nextMode;
@@ -58,6 +86,7 @@ function setMode(nextMode, { updateUrl = true } = {}) {
   if (updateUrl) {
     history.replaceState(null, '', isRegister ? '/register' : (isRecover ? '/recover' : '/login'));
   }
+  renderTurnstile();
 }
 
 function showMessage(text, isError = true) {
@@ -127,6 +156,14 @@ form.addEventListener('submit', async (event) => {
     const body = mode === 'recover'
       ? { username, recoveryCode, newPassword: password }
       : { username, displayName, password };
+    if (turnstileRequired()) {
+      body.turnstileToken = window.turnstile?.getResponse(turnstileWidgetId) || '';
+      if (!body.turnstileToken) {
+        submitButton.disabled = false;
+        setMode(mode, { updateUrl: false });
+        return showMessage('أكمل التحقق الأمني ثم حاول مجددًا.');
+      }
+    }
     const response = await fetch(endpoint, {
       method: 'POST',
       credentials: 'same-origin',
@@ -142,6 +179,7 @@ form.addEventListener('submit', async (event) => {
     showMessage('تم تسجيل الدخول. جارٍ فتح صفحتك...', false);
     location.href = `/u/${encodeURIComponent(data.user.username)}`;
   } catch (error) {
+    resetTurnstile();
     submitButton.disabled = false;
     setMode(mode, { updateUrl: false });
     showMessage(error.message || 'تعذر الاتصال بالموقع. حاول مجددًا.');
@@ -149,14 +187,15 @@ form.addEventListener('submit', async (event) => {
 });
 
 async function redirectIfSignedIn() {
-  if (mode === 'recover') return;
   try {
     const response = await fetch('/api/auth/me', {
       headers: { Accept: 'application/json' },
       credentials: 'same-origin'
     });
     const data = await response.json().catch(() => ({}));
-    if (data.user?.username) {
+    turnstileSiteKey = data.turnstileSiteKey || null;
+    renderTurnstile();
+    if (mode !== 'recover' && data.user?.username) {
       location.replace(`/u/${encodeURIComponent(data.user.username)}`);
     }
   } catch {
