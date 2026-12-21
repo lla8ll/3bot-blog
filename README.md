@@ -86,3 +86,6 @@ docker run --publish 3000:3000 --env-file .env 3bot-blog
 ## تطبيق أندرويد
 
 المدونة PWA قابلة للتثبيت من المتصفح، وتُغلَّف كتطبيق أندرويد (TWA عبر Bubblewrap، الحزمة `com.threebot.blog`) مثل رفيقي وPocket Notes. ملف `twa-manifest.json` في الجذر، وملف ربط النطاق في `public/.well-known/assetlinks.json` (بصمته مؤقتة حتى يتوفر مفتاح توقيع نهائي، فيظهر شريط العنوان مؤقتًا)، وسياسة الخصوصية على `/privacy.html`. البناء عبر GitHub Actions ‏(`.github/workflows/android-twa.yml`): بمفتاح تجريبي عند غياب أسرار التوقيع، فينتج APK للتوزيع المباشر وAAB، ولا يُعدّ جاهزًا للمتجر.
+
+### التحقق المحلي
+يشغّل `node --test tests/security.test.js` اختبارات الخادم دون خدمات خارجية. لاختبار التكامل شغّل `TEST_MARIADB_PORT=3341 node tests/local-integration.mjs` فقط مع MariaDB مؤقتة ومعزولة على 127.0.0.1 ومنفذ مخصص، بحساب root محلي دون كلمة مرور في بيئة الاختبار وحدها. ينشئ الاختبار قاعدة عشوائية جديدة ولا يستخدم إعدادات الإنتاج أو Cloudinary. يحتاج المنفذ 4319 متاحًا.

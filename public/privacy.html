@@ -4,21 +4,7 @@
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="theme-color" content="#07090e" />
-  <script>
-    (function () {
-      try {
-        var stored = localStorage.getItem('3bot-theme');
-        var theme = (stored === 'light' || stored === 'dark')
-          ? stored
-          : (window.matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark');
-        document.documentElement.setAttribute('data-theme', theme);
-        var meta = document.querySelector('meta[name="theme-color"]');
-        if (meta) meta.setAttribute('content', theme === 'light' ? '#f3f6f4' : '#07090e');
-      } catch (e) {
-        document.documentElement.setAttribute('data-theme', 'dark');
-      }
-    })();
-  </script>
+  <script src="/initial-theme.js"></script>
   <meta name="description" content="سياسة خصوصية مدونة 3bot: ما البيانات التي تُحفظ وكيف تُستخدم." />
   <title>سياسة الخصوصية — مدونة 3bot</title>
   <link rel="icon" href="/icons/icon-192.png" />
