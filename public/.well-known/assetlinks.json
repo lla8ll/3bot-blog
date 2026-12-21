@@ -1,1 +1,1 @@
-[{"relation":["delegate_permission/common.handle_all_urls"],"target":{"namespace":"android_app","package_name":"com.threebot.blog","sha256_cert_fingerprints":["REPLACE_WITH_SHA256_FINGERPRINT_FROM_PLAY_CONSOLE_OR_SIGNING_KEY"]}}]
+[{"relation":["delegate_permission/common.handle_all_urls"],"target":{"namespace":"android_app","package_name":"com.threebot.blog","sha256_cert_fingerprints":["23:43:64:73:D7:5E:AB:8F:FA:68:FF:B4:35:58:6F:51:97:B7:89:81:9B:72:7F:05:88:B1:8F:D7:D3:AA:3B:C1"]}}]

@@ -14,6 +14,7 @@
 [![Vercel](https://img.shields.io/badge/Vercel-deployed-000000?logo=vercel&logoColor=white)](https://3bot-blog.vercel.app)
 [![PWA](https://img.shields.io/badge/PWA-installable-5A0FC8?logo=pwa&logoColor=white)](https://3bot-blog.vercel.app)
 [![Security CI](https://github.com/lla8ll/3bot-blog/actions/workflows/security.yml/badge.svg)](https://github.com/lla8ll/3bot-blog/actions/workflows/security.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
 🌐 **الموقع الحي:** [3bot-blog.vercel.app](https://3bot-blog.vercel.app) ·
 🔒 **سياسة الخصوصية:** [privacy.html](https://3bot-blog.vercel.app/privacy.html) ·
@@ -203,8 +204,9 @@ https://3bot-blog.vercel.app
 المدونة PWA قابلة للتثبيت من المتصفح، وتُغلَّف كتطبيق أندرويد TWA عبر Bubblewrap
 (الحزمة `com.threebot.blog`)؛ الإعداد في `twa-manifest.json` وربط النطاق في
 `public/.well-known/assetlinks.json` والبناء عبر GitHub Actions
-(`.github/workflows/android-twa.yml`) بمفتاح تجريبي عند غياب أسرار التوقيع، فينتج
-APK للتوزيع المباشر وAAB، ولا يُعدّ جاهزًا للمتجر بعد (انظر الحدود المعروفة).
+(`.github/workflows/android-twa.yml`)، وبصمة مفتاح التوقيع مضبوطة في
+`assetlinks.json` لاكتمال تحقق روابط TWA عند البناء بمفتاح الإصدار (أسرار
+التوقيع في GitHub Actions)، فينتج APK للتوزيع المباشر وAAB.
 
 ## 🧪 الاختبارات وCI
 
@@ -255,14 +257,15 @@ Cloudinary، ويحتاج المنفذ 4319 متاحًا).
 
 ## ⚠️ الحدود المعروفة
 
-- بصمة `sha256_cert_fingerprints` في `assetlinks.json` ما تزال قيمة مؤقتة
-  (placeholder) حتى يتوفر مفتاح توقيع نهائي، فيظهر شريط عنوان المتصفح داخل تطبيق
-  أندرويد مؤقتًا ولا يكتمل تحقق روابط TWA.
 - حد حجم الرفع الصلب **قبل** بدء الرفع يُضبط يدويًا من Cloudinary Console ‏>
   Settings ‏> Upload ‏> Usage Limits، لأن Upload Presets لا تدعم حد حجم لكل
   preset؛ التحقق الخادمي بعد الرفع (حتى 25 ميغابايت مع حذف المتجاوز) يعمل أصلًا.
 - Turnstile وTOTP غير مفعّلين حاليًا كما ذُكر أعلاه.
-- لا يوجد ملف ترخيص في المستودع؛ جميع الحقوق محفوظة لصاحب المشروع.
+
+## 📄 الترخيص
+
+هذا المشروع مرخّص بموجب [ترخيص MIT](LICENSE) © 2026 lla8ll. الخطوط
+والأيقونات والمكونات الخارجية تبقى خاضعة لتراخيص أصحابها.
 
 ---
 

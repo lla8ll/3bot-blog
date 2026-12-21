@@ -9,7 +9,8 @@
 - [x] واجهة عامة: صفحة 404 عربية وrobots.txt وsitemap.xml وfavicon ووسوم مشاركة.
 - [x] إشعارات Toast عربية داخل الموقع عند النجاح والأخطاء، دون إشعارات متصفح.
 
+- [x] بصمة SHA-256 الحقيقية في `public/.well-known/assetlinks.json` لاكتمال تحقق تطبيق أندرويد/TWA.
+
 ## معلّق بيد المالك
 - [ ] حد حجم الرفع الصلب في Cloudinary Console ‏> Settings ‏> Upload ‏> Usage Limits.
-- [ ] بصمة SHA-256 الحقيقية في `public/.well-known/assetlinks.json` لاكتمال تحقق تطبيق أندرويد/TWA.
 - [ ] تفعيل اختياري: مفاتيح Turnstile وسر `ADMIN_TOTP_SECRET` في متغيرات بيئة Vercel (انظر README).
