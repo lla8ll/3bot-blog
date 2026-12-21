@@ -9,7 +9,7 @@ on:
       - .github/workflows/android-twa.yml
 
 permissions:
-  contents: read
+  contents: write
 
 jobs:
   build:
@@ -78,3 +78,13 @@ jobs:
             app-release-bundle.aab
             app-release-signed.apk
           if-no-files-found: error
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.0
+          name: مدونة 3bot — الإصدار 1.0.0
+          body: |
+            تطبيق أندرويد TWA لمدونة 3bot يعمل بملء الشاشة دون شريط عنوان (تحقق روابط assetlinks مكتمل)، موقّع بمفتاح الإصدار الثابت. ملف APK للتثبيت المباشر وAAB لمتجر Play. الموقع: https://3bot-blog.vercel.app
+          files: |
+            app-release-signed.apk
+            app-release-bundle.aab
