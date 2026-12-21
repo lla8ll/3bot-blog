@@ -4,9 +4,7 @@ import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { rateLimit } from 'express-rate-limit';
-import multer from 'multer';
 import mysql from 'mysql2/promise';
-import { fileTypeFromBuffer } from 'file-type';
 import { v2 as cloudinary } from 'cloudinary';
 
 const __filename = fileURLToPath(import.meta.url);
@@ -16,8 +14,6 @@ const app = express();
 const port = Number(process.env.PORT || 3000);
 const maxMediaBytes = 25 * 1024 * 1024;
 const postTypes = new Set(['text', 'image', 'video', 'poll']);
-const imageMimeTypes = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
-const videoMimeTypes = new Set(['video/mp4', 'video/webm']);
 const IMAGE_FORMATS = 'jpg,png,webp,gif';
 const VIDEO_FORMATS = 'mp4,webm';
 const MEDIA_FOLDER = '3bot-blog/posts';
@@ -41,6 +37,79 @@ export const SITE_ORIGIN = 'https://3bot-blog.vercel.app';
 export function wantsHtmlNotFound(pathname, acceptHeader) {
   if (String(pathname || '').startsWith('/api')) return false;
   return String(acceptHeader || '').includes('text/html');
+}
+
+// --- Pagination / excerpt / media display helpers (pure, unit-tested) ---
+
+export const POST_EXCERPT_CHARS = 1000;
+
+export function encodePostCursor(createdAt, id) {
+  const ms = createdAt instanceof Date ? createdAt.getTime() : Date.parse(createdAt);
+  if (!Number.isFinite(ms) || !/^\d{1,20}$/.test(String(id))) return null;
+  return Buffer.from(JSON.stringify({ c: ms, i: String(id) }), 'utf8').toString('base64url');
+}
+
+export function decodePostCursor(cursor) {
+  if (typeof cursor !== 'string' || !cursor || cursor.length > 200) return null;
+  try {
+    const data = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
+    if (!Number.isFinite(data?.c) || data.c < 0 || !/^\d{1,20}$/.test(String(data?.i))) return null;
+    return { createdAtMs: data.c, id: String(data.i) };
+  } catch {
+    return null;
+  }
+}
+
+export function parsePageLimit(value, defaultLimit, maxLimit) {
+  if (value === undefined || value === null || value === '') return defaultLimit;
+  const parsed = Number(value);
+  if (!Number.isInteger(parsed) || parsed < 1) return null;
+  return Math.min(parsed, maxLimit);
+}
+
+// List payloads carry an excerpt; the full text is fetched on demand from
+// GET /api/posts/:id when the reader expands a long post.
+export function excerptContent(content, maxChars = POST_EXCERPT_CHARS) {
+  const text = String(content ?? '');
+  const chars = [...text];
+  if (chars.length <= maxChars) return { text, truncated: false };
+  return { text: chars.slice(0, maxChars).join(''), truncated: true };
+}
+
+export function shortAltText(content, fallback = 'صورة منشورة') {
+  const text = String(content ?? '').replace(/\s+/g, ' ').trim();
+  if (!text) return fallback;
+  const chars = [...text];
+  return chars.length > 120 ? `${chars.slice(0, 117).join('')}…` : text;
+}
+
+// Insert a delivery transform into an owned Cloudinary URL. Anything that is
+// not a plain res.cloudinary.com upload URL is rejected (null) so callers
+// fall back to the stored URL untouched.
+export function cloudinaryDisplayUrl(url, type = 'image', maxWidth = 1200) {
+  let parsed;
+  try { parsed = new URL(String(url || '')); } catch { return null; }
+  if (parsed.protocol !== 'https:' || parsed.hostname !== 'res.cloudinary.com') return null;
+  if (parsed.username || parsed.password || parsed.search || parsed.hash) return null;
+  const match = parsed.pathname.match(/^\/[^/]+\/(image|video)\/upload\/(.+)$/);
+  if (!match || match[1] !== type) return null;
+  const rest = match[2];
+  const firstSegment = rest.split('/')[0];
+  // Already transformed (a segment with transform keys) or a versioned path
+  // is expected; anything else is left alone.
+  if (!/^v\d+$/.test(firstSegment) && !rest.includes('/')) return null;
+  if (/^[a-z]{1,3}_[^/]*,/.test(firstSegment) || /^[a-z]{1,3}_[^/]*$/.test(firstSegment) && !/^v\d+$/.test(firstSegment)) {
+    return parsed.toString();
+  }
+  const transform = `f_auto,q_auto,w_${maxWidth},c_limit`;
+  parsed.pathname = parsed.pathname.replace('/upload/', `/upload/${transform}/`);
+  return parsed.toString();
+}
+
+export function cloudinaryPosterUrl(url) {
+  const display = cloudinaryDisplayUrl(url, 'video', 1280);
+  if (!display) return null;
+  return display.replace(/\.(mp4|webm)$/i, '.jpg');
 }
 
 export function buildRobotsTxt(origin = SITE_ORIGIN) {
@@ -377,8 +446,8 @@ function createPool() {
 
 const pool = createPool();
 
-async function initializeSchema() {
-  await pool.query(`CREATE TABLE IF NOT EXISTS users (
+async function initializeSchema(db) {
+  await db.query(`CREATE TABLE IF NOT EXISTS users (
     id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
     username VARCHAR(30) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
     display_name VARCHAR(60) NOT NULL,
@@ -394,7 +463,7 @@ async function initializeSchema() {
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     UNIQUE KEY uq_users_username (username)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
-  await pool.query(`CREATE TABLE IF NOT EXISTS posts (
+  await db.query(`CREATE TABLE IF NOT EXISTS posts (
     id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
     author_id BIGINT UNSIGNED NULL,
     post_type ENUM('text','image','video','poll') NOT NULL,
@@ -405,7 +474,7 @@ async function initializeSchema() {
     INDEX idx_posts_created_at (created_at),
     INDEX idx_posts_author_created (author_id, created_at)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
-  await pool.query(`CREATE TABLE IF NOT EXISTS poll_options (
+  await db.query(`CREATE TABLE IF NOT EXISTS poll_options (
     id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
     post_id BIGINT UNSIGNED NOT NULL,
     option_label VARCHAR(100) NOT NULL,
@@ -413,7 +482,7 @@ async function initializeSchema() {
     INDEX idx_poll_options_post (post_id),
     CONSTRAINT fk_poll_options_post FOREIGN KEY (post_id) REFERENCES posts(id) ON DELETE CASCADE
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
-  await pool.query(`CREATE TABLE IF NOT EXISTS poll_votes (
+  await db.query(`CREATE TABLE IF NOT EXISTS poll_votes (
     id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
     post_id BIGINT UNSIGNED NOT NULL,
     option_id BIGINT UNSIGNED NOT NULL,
@@ -424,7 +493,7 @@ async function initializeSchema() {
     CONSTRAINT fk_poll_votes_post FOREIGN KEY (post_id) REFERENCES posts(id) ON DELETE CASCADE,
     CONSTRAINT fk_poll_votes_option FOREIGN KEY (option_id) REFERENCES poll_options(id) ON DELETE CASCADE
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
-  await pool.query(`CREATE TABLE IF NOT EXISTS media_uploads (
+  await db.query(`CREATE TABLE IF NOT EXISTS media_uploads (
     public_id VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL PRIMARY KEY,
     owner_key VARCHAR(64) CHARACTER SET ascii COLLATE ascii_bin NOT NULL,
     resource_type ENUM('image','video') NOT NULL,
@@ -434,13 +503,13 @@ async function initializeSchema() {
     INDEX idx_media_uploads_owner_status (owner_key, status),
     INDEX idx_media_uploads_status_created (status, created_at)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
-  await pool.query(`CREATE TABLE IF NOT EXISTS rate_limits (
+  await db.query(`CREATE TABLE IF NOT EXISTS rate_limits (
     rate_key VARCHAR(191) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY,
     window_start BIGINT NOT NULL,
     hit_count INT UNSIGNED NOT NULL DEFAULT 0,
     INDEX idx_rate_limits_window (window_start)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
-  await pool.query(`CREATE TABLE IF NOT EXISTS post_reports (
+  await db.query(`CREATE TABLE IF NOT EXISTS post_reports (
     id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
     post_id BIGINT UNSIGNED NOT NULL,
     reporter_user_id BIGINT UNSIGNED NULL,
@@ -455,7 +524,7 @@ async function initializeSchema() {
     INDEX idx_reports_post (post_id),
     CONSTRAINT fk_reports_post FOREIGN KEY (post_id) REFERENCES posts(id) ON DELETE CASCADE
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
-  await pool.query(`CREATE TABLE IF NOT EXISTS audit_log (
+  await db.query(`CREATE TABLE IF NOT EXISTS audit_log (
     id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
     actor VARCHAR(64) NOT NULL,
     action VARCHAR(64) NOT NULL,
@@ -465,15 +534,36 @@ async function initializeSchema() {
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     INDEX idx_audit_created (created_at)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
-  await ensureMediaPublicIdColumn();
-  await ensureIsHiddenColumn();
-  await ensureAuthorIdColumn();
-  await ensureUserProfileColumns();
-  await ensureContentColumnType();
+  await ensureMediaPublicIdColumn(db);
+  await ensureIsHiddenColumn(db);
+  await ensureAuthorIdColumn(db);
+  await ensureUserProfileColumns(db);
+  await ensureContentColumnType(db);
+  await ensurePostIndexes(db);
 }
 
-async function ensureMediaPublicIdColumn() {
-  const [rows] = await pool.query(
+async function ensurePostIndexes(db) {
+  const indexes = [
+    ['idx_posts_visible_created', '(is_hidden, created_at, id)'],
+    ['idx_posts_author_created_id', '(author_id, created_at, id)']
+  ];
+  for (const [name, columns] of indexes) {
+    const [rows] = await db.query(
+      `SELECT COUNT(*) AS count
+       FROM information_schema.STATISTICS
+       WHERE TABLE_SCHEMA = DATABASE()
+         AND TABLE_NAME = 'posts'
+         AND INDEX_NAME = ?`,
+      [name]
+    );
+    if (Number(rows[0]?.count || 0) === 0) {
+      await db.query(`ALTER TABLE posts ADD INDEX ${name} ${columns}`);
+    }
+  }
+}
+
+async function ensureMediaPublicIdColumn(db) {
+  const [rows] = await db.query(
     `SELECT COUNT(*) AS count
      FROM information_schema.COLUMNS
      WHERE TABLE_SCHEMA = DATABASE()
@@ -481,12 +571,12 @@ async function ensureMediaPublicIdColumn() {
        AND COLUMN_NAME = 'media_public_id'`
   );
   if (Number(rows[0]?.count || 0) === 0) {
-    await pool.query('ALTER TABLE posts ADD COLUMN media_public_id VARCHAR(255) NULL');
+    await db.query('ALTER TABLE posts ADD COLUMN media_public_id VARCHAR(255) NULL');
   }
 }
 
-async function ensureIsHiddenColumn() {
-  const [rows] = await pool.query(
+async function ensureIsHiddenColumn(db) {
+  const [rows] = await db.query(
     `SELECT COUNT(*) AS count
      FROM information_schema.COLUMNS
      WHERE TABLE_SCHEMA = DATABASE()
@@ -494,12 +584,12 @@ async function ensureIsHiddenColumn() {
        AND COLUMN_NAME = 'is_hidden'`
   );
   if (Number(rows[0]?.count || 0) === 0) {
-    await pool.query('ALTER TABLE posts ADD COLUMN is_hidden TINYINT(1) NOT NULL DEFAULT 0');
+    await db.query('ALTER TABLE posts ADD COLUMN is_hidden TINYINT(1) NOT NULL DEFAULT 0');
   }
 }
 
-async function ensureAuthorIdColumn() {
-  const [rows] = await pool.query(
+async function ensureAuthorIdColumn(db) {
+  const [rows] = await db.query(
     `SELECT COUNT(*) AS count
      FROM information_schema.COLUMNS
      WHERE TABLE_SCHEMA = DATABASE()
@@ -508,9 +598,9 @@ async function ensureAuthorIdColumn() {
   );
   if (Number(rows[0]?.count || 0) === 0) {
     // Separate statements: TiDB rejects multi-clause ALTER TABLE here.
-    await pool.query('ALTER TABLE posts ADD COLUMN author_id BIGINT UNSIGNED NULL');
+    await db.query('ALTER TABLE posts ADD COLUMN author_id BIGINT UNSIGNED NULL');
   }
-  const [indexRows] = await pool.query(
+  const [indexRows] = await db.query(
     `SELECT COUNT(*) AS count
      FROM information_schema.STATISTICS
      WHERE TABLE_SCHEMA = DATABASE()
@@ -518,11 +608,11 @@ async function ensureAuthorIdColumn() {
        AND INDEX_NAME = 'idx_posts_author_created'`
   );
   if (Number(indexRows[0]?.count || 0) === 0) {
-    await pool.query('ALTER TABLE posts ADD INDEX idx_posts_author_created (author_id, created_at)');
+    await db.query('ALTER TABLE posts ADD INDEX idx_posts_author_created (author_id, created_at)');
   }
 }
 
-async function ensureUserProfileColumns() {
+async function ensureUserProfileColumns(db) {
   const columns = [
     ['bio', 'VARCHAR(300) NULL'],
     ['avatar_url', 'VARCHAR(512) NULL'],
@@ -534,7 +624,7 @@ async function ensureUserProfileColumns() {
     ['ban_reason', 'VARCHAR(300) NULL']
   ];
   for (const [name, definition] of columns) {
-    const [rows] = await pool.query(
+    const [rows] = await db.query(
       `SELECT COUNT(*) AS count
        FROM information_schema.COLUMNS
        WHERE TABLE_SCHEMA = DATABASE()
@@ -543,13 +633,13 @@ async function ensureUserProfileColumns() {
       [name]
     );
     if (Number(rows[0]?.count || 0) === 0) {
-      await pool.query(`ALTER TABLE users ADD COLUMN ${name} ${definition}`);
+      await db.query(`ALTER TABLE users ADD COLUMN ${name} ${definition}`);
     }
   }
 }
 
-async function ensureContentColumnType() {
-  const [rows] = await pool.query(
+async function ensureContentColumnType(db) {
+  const [rows] = await db.query(
     `SELECT DATA_TYPE AS dataType
      FROM information_schema.COLUMNS
      WHERE TABLE_SCHEMA = DATABASE()
@@ -558,15 +648,34 @@ async function ensureContentColumnType() {
   );
   const dataType = String(rows[0]?.dataType || rows[0]?.DATA_TYPE || '').toLowerCase();
   if (dataType === 'mediumtext' || dataType === 'longtext') return;
-  await pool.query(
+  await db.query(
     'ALTER TABLE posts MODIFY COLUMN content MEDIUMTEXT CHARACTER SET utf8mb4 COLLATE utf8mb4_unicode_ci NOT NULL'
   );
 }
 
 let schemaPromise = null;
+// Single-flight inside the process plus a MySQL advisory lock across
+// serverless instances, so concurrent cold starts cannot race the
+// check-then-ALTER migrations. Failure stays closed: callers surface the
+// existing Arabic 503 and the next request retries.
+async function initializeSchemaWithLock() {
+  const connection = await pool.getConnection();
+  try {
+    const [[lockRow]] = await connection.query("SELECT GET_LOCK('3bot_blog_schema', 15) AS locked");
+    if (Number(lockRow?.locked) !== 1) throw new Error('schema_lock_unavailable');
+    try {
+      await initializeSchema(connection);
+    } finally {
+      await connection.query("SELECT RELEASE_LOCK('3bot_blog_schema')").catch(() => {});
+    }
+  } finally {
+    connection.release();
+  }
+}
+
 export async function ensureSchema() {
   if (!pool) throw new Error('database_configuration_missing');
-  if (!schemaPromise) schemaPromise = initializeSchema();
+  if (!schemaPromise) schemaPromise = initializeSchemaWithLock();
   try {
     await schemaPromise;
   } catch (error) {
@@ -875,6 +984,9 @@ function publicUser(row) {
     displayName: row.displayName ?? row.display_name,
     bio: row.bio || '',
     avatarUrl: row.avatarUrl ?? row.avatar_url ?? null,
+    avatarDisplayUrl: (row.avatarUrl ?? row.avatar_url)
+      ? cloudinaryDisplayUrl(row.avatarUrl ?? row.avatar_url, 'image', 320)
+      : null,
     createdAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : (row.createdAt ?? row.created_at ?? null)
   };
 }
@@ -1287,14 +1399,9 @@ const accountDeleteLimiter = dbRateLimit({
 });
 app.use('/api/', apiLimiter);
 
-const mediaUpload = multer({
-  storage: multer.memoryStorage(),
-  limits: { fileSize: maxMediaBytes, files: 1, fields: 8, fieldSize: 8000 }
-});
-function parseMultipartPost(req, res, next) {
-  if (!req.is('multipart/form-data')) return next();
-  mediaUpload.single('media')(req, res, next);
-}
+// Media uploads go straight from the browser to Cloudinary with a signed
+// request; the server never receives file bodies, so there is no multipart
+// endpoint (the old Multer path was unused by the client and is removed).
 
 app.get('/_health', async (_req, res) => {
   try {
@@ -1306,22 +1413,39 @@ app.get('/_health', async (_req, res) => {
   }
 });
 
-function mapPost(post, optionsByPost) {
+function mapPost(post, optionsByPost, { excerpt = true } = {}) {
+  const fullContent = post.content;
+  const { text, truncated } = excerpt
+    ? excerptContent(fullContent)
+    : { text: fullContent, truncated: false };
+  const type = post.type;
   return {
     id: String(post.id),
-    type: post.type,
-    content: post.content,
+    type,
+    content: text,
+    contentTruncated: truncated,
     mediaUrl: post.mediaUrl || null,
+    mediaDisplayUrl: post.mediaUrl
+      ? cloudinaryDisplayUrl(post.mediaUrl, type === 'video' ? 'video' : 'image', type === 'video' ? 1280 : 1200)
+      : null,
+    mediaPosterUrl: type === 'video' && post.mediaUrl ? cloudinaryPosterUrl(post.mediaUrl) : null,
+    mediaAlt: type === 'image' ? shortAltText(fullContent) : null,
     createdAt: post.createdAt instanceof Date ? post.createdAt.toISOString() : post.createdAt,
     isHidden: Boolean(Number(post.isHidden)),
     author: post.authorUsername
-      ? { id: String(post.authorId), username: post.authorUsername, displayName: post.authorDisplayName, avatarUrl: post.authorAvatarUrl || null }
+      ? {
+          id: String(post.authorId),
+          username: post.authorUsername,
+          displayName: post.authorDisplayName,
+          avatarUrl: post.authorAvatarUrl || null,
+          avatarDisplayUrl: post.authorAvatarUrl ? cloudinaryDisplayUrl(post.authorAvatarUrl, 'image', 160) : null
+        }
       : null,
     options: optionsByPost.get(String(post.id)) || []
   };
 }
 
-async function loadPostsWithOptions(limit, { includeHidden = false, authorId = null } = {}) {
+async function loadPostsWithOptions(limit, { includeHidden = false, authorId = null, cursor = null, excerpt = true } = {}) {
   const conditions = [];
   const params = [];
   if (!includeHidden) {
@@ -1333,8 +1457,13 @@ async function loadPostsWithOptions(limit, { includeHidden = false, authorId = n
     conditions.push('p.author_id = ?');
     params.push(String(authorId));
   }
+  if (cursor) {
+    conditions.push('(p.created_at < ? OR (p.created_at = ? AND p.id < ?))');
+    const cursorDate = new Date(cursor.createdAtMs);
+    params.push(cursorDate, cursorDate, cursor.id);
+  }
   const whereSql = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
-  const [posts] = await pool.query(
+  const [rows] = await pool.query(
     `SELECT p.id, p.post_type AS type, p.content, p.media_url AS mediaUrl,
             p.created_at AS createdAt, p.is_hidden AS isHidden,
             p.author_id AS authorId, u.username AS authorUsername,
@@ -1343,9 +1472,13 @@ async function loadPostsWithOptions(limit, { includeHidden = false, authorId = n
      LEFT JOIN users u ON u.id = p.author_id
      ${whereSql}
      ORDER BY p.created_at DESC, p.id DESC LIMIT ?`,
-    [...params, limit]
+    [...params, limit + 1]
   );
-  if (!posts.length) return [];
+  const hasMore = rows.length > limit;
+  const posts = hasMore ? rows.slice(0, limit) : rows;
+  const last = posts[posts.length - 1];
+  const nextCursor = hasMore && last ? encodePostCursor(last.createdAt, last.id) : null;
+  if (!posts.length) return { posts: [], nextCursor: null };
   const ids = posts.map((post) => post.id);
   const [options] = await pool.query(
     `SELECT id, post_id AS postId, option_label AS label, votes_count AS votes
@@ -1358,7 +1491,21 @@ async function loadPostsWithOptions(limit, { includeHidden = false, authorId = n
     if (!optionsByPost.has(key)) optionsByPost.set(key, []);
     optionsByPost.get(key).push({ id: String(option.id), label: option.label, votes: Number(option.votes) });
   }
-  return posts.map((post) => mapPost(post, optionsByPost));
+  return { posts: posts.map((post) => mapPost(post, optionsByPost, { excerpt })), nextCursor };
+}
+
+// Shared ?limit=&cursor= parsing for post lists. Defaults keep the previous
+// first-page sizes, so existing callers without parameters see the same
+// first page plus a nextCursor field.
+function parsePostPageParams(req, defaultLimit, maxLimit) {
+  const limit = parsePageLimit(req.query?.limit, defaultLimit, maxLimit);
+  if (limit === null) return null;
+  let cursor = null;
+  if (req.query?.cursor) {
+    cursor = decodePostCursor(String(req.query.cursor));
+    if (!cursor) return null;
+  }
+  return { limit, cursor };
 }
 
 
@@ -1653,7 +1800,7 @@ app.get('/api/auth/export', requireUser, accountExportLimiter, async (req, res) 
       [req.currentUser.id]
     );
     if (!userRows.length) return res.status(404).json({ error: 'الحساب غير موجود.' });
-    const posts = await loadPostsWithOptions(1000, { authorId: req.currentUser.id, includeHidden: true });
+    const { posts } = await loadPostsWithOptions(1000, { authorId: req.currentUser.id, includeHidden: true, excerpt: false });
     // Votes are keyed by the signed voter cookie, not the account; include
     // this browser's votes when the cookie is present.
     const voterId = verifyVoterCookie(parseCookies(req)[VOTER_COOKIE]);
@@ -1779,9 +1926,12 @@ app.get('/api/users/:username', async (req, res) => {
     if (isBannedUserRow(rows[0]) && !isAdmin) {
       return res.status(404).json({ error: 'هذا المستخدم غير موجود.' });
     }
-    const posts = await loadPostsWithOptions(100, {
+    const page = parsePostPageParams(req, 100, 100);
+    if (!page) return res.status(400).json({ error: 'معاملات الترقيم غير صالحة.' });
+    const { posts, nextCursor } = await loadPostsWithOptions(page.limit, {
       authorId: profile.id,
-      includeHidden: isOwner || isAdmin
+      includeHidden: isOwner || isAdmin,
+      cursor: page.cursor
     });
     const [[countRow]] = await pool.execute(
       'SELECT COUNT(*) AS count FROM posts WHERE author_id = ? AND is_hidden = 0',
@@ -1790,6 +1940,7 @@ app.get('/api/users/:username', async (req, res) => {
     res.json({
       user: profile,
       posts,
+      nextCursor,
       postCount: Number(countRow?.count || 0),
       isOwner,
       viewer: currentUser,
@@ -1800,50 +1951,54 @@ app.get('/api/users/:username', async (req, res) => {
   }
 });
 
-app.get('/api/posts', async (_req, res) => {
+app.get('/api/posts', async (req, res) => {
+  const page = parsePostPageParams(req, 60, 100);
+  if (!page) return res.status(400).json({ error: 'معاملات الترقيم غير صالحة.' });
   try {
-    const posts = await loadPostsWithOptions(60);
-    res.json({ posts });
+    const { posts, nextCursor } = await loadPostsWithOptions(page.limit, { cursor: page.cursor });
+    res.json({ posts, nextCursor });
   } catch {
     res.status(500).json({ error: 'تعذر تحميل المشاركات الآن.' });
   }
 });
 
-function uploadBufferToCloudinary(buffer, options) {
-  return new Promise((resolve, reject) => {
-    const stream = cloudinary.uploader.upload_stream(options, (error, result) => {
-      if (error || !result?.secure_url) {
-        reject(error || new Error('storage_upload_failed'));
-        return;
-      }
-      resolve(result);
-    });
-    stream.end(buffer);
-  });
-}
-
-async function storeMedia(file, expectedType) {
-  if (!isCloudinaryConfigured()) throw new Error('storage_unavailable');
-  const detected = await fileTypeFromBuffer(file.buffer);
-  const allowed = expectedType === 'image' ? imageMimeTypes : videoMimeTypes;
-  if (!detected || !allowed.has(detected.mime)) throw new Error('unsupported_media');
-  configureCloudinary();
-  const resourceType = expectedType === 'video' ? 'video' : 'image';
+// Full text for one post; list responses carry excerpts only. Hidden posts
+// and banned authors' posts stay visible to their owner and the admin.
+app.get('/api/posts/:id', async (req, res) => {
+  const postId = String(req.params.id);
+  if (!/^\d{1,20}$/.test(postId)) return res.status(404).json({ error: 'المنشور غير موجود.' });
   try {
-    const result = await uploadBufferToCloudinary(file.buffer, {
-      folder: MEDIA_FOLDER,
-      public_id: crypto.randomUUID(),
-      overwrite: false,
-      resource_type: resourceType,
-      allowed_formats: expectedType === 'video' ? VIDEO_FORMATS : IMAGE_FORMATS,
-      timeout: 60000
-    });
-    return { url: result.secure_url, publicId: result.public_id };
-  } catch (error) {
-    if (error?.message === 'unsupported_media') throw error;
-    throw new Error('storage_upload_failed');
+    const [rows] = await pool.query(
+      `SELECT p.id, p.post_type AS type, p.content, p.media_url AS mediaUrl,
+              p.created_at AS createdAt, p.is_hidden AS isHidden,
+              p.author_id AS authorId, u.username AS authorUsername,
+              u.display_name AS authorDisplayName, u.avatar_url AS authorAvatarUrl,
+              COALESCE(u.is_banned, 0) AS authorBanned
+       FROM posts p
+       LEFT JOIN users u ON u.id = p.author_id
+       WHERE p.id = ?`,
+      [postId]
+    );
+    if (!rows.length) return res.status(404).json({ error: 'المنشور غير موجود.' });
+    const row = rows[0];
+    const currentUser = isUserAuthEnabled() ? await loadCurrentUser(req).catch(() => null) : null;
+    const isOwner = Boolean(currentUser && row.authorId != null && String(currentUser.id) === String(row.authorId));
+    const isAdmin = Boolean(readAdminSession(req));
+    if ((Number(row.isHidden) || Number(row.authorBanned)) && !isOwner && !isAdmin) {
+      return res.status(404).json({ error: 'المنشور غير موجود.' });
+    }
+    const [options] = await pool.query(
+      'SELECT id, post_id AS postId, option_label AS label, votes_count AS votes FROM poll_options WHERE post_id = ? ORDER BY id',
+      [postId]
+    );
+    const optionsByPost = new Map([[String(postId), options.map((option) => ({
+      id: String(option.id), label: option.label, votes: Number(option.votes)
+    }))]]);
+    res.json({ post: mapPost(row, optionsByPost, { excerpt: false }) });
+  } catch {
+    res.status(500).json({ error: 'تعذر تحميل المنشور الآن.' });
   }
-}
+});
 
 async function destroyCloudinaryAsset(publicId, postType) {
   if (!publicId || !isCloudinaryConfigured()) return false;
@@ -2028,7 +2183,7 @@ app.post('/api/uploads/sign', requirePublisher, uploadSignLimiter, async (req, r
   });
 });
 
-app.post('/api/posts', requirePublisher, createPostLimiter, parseMultipartPost, async (req, res) => {
+app.post('/api/posts', requirePublisher, createPostLimiter, async (req, res) => {
   const type = String(req.body?.type || '');
   const content = String(req.body?.content || '').trim();
   if (!postTypes.has(type)) return res.status(400).json({ error: 'نوع المشاركة غير صالح.' });
@@ -2049,35 +2204,21 @@ app.post('/api/posts', requirePublisher, createPostLimiter, parseMultipartPost, 
   let mediaUrl = null;
   let mediaPublicId = null;
   let signedAttachment = false;
-  let serverUploaded = false;
   const ownerKey = ownerKeyForPublisher(req.publisher);
   if (type === 'image' || type === 'video') {
-    if (req.file) {
-      try {
-        const stored = await storeMedia(req.file, type);
-        mediaUrl = stored.url;
-        mediaPublicId = stored.publicId;
-        serverUploaded = true;
-      } catch (error) {
-        if (error.message === 'unsupported_media') return res.status(415).json({ error: 'صيغة الملف غير مدعومة أو لا تطابق نوع المشاركة.' });
-        if (error.message === 'storage_unavailable') return res.status(503).json({ error: 'رفع الوسائط غير متاح حاليًا لأن خدمة التخزين غير مُعدّة.' });
-        return res.status(502).json({ error: 'تعذر رفع الملف إلى التخزين الدائم. حاول مجددًا.' });
-      }
-    } else {
-      const providedUrl = String(req.body?.mediaUrl || '').trim();
-      const providedId = String(req.body?.mediaPublicId || '').trim();
-      if (!providedUrl || !providedId) return res.status(400).json({ error: 'اختر ملف الوسائط المطلوب.' });
-      if (!isCloudinaryConfigured()) return res.status(503).json({ error: 'رفع الوسائط غير متاح حاليًا لأن خدمة التخزين غير مُعدّة.' });
-      if (!isOwnedCloudinaryAsset(providedUrl, providedId, type)) {
-        return res.status(400).json({ error: 'رابط الوسائط غير صالح أو لا ينتمي إلى حساب التخزين.' });
-      }
-      const prepared = await prepareSignedAttachment(providedId, ownerKey, type)
-        .catch(() => ({ ok: false, status: 500, error: 'تعذر التحقق من الوسائط الآن. حاول مجددًا.' }));
-      if (!prepared.ok) return res.status(prepared.status).json({ error: prepared.error });
-      mediaUrl = providedUrl;
-      mediaPublicId = providedId;
-      signedAttachment = true;
+    const providedUrl = String(req.body?.mediaUrl || '').trim();
+    const providedId = String(req.body?.mediaPublicId || '').trim();
+    if (!providedUrl || !providedId) return res.status(400).json({ error: 'اختر ملف الوسائط المطلوب.' });
+    if (!isCloudinaryConfigured()) return res.status(503).json({ error: 'رفع الوسائط غير متاح حاليًا لأن خدمة التخزين غير مُعدّة.' });
+    if (!isOwnedCloudinaryAsset(providedUrl, providedId, type)) {
+      return res.status(400).json({ error: 'رابط الوسائط غير صالح أو لا ينتمي إلى حساب التخزين.' });
     }
+    const prepared = await prepareSignedAttachment(providedId, ownerKey, type)
+      .catch(() => ({ ok: false, status: 500, error: 'تعذر التحقق من الوسائط الآن. حاول مجددًا.' }));
+    if (!prepared.ok) return res.status(prepared.status).json({ error: prepared.error });
+    mediaUrl = providedUrl;
+    mediaPublicId = providedId;
+    signedAttachment = true;
   }
 
   let connection;
@@ -2087,12 +2228,6 @@ app.post('/api/posts', requirePublisher, createPostLimiter, parseMultipartPost, 
     if (signedAttachment && !await claimMediaUpload(connection, mediaPublicId, ownerKey, type)) {
       await connection.rollback();
       return res.status(400).json({ error: 'هذه الوسائط لا تتبع حسابك أو سبق استخدامها. ارفع الملف مجددًا.' });
-    }
-    if (serverUploaded) {
-      await connection.execute(
-        "INSERT INTO media_uploads (public_id, owner_key, resource_type, status, attached_at) VALUES (?, ?, ?, 'attached', NOW())",
-        [mediaPublicId, ownerKey, type]
-      );
     }
     const [result] = await connection.execute(
       'INSERT INTO posts (author_id, post_type, content, media_url, media_public_id) VALUES (?, ?, ?, ?, ?)',
@@ -2106,9 +2241,6 @@ app.post('/api/posts', requirePublisher, createPostLimiter, parseMultipartPost, 
     res.status(201).json({ id: String(postId) });
   } catch {
     if (connection) await connection.rollback().catch(() => {});
-    if (serverUploaded && mediaPublicId) {
-      await destroyCloudinaryAsset(mediaPublicId, type).catch(() => {});
-    }
     res.status(500).json({ error: 'تعذر حفظ المشاركة الآن.' });
   } finally {
     connection?.release();
@@ -2303,10 +2435,12 @@ app.post('/api/admin/logout', (req, res) => {
   res.json({ ok: true });
 });
 
-app.get('/api/admin/posts', requireAdmin, async (_req, res) => {
+app.get('/api/admin/posts', requireAdmin, async (req, res) => {
+  const page = parsePostPageParams(req, 200, 200);
+  if (!page) return res.status(400).json({ error: 'معاملات الترقيم غير صالحة.' });
   try {
-    const posts = await loadPostsWithOptions(200, { includeHidden: true });
-    res.json({ posts });
+    const { posts, nextCursor } = await loadPostsWithOptions(page.limit, { includeHidden: true, cursor: page.cursor });
+    res.json({ posts, nextCursor });
   } catch {
     res.status(500).json({ error: 'تعذر تحميل المشاركات الآن.' });
   }
@@ -2667,10 +2801,6 @@ app.use((req, res) => {
 app.use((error, _req, res, _next) => {
   if (error?.type === 'entity.parse.failed') {
     return res.status(400).json({ error: 'بيانات الطلب غير صالحة.' });
-  }
-  if (error instanceof multer.MulterError) {
-    if (error.code === 'LIMIT_FILE_SIZE') return res.status(413).json({ error: 'حجم الملف يتجاوز الحد الأقصى وهو 25 ميغابايت.' });
-    return res.status(400).json({ error: 'تعذر قراءة ملف الوسائط.' });
   }
   if (error?.type === 'entity.too.large' || error?.status === 413) {
     return res.status(413).json({ error: 'حجم المنشور أكبر من المسموح.' });

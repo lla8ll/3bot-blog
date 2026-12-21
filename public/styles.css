@@ -1269,3 +1269,8 @@ a.author-name:hover { color: var(--accent); }
 }
 .button-danger:hover:not(:disabled) { background: var(--danger-hover, var(--danger)); }
 footer a { color: inherit; text-decoration: underline; }
+
+
+.load-more { display: block; margin: 18px auto 4px; }
+.post-image { aspect-ratio: 4 / 3; height: auto; }
+.post-video { aspect-ratio: 16 / 9; height: auto; width: 100%; }

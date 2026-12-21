@@ -1,16 +1,9 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import { fileTypeFromBuffer } from 'file-type';
 import app from '../api/index.js';
 
 test('serverless handler loads without production credentials', () => {
   assert.equal(typeof app, 'function');
-});
-
-test('file detector distinguishes a GIF header from plain text', async () => {
-  const header = Buffer.from('47494638396101000100000000', 'hex');
-  assert.equal((await fileTypeFromBuffer(header)).mime, 'image/gif');
-  assert.equal(await fileTypeFromBuffer(Buffer.from('hello')), undefined);
 });
 
 import {
@@ -45,7 +38,14 @@ import {
   baseSitemapEntries,
   buildRobotsTxt,
   buildSitemapXml,
-  wantsHtmlNotFound
+  wantsHtmlNotFound,
+  cloudinaryDisplayUrl,
+  cloudinaryPosterUrl,
+  decodePostCursor,
+  encodePostCursor,
+  excerptContent,
+  parsePageLimit,
+  shortAltText
 } from '../server.js';
 
 test('media ownership: only the pending owner may attach, with matching type', () => {
@@ -470,4 +470,65 @@ test('public polish routes and share tags serve without a database', async (t) =
   const home = await (await fetch(origin + '/')).text();
   assert.match(home, /rel="canonical" href="https:\/\/3bot-blog\.vercel\.app\/"/);
   assert.doesNotMatch(home, /غير محدود/);
+});
+
+test('post cursor round-trips and rejects malformed values', () => {
+  const cursor = encodePostCursor(new Date('2026-12-21T08:00:00.000Z'), '42');
+  assert.deepEqual(decodePostCursor(cursor), { createdAtMs: Date.parse('2026-12-21T08:00:00.000Z'), id: '42' });
+  assert.equal(encodePostCursor('not-a-date', '42'), null);
+  assert.equal(encodePostCursor(new Date(), 'x'), null);
+  for (const bad of ['', null, '!!!', Buffer.from('{"c":"x","i":"1"}').toString('base64url'),
+    Buffer.from('{"c":1,"i":"1 OR 1=1"}').toString('base64url'), 'a'.repeat(300)]) {
+    assert.equal(decodePostCursor(bad), null);
+  }
+});
+
+test('page limit defaults, clamps and rejects invalid values', () => {
+  assert.equal(parsePageLimit(undefined, 60, 100), 60);
+  assert.equal(parsePageLimit('', 60, 100), 60);
+  assert.equal(parsePageLimit('20', 60, 100), 20);
+  assert.equal(parsePageLimit('500', 60, 100), 100);
+  assert.equal(parsePageLimit('0', 60, 100), null);
+  assert.equal(parsePageLimit('-3', 60, 100), null);
+  assert.equal(parsePageLimit('1.5', 60, 100), null);
+  assert.equal(parsePageLimit('abc', 60, 100), null);
+});
+
+test('excerpt truncates long content by code points only', () => {
+  assert.deepEqual(excerptContent('قصير'), { text: 'قصير', truncated: false });
+  const long = excerptContent('أ'.repeat(1500));
+  assert.equal(long.truncated, true);
+  assert.equal([...long.text].length, 1000);
+  assert.equal(excerptContent(null).text, '');
+});
+
+test('cloudinary display url adds transforms and rejects foreign urls', () => {
+  const img = 'https://res.cloudinary.com/demo/image/upload/v123/3bot-blog/posts/abc.jpg';
+  assert.equal(
+    cloudinaryDisplayUrl(img, 'image'),
+    'https://res.cloudinary.com/demo/image/upload/f_auto,q_auto,w_1200,c_limit/v123/3bot-blog/posts/abc.jpg'
+  );
+  assert.equal(
+    cloudinaryDisplayUrl('https://res.cloudinary.com/demo/image/upload/f_auto,q_auto,w_800,c_limit/v123/3bot-blog/posts/abc.jpg', 'image'),
+    'https://res.cloudinary.com/demo/image/upload/f_auto,q_auto,w_800,c_limit/v123/3bot-blog/posts/abc.jpg'
+  );
+  assert.equal(cloudinaryDisplayUrl(img, 'video'), null);
+  for (const bad of [
+    'https://evil.example.com/demo/image/upload/v1/x.jpg',
+    'http://res.cloudinary.com/demo/image/upload/v1/x.jpg',
+    'https://res.cloudinary.com/demo/image/upload/v1/x.jpg?x=1',
+    'https://res.cloudinary.com/demo/raw/upload/v1/x.jpg',
+    'not a url', '', null
+  ]) assert.equal(cloudinaryDisplayUrl(bad, 'image'), null, String(bad));
+  assert.equal(
+    cloudinaryPosterUrl('https://res.cloudinary.com/demo/video/upload/v9/3bot-blog/posts/clip.mp4'),
+    'https://res.cloudinary.com/demo/video/upload/f_auto,q_auto,w_1280,c_limit/v9/3bot-blog/posts/clip.jpg'
+  );
+  assert.equal(cloudinaryPosterUrl(img), null);
+});
+
+test('short alt text collapses whitespace and caps length', () => {
+  assert.equal(shortAltText('  مرحبا\nبالعالم  '), 'مرحبا بالعالم');
+  assert.equal(shortAltText(''), 'صورة منشورة');
+  assert.ok([...shortAltText('أ'.repeat(300))].length <= 120);
 });
