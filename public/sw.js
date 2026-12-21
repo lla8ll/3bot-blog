@@ -1,10 +1,11 @@
-const CACHE_NAME = '3bot-blog-v1';
+const CACHE_NAME = '3bot-blog-v2';
 const STATIC_ASSETS = [
   '/styles.css',
   '/app.js',
   '/auth.js',
   '/settings.js',
   '/theme.js',
+  '/initial-theme.js',
   '/manifest.webmanifest',
   '/icons/icon-192.png',
   '/icons/icon-512.png'
@@ -22,7 +23,7 @@ self.addEventListener('install', (event) => {
 self.addEventListener('activate', (event) => {
   event.waitUntil(
     caches.keys()
-      .then((keys) => Promise.all(keys.filter((key) => key !== CACHE_NAME).map((key) => caches.delete(key))))
+      .then((keys) => Promise.all(keys.filter((key) => key.startsWith('3bot-blog-v') && key !== CACHE_NAME).map((key) => caches.delete(key))))
       .then(() => self.clients.claim())
   );
 });
@@ -43,6 +44,6 @@ self.addEventListener('fetch', (event) => {
         }
         return response;
       })
-      .catch(() => caches.match(request))
+      .catch(() => caches.open(CACHE_NAME).then((cache) => cache.match(request)))
   );
 });

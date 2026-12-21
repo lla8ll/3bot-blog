@@ -102,11 +102,15 @@ test('browser policies protect HTML, private API responses and writes', async (t
   t.after(() => server.close());
   await new Promise((resolve) => server.once('listening', resolve));
   const origin = 'http://127.0.0.1:' + server.address().port;
+  const { readFile } = await import('node:fs/promises');
+  const config = JSON.parse(await readFile(new URL('../vercel.json', import.meta.url), 'utf8'));
+  const headers = config.headers.find((rule) => rule.source === '/(.*)').headers;
   for (const path of ['/', '/register', '/settings', '/admin', '/privacy.html']) {
     const page = await fetch(origin + path);
     assert.equal(page.status, 200);
     assert.match(page.headers.get('content-security-policy'), /script-src 'self';/);
     assert.equal(page.headers.get('x-frame-options'), 'DENY');
+    for (const { key, value } of headers) assert.equal(page.headers.get(key), value);
     const html = await page.text();
     assert.match(html, /src="\/initial-theme.js"/);
     assert.doesNotMatch(html, /<script>/i);
@@ -149,4 +153,27 @@ test('cleanup rechecks ownership and references under lock and preserves failed 
     assert.equal(removed, destroyed && success);
     assert.ok(released && !locked);
   }
+});
+
+test('worker upgrades retain unrelated caches and leave API requests to the network', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const { runInNewContext } = await import('node:vm');
+  const handlers = {};
+  const removed = [];
+  const assets = [];
+  runInNewContext(await readFile(new URL('../public/sw.js', import.meta.url), 'utf8'), {
+    URL, self: { addEventListener: (key, fn) => { handlers[key] = fn; }, location: { origin: 'https://example.test' },
+      skipWaiting() {}, clients: { claim() {} } },
+    caches: { keys: async () => ['3bot-blog-v1', 'unrelated'], delete: async (key) => removed.push(key),
+      open: async () => ({ addAll: async (files) => assets.push(...files) }) }
+  });
+  let task;
+  const event = { waitUntil: (promise) => { task = promise; } };
+  handlers.install(event);
+  await task;
+  assert.ok(assets.includes('/initial-theme.js'));
+  handlers.activate(event);
+  await task;
+  assert.deepEqual(removed, ['3bot-blog-v1']);
+  handlers.fetch({ request: { method: 'GET', url: 'https://example.test/api/auth/me' }, respondWith: assert.fail });
 });
