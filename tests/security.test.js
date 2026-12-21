@@ -579,10 +579,13 @@ test('R2 SigV4 presigned PUT and signed HEAD are deterministic and scoped', () =
   assert.ok(url.startsWith(`https://testaccount.r2.cloudflarestorage.com/3bot-blog-media/${key}?`));
   assert.match(url, /X-Amz-Algorithm=AWS4-HMAC-SHA256/);
   assert.match(url, /X-Amz-Expires=600/);
-  assert.match(url, /X-Amz-SignedHeaders=content-type%3Bhost/);
+  assert.match(url, /X-Amz-SignedHeaders=host(&|$)/);
+  assert.doesNotMatch(url, /content-type/);
   assert.match(url, /X-Amz-Signature=[0-9a-f]{64}$/);
   assert.equal(url, r2PresignedPutUrl({ key, contentType: 'image/png', now, env: R2_TEST_ENV }));
-  assert.notEqual(url, r2PresignedPutUrl({ key, contentType: 'image/jpeg', now, env: R2_TEST_ENV }));
+  // Content-Type is not signed (host only), so it does not change the URL;
+  // the stored type is enforced by the signed HEAD check before attaching.
+  assert.equal(url, r2PresignedPutUrl({ key, contentType: 'image/jpeg', now, env: R2_TEST_ENV }));
   const head = r2SignedRequest({ method: 'HEAD', key, now, env: R2_TEST_ENV });
   assert.equal(head.url, `https://testaccount.r2.cloudflarestorage.com/3bot-blog-media/${key}`);
   assert.match(head.headers.Authorization, /^AWS4-HMAC-SHA256 Credential=TESTACCESSKEY\/20261221\/auto\/s3\/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=[0-9a-f]{64}$/);

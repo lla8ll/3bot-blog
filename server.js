@@ -796,7 +796,9 @@ function encodeR2Path(bucket, key) {
 }
 
 // Presigned PUT URL (SigV4, query-string auth) for direct browser upload.
-// Content-Type is signed, so the browser must send exactly that header.
+// Only the host header is signed, as R2 guides recommend; the browser still
+// sends Content-Type so it is stored, and the server verifies type and size
+// with a signed HEAD before attaching the object to a post.
 export function r2PresignedPutUrl({ key, contentType, expiresSec = 600, now = new Date(), env = process.env }) {
   if (!isR2Configured(env) || !key || !contentType) return null;
   const host = `${env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`;
@@ -808,14 +810,14 @@ export function r2PresignedPutUrl({ key, contentType, expiresSec = 600, now = ne
     'X-Amz-Credential': `${env.R2_ACCESS_KEY_ID}/${scope}`,
     'X-Amz-Date': amzDate,
     'X-Amz-Expires': String(expiresSec),
-    'X-Amz-SignedHeaders': 'content-type;host'
+    'X-Amz-SignedHeaders': 'host'
   });
   const canonicalQuery = [...params.entries()]
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join('&');
   const canonicalRequest = [
     'PUT', encodeR2Path(env.R2_BUCKET, key), canonicalQuery,
-    `content-type:${contentType}\nhost:${host}\n`, 'content-type;host', 'UNSIGNED-PAYLOAD'
+    `host:${host}\n`, 'host', 'UNSIGNED-PAYLOAD'
   ].join('\n');
   const stringToSign = ['AWS4-HMAC-SHA256', amzDate, scope, sha256Hex(canonicalRequest)].join('\n');
   const signature = crypto.createHmac('sha256', r2SigningKey(env.R2_SECRET_ACCESS_KEY, dateStamp))
