@@ -3,7 +3,7 @@ import { promisify } from 'node:util';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import express from 'express';
-import rateLimit from 'express-rate-limit';
+import { rateLimit } from 'express-rate-limit';
 import multer from 'multer';
 import mysql from 'mysql2/promise';
 import { fileTypeFromBuffer } from 'file-type';
@@ -1620,7 +1620,7 @@ app.get(['/login', '/register', '/recover'], (_req, res) => {
 app.get('/.well-known/assetlinks.json', (_req, res) => {
   res.setHeader('Cache-Control', 'no-cache');
   res.type('application/json');
-  res.sendFile(path.join(publicDir, '.well-known', 'assetlinks.json'));
+  res.sendFile(path.join(publicDir, '.well-known', 'assetlinks.json'), { dotfiles: 'allow' });
 });
 
 app.get('/settings', (_req, res) => {
