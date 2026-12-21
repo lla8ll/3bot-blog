@@ -174,6 +174,7 @@ node --env-file=.env --watch server.js
 | `DB_SSL` / `DB_SSL_MODE` | اختياري؛ `disabled` لتعطيل TLS محليًا مع المتغيرات المنفصلة |
 | `DB_CONNECTION_LIMIT` | اختياري؛ الافتراضي 1 على Vercel و5 محليًا |
 | `CLOUDINARY_CLOUD_NAME` / `CLOUDINARY_API_KEY` / `CLOUDINARY_API_SECRET` | بيانات Cloudinary لرفع الوسائط (السر كاملًا دون اقتباس أو تقنيع) |
+| `R2_ACCOUNT_ID` / `R2_ACCESS_KEY_ID` / `R2_SECRET_ACCESS_KEY` / `R2_BUCKET` / `R2_PUBLIC_URL` | تخزين Cloudflare R2 اختياري: عند ضبطها كلها يصبح مزود الرفع الافتراضي بروابط PUT موقّعة، وتبقى ملفات Cloudinary القديمة عاملة؛ غياب أي منها يبقي Cloudinary كما هو |
 | `ADMIN_PASSWORD` | كلمة مرور لوحة `/admin` — 12 حرفًا على الأقل |
 | `SESSION_SECRET` | مفتاح توقيع الجلسات — 32 حرفًا على الأقل |
 | `TRUST_PROXY` | اختياري؛ `1` فقط خلف وكيل عكسي موثوق خارج Vercel |

@@ -57,10 +57,20 @@ async function uploadAvatar(file) {
     method: 'POST',
     credentials: 'same-origin',
     headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-    body: JSON.stringify({ resourceType: 'image' })
+    body: JSON.stringify({ resourceType: 'image', contentType: file.type })
   });
   const sign = await signResponse.json().catch(() => ({}));
   if (!signResponse.ok) throw new Error(sign.error || 'تعذر تجهيز رفع الصورة.');
+
+  if (sign.provider === 'r2') {
+    const putResponse = await fetch(sign.uploadUrl, {
+      method: 'PUT',
+      headers: { 'Content-Type': sign.contentType },
+      body: file
+    });
+    if (!putResponse.ok) throw new Error('تعذر رفع الملف إلى التخزين الدائم. حاول مجددًا.');
+    return { avatarUrl: sign.mediaUrl, avatarPublicId: sign.mediaPublicId };
+  }
 
   const payload = new FormData();
   payload.append('file', file);
