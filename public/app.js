@@ -19,6 +19,8 @@ let currentUser = null;
 let isAdmin = false;
 let profileUser = null;
 let isProfileOwner = false;
+let nextCursor = null;
+const PAGE_LIMIT = 20;
 
 const MAX_MEDIA_BYTES = 25 * 1024 * 1024;
 const IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
@@ -135,20 +137,43 @@ function showToast(message, type = 'success') {
   timer = window.setTimeout(dismiss, 5500);
 }
 
-function renderPostContent(content) {
-  const text = String(content || '');
+function renderPostContent(post) {
+  const text = String(post.content || '');
   const paragraph = make('p', 'post-content', text);
   const lineCount = text.split('\n').length;
-  if (text.length <= FEED_PREVIEW_CHARS && lineCount <= FEED_PREVIEW_LINES) return paragraph;
+  const needsToggle = post.contentTruncated || text.length > FEED_PREVIEW_CHARS || lineCount > FEED_PREVIEW_LINES;
+  if (!needsToggle) return paragraph;
 
   paragraph.classList.add('is-collapsed');
   const wrap = make('div', 'post-content-wrap');
-  const toggle = make('button', 'read-more', 'اقرأ المزيد');
+  const toggle = make('button', 'read-more', 'عرض المزيد');
   toggle.type = 'button';
   toggle.setAttribute('aria-expanded', 'false');
-  toggle.addEventListener('click', () => {
+  let fullLoaded = !post.contentTruncated;
+  toggle.addEventListener('click', async () => {
+    const expanding = paragraph.classList.contains('is-collapsed');
+    if (expanding && !fullLoaded) {
+      // List responses carry excerpts; fetch the full text once on expand.
+      toggle.disabled = true;
+      try {
+        const response = await fetch(`/api/posts/${encodeURIComponent(post.id)}`, {
+          headers: { Accept: 'application/json' }, credentials: 'same-origin'
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok || !data.post) throw new Error(data.error || 'تعذر تحميل النص الكامل.');
+        post.content = data.post.content;
+        post.contentTruncated = false;
+        paragraph.textContent = post.content;
+        fullLoaded = true;
+      } catch (error) {
+        showToast(error.message || 'تعذر تحميل النص الكامل.', 'error');
+        toggle.disabled = false;
+        return;
+      }
+      toggle.disabled = false;
+    }
     const collapsed = paragraph.classList.toggle('is-collapsed');
-    toggle.textContent = collapsed ? 'اقرأ المزيد' : 'عرض أقل';
+    toggle.textContent = collapsed ? 'عرض المزيد' : 'عرض أقل';
     toggle.setAttribute('aria-expanded', String(!collapsed));
   });
   wrap.append(paragraph, toggle);
@@ -162,8 +187,10 @@ function renderAuthor(post) {
   avatar.setAttribute('aria-hidden', 'true');
   if (author?.avatarUrl) {
     const image = document.createElement('img');
-    image.src = author.avatarUrl;
+    image.src = author.avatarDisplayUrl || author.avatarUrl;
     image.alt = '';
+    image.width = 80;
+    image.height = 80;
     image.loading = 'lazy';
     avatar.append(image);
   } else {
@@ -249,12 +276,28 @@ function renderPost(post) {
   }
   meta.append(metaEnd);
   card.append(meta);
-  if (post.content) card.append(renderPostContent(post.content));
+  if (post.content) card.append(renderPostContent(post));
   if (post.type === 'image' && post.mediaUrl) {
-    const image = document.createElement('img'); image.className = 'post-image'; image.src = post.mediaUrl; image.alt = post.content || 'صورة منشورة'; image.loading = 'lazy'; card.append(image);
+    const image = document.createElement('img');
+    image.className = 'post-image';
+    image.src = post.mediaDisplayUrl || post.mediaUrl;
+    image.alt = post.mediaAlt || 'صورة منشورة';
+    image.width = 1200;
+    image.height = 900;
+    image.loading = 'lazy';
+    image.decoding = 'async';
+    card.append(image);
   }
   if (post.type === 'video' && post.mediaUrl) {
-    const video = document.createElement('video'); video.className = 'post-video'; video.src = post.mediaUrl; video.controls = true; video.preload = 'metadata'; card.append(video);
+    const video = document.createElement('video');
+    video.className = 'post-video';
+    video.src = post.mediaDisplayUrl || post.mediaUrl;
+    if (post.mediaPosterUrl) video.poster = post.mediaPosterUrl;
+    video.width = 1280;
+    video.height = 720;
+    video.controls = true;
+    video.preload = 'metadata';
+    card.append(video);
   }
   if (post.type === 'poll') renderPoll(card, post);
   return card;
@@ -345,8 +388,10 @@ function applyProfileHeader(data) {
     profileAvatar.replaceChildren();
     if (profileUser.avatarUrl) {
       const image = document.createElement('img');
-      image.src = profileUser.avatarUrl;
+      image.src = profileUser.avatarDisplayUrl || profileUser.avatarUrl;
       image.alt = '';
+      image.width = 160;
+      image.height = 160;
       profileAvatar.append(image);
     } else {
       profileAvatar.textContent = (profileUser.displayName || profileUser.username || '?').trim().charAt(0);
@@ -376,11 +421,44 @@ function applyProfileHeader(data) {
   syncPublisherVisibility();
 }
 
+function feedUrl(cursor) {
+  const base = profileUsername ? `/api/users/${encodeURIComponent(profileUsername)}` : '/api/posts';
+  const params = new URLSearchParams({ limit: String(PAGE_LIMIT) });
+  if (cursor) params.set('cursor', cursor);
+  return `${base}?${params}`;
+}
+
+function appendLoadMoreButton() {
+  document.querySelector('#loadMorePosts')?.remove();
+  if (!nextCursor) return;
+  const button = make('button', 'button button-secondary load-more', 'تحميل المزيد');
+  button.type = 'button';
+  button.id = 'loadMorePosts';
+  button.addEventListener('click', async () => {
+    button.disabled = true;
+    button.textContent = 'جارٍ التحميل...';
+    try {
+      const response = await fetch(feedUrl(nextCursor), { headers: { Accept: 'application/json' }, credentials: 'same-origin' });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || 'تعذر تحميل المزيد.');
+      nextCursor = data.nextCursor || null;
+      button.remove();
+      for (const post of data.posts || []) feed.append(renderPost(post));
+      appendLoadMoreButton();
+    } catch (error) {
+      button.disabled = false;
+      button.textContent = 'تحميل المزيد';
+      showToast(error.message || 'تعذر تحميل المزيد.', 'error');
+    }
+  });
+  feed.append(button);
+}
+
 async function loadPosts() {
+  nextCursor = null;
   feed.replaceChildren(make('p', 'loading-state', 'جارٍ تحميل المشاركات...'));
   try {
-    const url = profileUsername ? `/api/users/${encodeURIComponent(profileUsername)}` : '/api/posts';
-    const response = await fetch(url, {headers:{'Accept':'application/json'}, credentials:'same-origin'});
+    const response = await fetch(feedUrl(null), {headers:{'Accept':'application/json'}, credentials:'same-origin'});
     const data = await response.json().catch(() => ({}));
     if (!response.ok) {
       if (profileUsername && response.status === 404) {
@@ -395,6 +473,7 @@ async function loadPosts() {
       throw new Error(data.error || 'تعذر تحميل المشاركات.');
     }
     if (profileUsername) applyProfileHeader(data);
+    nextCursor = data.nextCursor || null;
     feed.replaceChildren();
     if (!data.posts.length) {
       if (profileUsername) {
@@ -413,6 +492,7 @@ async function loadPosts() {
       return;
     }
     for (const post of data.posts) feed.append(renderPost(post));
+    appendLoadMoreButton();
   } catch (error) {
     feed.replaceChildren(make('p', 'empty-state', error.message || 'تعذر الاتصال بالموقع. حاول التحديث.'));
   }

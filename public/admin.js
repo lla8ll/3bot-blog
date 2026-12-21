@@ -165,8 +165,10 @@ function mediaPreview(post) {
   const box = make('div', 'admin-media');
   if (post.type === 'image' && post.mediaUrl) {
     const image = document.createElement('img');
-    image.src = post.mediaUrl;
-    image.alt = post.content ? `صورة: ${previewText(post.content)}` : 'صورة منشورة';
+    image.src = post.mediaDisplayUrl || post.mediaUrl;
+    image.alt = post.mediaAlt || 'صورة منشورة';
+    image.width = 640;
+    image.height = 480;
     image.loading = 'lazy';
     image.addEventListener('error', () => { box.replaceChildren(); box.textContent = TYPE_LABELS.image; });
     box.append(image);
@@ -174,7 +176,8 @@ function mediaPreview(post) {
   }
   if (post.type === 'video' && post.mediaUrl) {
     const video = document.createElement('video');
-    video.src = post.mediaUrl;
+    video.src = post.mediaDisplayUrl || post.mediaUrl;
+    if (post.mediaPosterUrl) video.poster = post.mediaPosterUrl;
     video.preload = 'metadata';
     video.muted = true;
     video.setAttribute('aria-label', 'مقطع فيديو');
@@ -321,9 +324,10 @@ async function showDashboard() {
   main.replaceChildren(intro, list, moderation);
   renderModerationSections(moderation);
   try {
-    const data = await api('/api/admin/posts');
+    const data = await api('/api/admin/posts?limit=50');
     list.replaceChildren();
     const posts = data.posts || [];
+    let adminCursor = data.nextCursor || null;
     if (!posts.length) {
       count.textContent = 'لا توجد مشاركات';
       list.append(make('p', 'empty-state', 'لا توجد مشاركات حاليًا.'));
@@ -331,6 +335,26 @@ async function showDashboard() {
     }
     for (const post of posts) list.append(renderPost(post));
     updatePostCount();
+    if (adminCursor) {
+      const more = make('button', 'button button-secondary load-more', 'تحميل المزيد');
+      more.type = 'button';
+      more.addEventListener('click', async () => {
+        more.disabled = true;
+        try {
+          const page = await api(`/api/admin/posts?limit=50&cursor=${encodeURIComponent(adminCursor)}`);
+          adminCursor = page.nextCursor || null;
+          more.remove();
+          for (const post of page.posts || []) list.append(renderPost(post));
+          updatePostCount();
+          if (adminCursor) list.append(more);
+          more.disabled = false;
+        } catch (error) {
+          more.disabled = false;
+          showToast(error.message || 'تعذر تحميل المزيد.', 'error');
+        }
+      });
+      list.append(more);
+    }
   } catch (error) {
     if (error.status === 401) {
       renderLogin('انتهت الجلسة. سجّل الدخول مجددًا.');
