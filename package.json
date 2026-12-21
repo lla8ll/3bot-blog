@@ -17,6 +17,6 @@
     "express-rate-limit": "7.5.0",
     "file-type": "21.3.4",
     "multer": "2.5.0",
-    "mysql2": "3.23.1"
+    "mysql2": "3.27.0"
   }
 }
