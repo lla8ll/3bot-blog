@@ -12,3 +12,86 @@ test('file detector distinguishes a GIF header from plain text', async () => {
   assert.equal((await fileTypeFromBuffer(header)).mime, 'image/gif');
   assert.equal(await fileTypeFromBuffer(Buffer.from('hello')), undefined);
 });
+
+import {
+  adminPasswordFingerprint,
+  canAttachMedia,
+  decideRateLimit,
+  evaluateCloudinaryAsset,
+  isSessionVersionCurrent,
+  ownerKeyForPublisher,
+  rateLimitKey,
+  rateWindowStart
+} from '../server.js';
+
+test('media ownership: only the pending owner may attach, with matching type', () => {
+  const row = { owner_key: 'user:7', status: 'pending', resource_type: 'image' };
+  assert.equal(canAttachMedia(row, 'user:7', 'image'), true);
+  assert.equal(canAttachMedia(row, 'user:8', 'image'), false);
+  assert.equal(canAttachMedia(row, 'admin', 'image'), false);
+  assert.equal(canAttachMedia({ ...row, status: 'attached' }, 'user:7', 'image'), false);
+  assert.equal(canAttachMedia(row, 'user:7', 'video'), false);
+  assert.equal(canAttachMedia(null, 'user:7', 'image'), false);
+  assert.equal(ownerKeyForPublisher({ isAdmin: true }), 'admin');
+  assert.equal(ownerKeyForPublisher({ isAdmin: false, authorId: 7 }), 'user:7');
+  assert.equal(ownerKeyForPublisher(null), null);
+});
+
+test('cloudinary asset evaluation enforces type, format and size cap', () => {
+  const cap = 25 * 1024 * 1024;
+  assert.deepEqual(
+    evaluateCloudinaryAsset({ resource_type: 'image', format: 'jpg', bytes: cap }, 'image'),
+    { ok: true, reason: null }
+  );
+  assert.equal(
+    evaluateCloudinaryAsset({ resource_type: 'image', format: 'jpg', bytes: cap + 1 }, 'image').reason,
+    'too_large'
+  );
+  assert.equal(
+    evaluateCloudinaryAsset({ resource_type: 'image', format: 'svg', bytes: 10 }, 'image').reason,
+    'format'
+  );
+  assert.equal(
+    evaluateCloudinaryAsset({ resource_type: 'video', format: 'mp4', bytes: 10 }, 'image').reason,
+    'type'
+  );
+  assert.equal(evaluateCloudinaryAsset(null, 'image').reason, 'missing');
+  assert.equal(
+    evaluateCloudinaryAsset({ resource_type: 'video', format: 'webm', bytes: 10 }, 'video').ok,
+    true
+  );
+});
+
+test('session version: legacy tokens count as 0, stale versions are rejected', () => {
+  assert.equal(isSessionVersionCurrent(undefined, 0), true);
+  assert.equal(isSessionVersionCurrent(undefined, 1), false);
+  assert.equal(isSessionVersionCurrent(2, 2), true);
+  assert.equal(isSessionVersionCurrent(1, 2), false);
+  assert.equal(isSessionVersionCurrent('x', 0), false);
+});
+
+test('admin fingerprint changes with the password and hides it', () => {
+  const a = adminPasswordFingerprint('first-password', 'test-secret');
+  const b = adminPasswordFingerprint('second-password', 'test-secret');
+  assert.match(a, /^[0-9a-f]{64}$/);
+  assert.notEqual(a, b);
+  assert.equal(a.includes('first-password'), false);
+  assert.equal(adminPasswordFingerprint('', 'test-secret'), null);
+});
+
+test('rate limit window alignment, key hashing and decisions', () => {
+  const windowMs = 15 * 60 * 1000;
+  assert.equal(rateWindowStart(windowMs * 3 + 1234, windowMs), windowMs * 3);
+  const key = rateLimitKey('user-login', 'ip:203.0.113.9');
+  assert.match(key, /^[0-9a-f]{64}$/);
+  assert.equal(key.includes('203.0.113.9'), false);
+  assert.notEqual(key, rateLimitKey('recover', 'ip:203.0.113.9'));
+  const nowMs = windowMs * 3 + 60 * 1000;
+  assert.deepEqual(
+    decideRateLimit({ hitCount: 10, limit: 10, windowStart: windowMs * 3, windowMs, nowMs }),
+    { allowed: true, retryAfterSec: 0 }
+  );
+  const blocked = decideRateLimit({ hitCount: 11, limit: 10, windowStart: windowMs * 3, windowMs, nowMs });
+  assert.equal(blocked.allowed, false);
+  assert.equal(blocked.retryAfterSec, 14 * 60);
+});
