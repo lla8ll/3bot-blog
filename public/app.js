@@ -15,6 +15,8 @@ const FEED_PREVIEW_LINES = 8;
 
 const profileMatch = location.pathname.match(/^\/u\/([^/]+)\/?$/);
 const profileUsername = profileMatch ? decodeURIComponent(profileMatch[1]).toLowerCase() : null;
+const postMatch = location.pathname.match(/^\/p\/(\d{1,20})\/?$/);
+const singlePostId = postMatch ? postMatch[1] : null;
 let currentUser = null;
 let isAdmin = false;
 let profileUser = null;
@@ -147,11 +149,11 @@ function showToast(message, type = 'success') {
   timer = window.setTimeout(dismiss, 5500);
 }
 
-function renderPostContent(post) {
+function renderPostContent(post, { full = false } = {}) {
   const text = String(post.content || '');
   const paragraph = make('p', 'post-content', text);
   const lineCount = text.split('\n').length;
-  const needsToggle = post.contentTruncated || text.length > FEED_PREVIEW_CHARS || lineCount > FEED_PREVIEW_LINES;
+  const needsToggle = !full && (post.contentTruncated || text.length > FEED_PREVIEW_CHARS || lineCount > FEED_PREVIEW_LINES);
   if (!needsToggle) return paragraph;
 
   paragraph.classList.add('is-collapsed');
@@ -251,6 +253,10 @@ async function deleteOwnPost(post, button) {
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error || 'تعذر حذف المنشور.');
     showToast('تم حذف المنشور.', 'success');
+    if (singlePostId) {
+      location.href = post.author ? `/u/${encodeURIComponent(post.author.username)}` : '/';
+      return;
+    }
     await loadPosts();
   } catch (error) {
     button.disabled = false;
@@ -258,7 +264,31 @@ async function deleteOwnPost(post, button) {
   }
 }
 
-function renderPost(post) {
+
+async function sharePost(post, button) {
+  const url = `${location.origin}/p/${encodeURIComponent(post.id)}`;
+  const title = 'منشور في مدونة 3bot';
+  try {
+    if (navigator.share) {
+      await navigator.share({ title, url });
+      return;
+    }
+    throw new Error('share-unavailable');
+  } catch (error) {
+    if (error?.name === 'AbortError') return;
+    try {
+      await navigator.clipboard.writeText(url);
+      showToast('نُسخ رابط المنشور.', 'success');
+      const original = button.textContent;
+      button.textContent = 'نُسخ الرابط';
+      window.setTimeout(() => { button.textContent = original; }, 2000);
+    } catch {
+      window.prompt('انسخ رابط المنشور:', url);
+    }
+  }
+}
+
+function renderPost(post, { single = false } = {}) {
   const card = make('article', 'post-card');
   card.id = `post-${post.id}`;
   card.dataset.type = post.type || '';
@@ -284,9 +314,19 @@ function renderPost(post) {
     reportButton.addEventListener('click', () => reportPost(post, reportButton));
     metaEnd.append(reportButton);
   }
+  const shareButton = make('button', 'share-post-button', 'مشاركة');
+  shareButton.type = 'button';
+  shareButton.setAttribute('aria-label', 'نسخ أو مشاركة رابط هذا المنشور');
+  shareButton.addEventListener('click', () => sharePost(post, shareButton));
+  metaEnd.append(shareButton);
+  if (!single) {
+    const openLink = make('a', 'open-post-link', 'فتح المنشور');
+    openLink.href = `/p/${encodeURIComponent(post.id)}`;
+    metaEnd.append(openLink);
+  }
   meta.append(metaEnd);
   card.append(meta);
-  if (post.content) card.append(renderPostContent(post));
+  if (post.content) card.append(renderPostContent(post, { full: single }));
   if (post.type === 'image' && post.mediaUrl) {
     const image = document.createElement('img');
     image.className = 'post-image';
@@ -310,6 +350,13 @@ function renderPost(post) {
     card.append(video);
   }
   if (post.type === 'poll') renderPoll(card, post);
+  if (!single) {
+    card.classList.add('is-clickable');
+    card.addEventListener('click', (event) => {
+      if (event.target.closest('a, button, video, input, select, textarea, label')) return;
+      location.href = `/p/${encodeURIComponent(post.id)}`;
+    });
+  }
   return card;
 }
 
@@ -464,7 +511,62 @@ function appendLoadMoreButton() {
   feed.append(button);
 }
 
+function applyPostMeta(post) {
+  const authorName = post.author?.displayName || post.author?.username || 'مدونة 3bot';
+  const excerpt = String(post.content || '').replace(/\s+/g, ' ').trim();
+  const title = `${excerpt ? [...excerpt].slice(0, 70).join('') : `منشور من ${authorName}`} — مدونة 3bot`;
+  const description = excerpt ? [...excerpt].slice(0, 200).join('') : `منشور من ${authorName} في مدونة 3bot.`;
+  const url = `${location.origin}/p/${encodeURIComponent(post.id)}`;
+  document.title = title;
+  setMeta('meta[name="description"]', 'content', description);
+  setMeta('meta[property="og:title"]', 'content', title);
+  setMeta('meta[property="og:description"]', 'content', description);
+  setMeta('meta[property="og:url"]', 'content', url);
+  if (post.type === 'image' && post.mediaUrl) {
+    setMeta('meta[property="og:image"]', 'content', post.mediaUrl);
+    setMeta('meta[name="twitter:image"]', 'content', post.mediaUrl);
+  }
+  setMeta('meta[name="twitter:title"]', 'content', title);
+  setMeta('meta[name="twitter:description"]', 'content', description);
+  let canonical = document.querySelector('link[rel="canonical"]');
+  if (!canonical) {
+    canonical = document.createElement('link');
+    canonical.rel = 'canonical';
+    document.head.append(canonical);
+  }
+  canonical.href = url;
+}
+
+async function loadSinglePost() {
+  feed.replaceChildren(make('p', 'loading-state', 'جارٍ تحميل المنشور...'));
+  const hero = document.querySelector('.hero');
+  if (hero) hero.hidden = true;
+  const feedEyebrow = document.querySelector('#feedEyebrow');
+  if (feedEyebrow) feedEyebrow.textContent = 'منشور منفرد';
+  const feedTitle = document.querySelector('#feedTitle');
+  if (feedTitle) feedTitle.textContent = 'المنشور';
+  try {
+    const response = await fetch(`/api/posts/${encodeURIComponent(singlePostId)}`, {
+      headers: { Accept: 'application/json' }, credentials: 'same-origin'
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || !data.post) throw new Error(data.error || 'المنشور غير موجود.');
+    applyPostMeta(data.post);
+    feed.replaceChildren(renderPost(data.post, { single: true }));
+    const back = make('a', 'button button-outline back-to-feed', 'عودة إلى المشاركات');
+    back.href = '/';
+    feed.append(back);
+  } catch (error) {
+    document.title = 'المنشور غير موجود — مدونة 3bot';
+    feed.replaceChildren(make('p', 'empty-state', error.message || 'المنشور غير موجود.'));
+    const back = make('a', 'button button-outline back-to-feed', 'عودة إلى المشاركات');
+    back.href = '/';
+    feed.append(back);
+  }
+}
+
 async function loadPosts() {
+  if (singlePostId) return loadSinglePost();
   nextCursor = null;
   feed.replaceChildren(make('p', 'loading-state', 'جارٍ تحميل المشاركات...'));
   try {
@@ -555,6 +657,7 @@ form.addEventListener('submit', async (event) => {
 });
 
 function canPublishHere() {
+  if (singlePostId) return false;
   return profileUsername ? isProfileOwner : Boolean(currentUser || isAdmin);
 }
 

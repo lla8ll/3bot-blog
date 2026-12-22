@@ -53,7 +53,11 @@ import {
   r2ObjectKey,
   r2PresignedPutUrl,
   r2PublicUrl,
-  r2SignedRequest
+  r2SignedRequest,
+  postPath,
+  isPostVisibleTo,
+  postPageMeta,
+  injectPostMeta
 } from '../server.js';
 
 test('media ownership: only the pending owner may attach, with matching type', () => {
@@ -598,4 +602,40 @@ test('R2 HEAD evaluation enforces type and the 25MB cap', () => {
   assert.equal(evaluateR2Head({ contentLength: '10', contentType: 'text/html' }, 'image').reason, 'format');
   assert.equal(evaluateR2Head({ contentLength: '10', contentType: 'video/mp4' }, 'image').reason, 'format');
   assert.equal(evaluateR2Head({}, 'image').reason, 'missing');
+});
+
+
+test('single post page: path, visibility and meta injection', () => {
+  assert.equal(postPath(42), '/p/42');
+  assert.equal(postPath('42'), '/p/42');
+  assert.equal(postPath('abc'), null);
+  assert.equal(postPath(''), null);
+  assert.equal(isPostVisibleTo({ isHidden: 0, authorBanned: 0 }), true);
+  assert.equal(isPostVisibleTo({ isHidden: 1, authorBanned: 0 }), false);
+  assert.equal(isPostVisibleTo({ isHidden: 1, authorBanned: 0 }, { isOwner: true }), true);
+  assert.equal(isPostVisibleTo({ isHidden: 0, authorBanned: 1 }), false);
+  assert.equal(isPostVisibleTo({ isHidden: 0, authorBanned: 1 }, { isAdmin: true }), true);
+  assert.equal(isPostVisibleTo(null), false);
+
+  const meta = postPageMeta({
+    id: '7', type: 'image', content: 'صورة <script>alert(1)</script> جميلة',
+    mediaUrl: 'https://pub-x.r2.dev/posts/user-1/a.jpg',
+    author: { displayName: 'عبدالله', username: 'dyoth' }
+  });
+  assert.equal(meta.url, 'https://3bot-blog.vercel.app/p/7');
+  assert.equal(meta.image, 'https://pub-x.r2.dev/posts/user-1/a.jpg');
+  assert.match(meta.title, /مدونة 3bot/);
+
+  const html = '<title>old</title><meta name="description" content="d" />'
+    + '<link rel="canonical" href="https://3bot-blog.vercel.app/" />'
+    + '<meta property="og:type" content="website" /><meta property="og:title" content="t" />'
+    + '<meta property="og:description" content="d" /><meta property="og:url" content="u" />'
+    + '<meta property="og:image" content="i" /><meta name="twitter:card" content="summary" />'
+    + '<meta name="twitter:title" content="t" /><meta name="twitter:description" content="d" />'
+    + '<meta name="twitter:image" content="i" />';
+  const injected = injectPostMeta(html, meta);
+  assert.match(injected, /\/p\/7/);
+  assert.match(injected, /summary_large_image/);
+  assert.doesNotMatch(injected, /<script>alert/);
+  assert.match(injected, /&lt;script&gt;/);
 });

@@ -1274,3 +1274,21 @@ footer a { color: inherit; text-decoration: underline; }
 .load-more { display: block; margin: 18px auto 4px; }
 .post-image { aspect-ratio: 4 / 3; height: auto; }
 .post-video { aspect-ratio: 16 / 9; height: auto; width: 100%; }
+
+/* Single post page + clickable cards */
+.post-card.is-clickable { cursor: pointer; }
+.post-meta-end { display: inline-flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+.share-post-button, .open-post-link {
+  border: 1px solid var(--line);
+  background: transparent;
+  color: inherit;
+  border-radius: 999px;
+  padding: 3px 10px;
+  font-size: 0.75rem;
+  font-weight: 600;
+  cursor: pointer;
+  text-decoration: none;
+  font-family: inherit;
+}
+.share-post-button:hover, .open-post-link:hover { border-color: var(--accent); color: var(--accent); }
+.back-to-feed { align-self: flex-start; }

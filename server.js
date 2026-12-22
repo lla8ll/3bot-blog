@@ -1,4 +1,5 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
 import { promisify } from 'node:util';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -137,6 +138,53 @@ export function buildSitemapXml(entries, origin = SITE_ORIGIN) {
     return `  <url>\n    <loc>${escapeXml(origin + entry.path)}</loc>${lastmod}\n  </url>`;
   }).join('\n');
   return `<?xml version="1.0" encoding="UTF-8"?>\n<urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">\n${urls}\n</urlset>\n`;
+}
+
+
+// --- Single post page (/p/:id) helpers (pure, unit-tested) ---
+
+export function postPath(id) {
+  return /^\d{1,20}$/.test(String(id)) ? `/p/${id}` : null;
+}
+
+export function isPostVisibleTo(row, { isOwner = false, isAdmin = false } = {}) {
+  if (!row) return false;
+  if ((Number(row.isHidden) || Number(row.authorBanned)) && !isOwner && !isAdmin) return false;
+  return true;
+}
+
+export function postPageMeta(post, origin = SITE_ORIGIN) {
+  const authorName = post?.author?.displayName || post?.author?.username || 'مدونة 3bot';
+  const kind = { text: 'منشور', image: 'صورة', video: 'فيديو', poll: 'استطلاع رأي' }[post?.type] || 'منشور';
+  const excerpt = String(post?.content || '').replace(/\s+/g, ' ').trim();
+  const titleText = excerpt ? [...excerpt].slice(0, 70).join('') : `${kind} من ${authorName}`;
+  const description = excerpt
+    ? [...excerpt].slice(0, 200).join('')
+    : `${kind} من ${authorName} في مدونة 3bot.`;
+  return {
+    title: `${titleText} — مدونة 3bot`,
+    description,
+    url: `${origin}${postPath(post?.id) || '/'}`,
+    image: post?.type === 'image' && post?.mediaUrl ? post.mediaUrl : `${origin}/icons/icon-512.png`,
+    type: post?.type === 'video' ? 'video.other' : 'article'
+  };
+}
+
+export function injectPostMeta(html, meta) {
+  const set = (pattern, value) => { html = html.replace(pattern, value); };
+  set(/<title>[^<]*<\/title>/, `<title>${escapeXml(meta.title)}</title>`);
+  set(/(<meta name="description" content=")[^"]*(")/, `$1${escapeXml(meta.description)}$2`);
+  set(/(<link rel="canonical" href=")[^"]*(")/, `$1${escapeXml(meta.url)}$2`);
+  set(/(<meta property="og:type" content=")[^"]*(")/, `$1${escapeXml(meta.type)}$2`);
+  set(/(<meta property="og:title" content=")[^"]*(")/, `$1${escapeXml(meta.title)}$2`);
+  set(/(<meta property="og:description" content=")[^"]*(")/, `$1${escapeXml(meta.description)}$2`);
+  set(/(<meta property="og:url" content=")[^"]*(")/, `$1${escapeXml(meta.url)}$2`);
+  set(/(<meta property="og:image" content=")[^"]*(")/, `$1${escapeXml(meta.image)}$2`);
+  set(/(<meta name="twitter:card" content=")[^"]*(")/, `$1summary_large_image$2`);
+  set(/(<meta name="twitter:title" content=")[^"]*(")/, `$1${escapeXml(meta.title)}$2`);
+  set(/(<meta name="twitter:description" content=")[^"]*(")/, `$1${escapeXml(meta.description)}$2`);
+  set(/(<meta name="twitter:image" content=")[^"]*(")/, `$1${escapeXml(meta.image)}$2`);
+  return html;
 }
 
 export function baseSitemapEntries() {
@@ -2098,38 +2146,42 @@ app.get('/api/posts', async (req, res) => {
 });
 
 // Full text for one post; list responses carry excerpts only. Hidden posts
-// and banned authors' posts stay visible to their owner and the admin.
+// and banned authors' posts stay visible to their owner and the admin. The
+// same loader backs the single post page at /p/:id.
+async function loadSinglePost(req, postId) {
+  if (!/^\d{1,20}$/.test(String(postId))) return null;
+  const [rows] = await pool.query(
+    `SELECT p.id, p.post_type AS type, p.content, p.media_url AS mediaUrl,
+            p.created_at AS createdAt, p.is_hidden AS isHidden,
+            p.author_id AS authorId, u.username AS authorUsername,
+            u.display_name AS authorDisplayName, u.avatar_url AS authorAvatarUrl,
+            COALESCE(u.is_banned, 0) AS authorBanned
+     FROM posts p
+     LEFT JOIN users u ON u.id = p.author_id
+     WHERE p.id = ?`,
+    [postId]
+  );
+  if (!rows.length) return null;
+  const row = rows[0];
+  const currentUser = isUserAuthEnabled() ? await loadCurrentUser(req).catch(() => null) : null;
+  const isOwner = Boolean(currentUser && row.authorId != null && String(currentUser.id) === String(row.authorId));
+  const isAdmin = Boolean(readAdminSession(req));
+  if (!isPostVisibleTo(row, { isOwner, isAdmin })) return null;
+  const [options] = await pool.query(
+    'SELECT id, post_id AS postId, option_label AS label, votes_count AS votes FROM poll_options WHERE post_id = ? ORDER BY id',
+    [postId]
+  );
+  const optionsByPost = new Map([[String(postId), options.map((option) => ({
+    id: String(option.id), label: option.label, votes: Number(option.votes)
+  }))]]);
+  return { post: mapPost(row, optionsByPost, { excerpt: false }), isOwner, isAdmin };
+}
+
 app.get('/api/posts/:id', async (req, res) => {
-  const postId = String(req.params.id);
-  if (!/^\d{1,20}$/.test(postId)) return res.status(404).json({ error: 'المنشور غير موجود.' });
   try {
-    const [rows] = await pool.query(
-      `SELECT p.id, p.post_type AS type, p.content, p.media_url AS mediaUrl,
-              p.created_at AS createdAt, p.is_hidden AS isHidden,
-              p.author_id AS authorId, u.username AS authorUsername,
-              u.display_name AS authorDisplayName, u.avatar_url AS authorAvatarUrl,
-              COALESCE(u.is_banned, 0) AS authorBanned
-       FROM posts p
-       LEFT JOIN users u ON u.id = p.author_id
-       WHERE p.id = ?`,
-      [postId]
-    );
-    if (!rows.length) return res.status(404).json({ error: 'المنشور غير موجود.' });
-    const row = rows[0];
-    const currentUser = isUserAuthEnabled() ? await loadCurrentUser(req).catch(() => null) : null;
-    const isOwner = Boolean(currentUser && row.authorId != null && String(currentUser.id) === String(row.authorId));
-    const isAdmin = Boolean(readAdminSession(req));
-    if ((Number(row.isHidden) || Number(row.authorBanned)) && !isOwner && !isAdmin) {
-      return res.status(404).json({ error: 'المنشور غير موجود.' });
-    }
-    const [options] = await pool.query(
-      'SELECT id, post_id AS postId, option_label AS label, votes_count AS votes FROM poll_options WHERE post_id = ? ORDER BY id',
-      [postId]
-    );
-    const optionsByPost = new Map([[String(postId), options.map((option) => ({
-      id: String(option.id), label: option.label, votes: Number(option.votes)
-    }))]]);
-    res.json({ post: mapPost(row, optionsByPost, { excerpt: false }) });
+    const loaded = await loadSinglePost(req, String(req.params.id));
+    if (!loaded) return res.status(404).json({ error: 'المنشور غير موجود.' });
+    res.json({ post: loaded.post });
   } catch {
     res.status(500).json({ error: 'تعذر تحميل المنشور الآن.' });
   }
@@ -2946,6 +2998,19 @@ app.get('/u/:username', (_req, res) => {
   res.sendFile(path.join(publicDir, 'index.html'));
 });
 
+app.get('/p/:id', async (req, res) => {
+  res.setHeader('Cache-Control', 'no-cache');
+  try {
+    await ensureSchema();
+    const loaded = await loadSinglePost(req, String(req.params.id));
+    if (!loaded) return res.status(404).sendFile(path.join(publicDir, '404.html'));
+    const html = fs.readFileSync(path.join(publicDir, 'index.html'), 'utf8');
+    return res.type('html').send(injectPostMeta(html, postPageMeta(loaded.post)));
+  } catch {
+    return res.status(503).type('html').send('<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><title>تعذر التحميل — مدونة 3bot</title><p>تعذر تحميل المنشور الآن. حاول مجددًا بعد قليل.</p>');
+  }
+});
+
 app.get('/admin', (_req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   res.sendFile(path.join(publicDir, 'admin.html'));
@@ -2970,14 +3035,14 @@ app.get('/sitemap.xml', async (_req, res) => {
       });
     }
     const [posts] = await pool.query(
-      `SELECT p.id, p.created_at AS createdAt, u.username
-       FROM posts p JOIN users u ON u.id = p.author_id
-       WHERE p.is_hidden = 0 AND u.is_banned = 0
+      `SELECT p.id, p.created_at AS createdAt
+       FROM posts p LEFT JOIN users u ON u.id = p.author_id
+       WHERE p.is_hidden = 0 AND (p.author_id IS NULL OR u.is_banned = 0)
        ORDER BY p.created_at DESC LIMIT 500`
     );
     for (const post of posts) {
       entries.push({
-        path: `/u/${encodeURIComponent(post.username)}#post-${post.id}`,
+        path: postPath(post.id),
         lastmod: post.createdAt instanceof Date ? post.createdAt.toISOString().slice(0, 10) : undefined
       });
     }
