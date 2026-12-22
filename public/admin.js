@@ -266,6 +266,10 @@ function renderPost(post) {
   meta.append(kind);
   meta.append(make('span', 'admin-post-author', post.author ? `${post.author.displayName} (@${post.author.username})` : 'مدونة 3bot'));
   if (hidden) meta.append(make('span', 'admin-hidden-badge', 'مخفي'));
+  if (post.community) {
+    meta.append(make('span', 'admin-hidden-badge',
+      `${post.community.visibility === 'private' ? '🔒' : '👥'} ${post.community.name || post.community.slug}`));
+  }
   meta.append(make('time', '', formatDate(post.createdAt)));
   if (Number(post.replyCount || 0) > 0) meta.append(make('span', 'admin-post-author', `${post.replyCount} رد`));
   const openLink = make('a', 'admin-post-author', 'فتح');
@@ -455,7 +459,11 @@ const AUDIT_ACTION_LABELS = {
   'account-report.ban': 'حسم بلاغ حساب بحظر الحساب',
   'account-report.resolve': 'حسم بلاغ حساب',
   'account-report.dismiss': 'رفض بلاغ حساب',
-  'account.delete': 'حذف حساب ذاتي'
+  'account.delete': 'حذف حساب ذاتي',
+  'community.hide': 'إخفاء مجتمع',
+  'community.unhide': 'إظهار مجتمع',
+  'community.delete': 'حذف مجتمع',
+  'community.post.hide': 'إخفاء منشور مجتمع (إشراف المجتمع)'
 };
 
 function sectionShell(title, id) {
@@ -474,6 +482,7 @@ function sectionShell(title, id) {
 
 function renderModerationSections(host) {
   const reports = sectionShell('البلاغات المفتوحة', 'adminReports');
+  const communities = sectionShell('المجتمعات', 'adminCommunities');
   const users = sectionShell('المستخدمون', 'adminUsers');
   const audit = sectionShell('سجل التدقيق', 'adminAudit');
   const search = document.createElement('input');
@@ -487,8 +496,9 @@ function renderModerationSections(host) {
     searchTimer = window.setTimeout(() => loadAdminUsers(users.body, search.value.trim()), 300);
   });
   users.heading.append(search);
-  host.replaceChildren(reports.section, users.section, audit.section);
+  host.replaceChildren(reports.section, communities.section, users.section, audit.section);
   loadAdminReports(reports.body);
+  loadAdminCommunities(communities.body);
   loadAdminUsers(users.body, '');
   loadAdminAudit(audit.body);
 }
@@ -559,6 +569,10 @@ function renderReport(report, body) {
   meta.append(make('span', 'post-kind', TYPE_LABELS[report.post.type] || 'مشاركة'));
   meta.append(make('span', 'admin-post-author',
     report.post.author ? `${report.post.author.displayName} (@${report.post.author.username})` : 'مدونة 3bot'));
+  if (report.post.community) {
+    meta.append(make('span', 'admin-hidden-badge',
+      `مجتمع ${report.post.community.visibility === 'private' ? 'خاص 🔒' : 'عام'}: ${report.post.community.name} (@${report.post.community.slug})`));
+  }
   if (report.post.isHidden) meta.append(make('span', 'admin-hidden-badge', 'مخفي'));
   meta.append(make('time', '', formatDate(report.createdAt)));
   content.append(meta);
@@ -682,4 +696,77 @@ async function loadAdminAudit(body) {
 function refreshAdminAudit() {
   const body = document.querySelector('#adminAudit');
   if (body) loadAdminAudit(body);
+}
+
+// Community oversight only: metadata, hide/unhide, delete. Direct message
+// content is never listed or readable in the admin panel.
+async function loadAdminCommunities(body) {
+  try {
+    const data = await api('/api/admin/communities');
+    body.replaceChildren();
+    const communities = data.communities || [];
+    if (!communities.length) {
+      body.append(make('p', 'empty-state', 'لا توجد مجتمعات بعد.'));
+      return;
+    }
+    for (const community of communities) body.append(renderAdminCommunity(community, body));
+  } catch (error) {
+    body.replaceChildren(make('p', 'empty-state', error.message || 'تعذر تحميل المجتمعات.'));
+  }
+}
+
+function renderAdminCommunity(community, body) {
+  const card = make('article', `admin-post${community.isHidden ? ' admin-post--hidden' : ''}`);
+  const content = make('div', 'admin-post-body');
+  const meta = make('div', 'admin-post-meta');
+  const link = make('a', 'admin-post-author', `${community.name} (@${community.slug})`);
+  link.href = `/c/${encodeURIComponent(community.slug)}`;
+  meta.append(link);
+  meta.append(make('span', 'admin-hidden-badge',
+    community.visibility === 'private' ? 'خاص 🔒' : 'عام'));
+  if (community.isHidden) meta.append(make('span', 'admin-hidden-badge', 'مخفي إداريًا'));
+  meta.append(make('time', '', formatDate(community.createdAt)));
+  content.append(meta);
+  content.append(make('p', 'admin-post-content',
+    `${community.memberCount} عضو · ${community.postCount} منشور`
+    + (community.owner ? ` · المالك ${community.owner.displayName} (@${community.owner.username})` : '')
+    + (community.description ? ` — ${community.description}` : '')));
+  const actions = make('div', 'admin-post-actions');
+  const toggle = make('button', 'button button-outline', community.isHidden ? 'إظهار المجتمع' : 'إخفاء المجتمع');
+  toggle.type = 'button';
+  toggle.addEventListener('click', async () => {
+    toggle.disabled = true;
+    try {
+      await api(`/api/admin/communities/${encodeURIComponent(community.id)}/hidden`, {
+        method: 'PATCH',
+        body: JSON.stringify({ hidden: !community.isHidden })
+      });
+      showToast(community.isHidden ? 'أُظهر المجتمع.' : 'أُخفي المجتمع عن الجميع عدا الإدارة.', 'success');
+      await loadAdminCommunities(body);
+      refreshAdminAudit();
+    } catch (error) {
+      toggle.disabled = false;
+      showToast(error.message, 'error');
+    }
+  });
+  const del = make('button', 'button button-danger', 'حذف المجتمع');
+  del.type = 'button';
+  del.addEventListener('click', async () => {
+    if (!window.confirm(`حذف مجتمع «${community.name}» وكل منشوراته نهائيًا؟ لا يمكن التراجع.`)) return;
+    del.disabled = true;
+    try {
+      await api(`/api/admin/communities/${encodeURIComponent(community.id)}`, { method: 'DELETE' });
+      showToast('حُذف المجتمع.', 'success');
+      await loadAdminCommunities(body);
+      refreshAdminAudit();
+      showDashboard();
+    } catch (error) {
+      del.disabled = false;
+      showToast(error.message, 'error');
+    }
+  });
+  actions.append(toggle, del);
+  content.append(actions);
+  card.append(content);
+  return card;
 }
