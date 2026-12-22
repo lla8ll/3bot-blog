@@ -56,6 +56,9 @@ import {
   r2SignedRequest,
   postPath,
   isPostVisibleTo,
+  isReplyPost,
+  isPostChainVisibleTo,
+  validatePostCreation,
   postPageMeta,
   injectPostMeta
 } from '../server.js';
@@ -638,4 +641,44 @@ test('single post page: path, visibility and meta injection', () => {
   assert.match(injected, /summary_large_image/);
   assert.doesNotMatch(injected, /<script>alert/);
   assert.match(injected, /&lt;script&gt;/);
+});
+
+test('replies: validation, chain visibility and export split', () => {
+  // Replies accept text/image/video, never a poll; text replies need text.
+  assert.equal(validatePostCreation('text', 'رد', { isReply: true }), null);
+  assert.equal(validatePostCreation('image', '', { isReply: true }), null);
+  assert.equal(validatePostCreation('video', 'وصف', { isReply: true }), null);
+  assert.match(validatePostCreation('poll', 'سؤال؟', { isReply: true }), /نص أو صورة أو فيديو/);
+  assert.match(validatePostCreation('text', '  ', { isReply: true }), /نص الرد/);
+  assert.equal(validatePostCreation('poll', 'سؤال؟'), null);
+  assert.match(validatePostCreation('bogus', 'x'), /غير صالح/);
+  assert.match(validatePostCreation('text', 'x'.repeat(100001), { isReply: true }), /أطول/);
+
+  assert.equal(isReplyPost({ parentPostId: '5' }), true);
+  assert.equal(isReplyPost({ parent_post_id: 5 }), true);
+  assert.equal(isReplyPost({ parentPostId: null }), false);
+  assert.equal(isReplyPost(null), false);
+
+  const visible = { isHidden: 0, authorBanned: 0 };
+  assert.equal(isPostChainVisibleTo([visible, visible]), true);
+  // A hidden or banned ancestor hides the whole branch below it.
+  assert.equal(isPostChainVisibleTo([visible, { isHidden: 1, authorBanned: 0 }]), false);
+  assert.equal(isPostChainVisibleTo([visible, { isHidden: 0, authorBanned: 1 }]), false);
+  assert.equal(isPostChainVisibleTo([visible, { isHidden: 1, authorBanned: 0, isOwner: true }]), true);
+  assert.equal(isPostChainVisibleTo([visible, { isHidden: 1, authorBanned: 0 }], { isAdmin: true }), true);
+  assert.equal(isPostChainVisibleTo([]), false);
+
+  const payload = buildAccountExport({
+    user: { id: 7, username: 'sara', display_name: 'سارة', created_at: new Date('2026-12-01T00:00:00Z') },
+    posts: [
+      { id: 9, parentPostId: null, type: 'text', content: 'منشور', createdAt: new Date('2026-12-02T00:00:00Z') },
+      { id: 10, parentPostId: '9', type: 'image', content: 'رد بصورة', mediaUrl: 'https://x/y.jpg', createdAt: new Date('2026-12-03T00:00:00Z') }
+    ],
+    exportedAt: new Date('2026-12-22T00:00:00Z')
+  });
+  assert.equal(payload.posts.length, 1);
+  assert.equal(payload.posts[0].parentPostId, null);
+  assert.equal(payload.replies.length, 1);
+  assert.equal(payload.replies[0].id, '10');
+  assert.equal(payload.replies[0].parentPostId, '9');
 });

@@ -14,7 +14,6 @@ const publicDir = path.join(__dirname, 'public');
 const app = express();
 const port = Number(process.env.PORT || 3000);
 const maxMediaBytes = 25 * 1024 * 1024;
-const postTypes = new Set(['text', 'image', 'video', 'poll']);
 const IMAGE_FORMATS = 'jpg,png,webp,gif';
 const VIDEO_FORMATS = 'mp4,webm';
 const MEDIA_FOLDER = '3bot-blog/posts';
@@ -151,6 +150,29 @@ export function isPostVisibleTo(row, { isOwner = false, isAdmin = false } = {}) 
   if (!row) return false;
   if ((Number(row.isHidden) || Number(row.authorBanned)) && !isOwner && !isAdmin) return false;
   return true;
+}
+
+// Replies are posts with a parent. A reply is only as visible as its whole
+// ancestor chain: hiding or banning an ancestor hides the branch below it
+// from everyone except the admin and that ancestor's own author.
+export function isReplyPost(row) {
+  return Boolean(row && (row.parentPostId ?? row.parent_post_id) != null);
+}
+
+export function isPostChainVisibleTo(chain, { isAdmin = false } = {}) {
+  if (!Array.isArray(chain) || !chain.length) return false;
+  return chain.every((row) => isPostVisibleTo(row, { isOwner: Boolean(row.isOwner), isAdmin }));
+}
+
+// Shared creation validation. Replies accept text and/or one image/video,
+// never a poll; top-level posts keep the existing rules.
+export function validatePostCreation(type, content, { isReply = false } = {}) {
+  const allowed = isReply ? ['text', 'image', 'video'] : ['text', 'image', 'video', 'poll'];
+  if (!allowed.includes(type)) return isReply ? 'الرد يكون بنص أو صورة أو فيديو فقط.' : 'نوع المشاركة غير صالح.';
+  if (String(content || '').length > MAX_CONTENT_LENGTH) return 'النص أطول من الحد المسموح. اختصر المنشور ثم حاول مجددًا.';
+  if (type === 'text' && !String(content || '').trim()) return isReply ? 'اكتب نص الرد أولًا.' : 'اكتب نص المشاركة أولًا.';
+  if (type === 'poll' && !String(content || '').trim()) return 'اكتب نص المشاركة أولًا.';
+  return null;
 }
 
 export function postPageMeta(post, origin = SITE_ORIGIN) {
@@ -514,6 +536,7 @@ async function initializeSchema(db) {
   await db.query(`CREATE TABLE IF NOT EXISTS posts (
     id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
     author_id BIGINT UNSIGNED NULL,
+    parent_post_id BIGINT UNSIGNED NULL,
     post_type ENUM('text','image','video','poll') NOT NULL,
     content MEDIUMTEXT NOT NULL,
     media_url VARCHAR(512) NULL,
@@ -585,15 +608,30 @@ async function initializeSchema(db) {
   await ensureMediaPublicIdColumn(db);
   await ensureIsHiddenColumn(db);
   await ensureAuthorIdColumn(db);
+  await ensureParentPostIdColumn(db);
   await ensureUserProfileColumns(db);
   await ensureContentColumnType(db);
   await ensurePostIndexes(db);
 }
 
+async function ensureParentPostIdColumn(db) {
+  const [rows] = await db.query(
+    `SELECT COUNT(*) AS count
+     FROM information_schema.COLUMNS
+     WHERE TABLE_SCHEMA = DATABASE()
+       AND TABLE_NAME = 'posts'
+       AND COLUMN_NAME = 'parent_post_id'`
+  );
+  if (Number(rows[0]?.count || 0) === 0) {
+    await db.query('ALTER TABLE posts ADD COLUMN parent_post_id BIGINT UNSIGNED NULL');
+  }
+}
+
 async function ensurePostIndexes(db) {
   const indexes = [
     ['idx_posts_visible_created', '(is_hidden, created_at, id)'],
-    ['idx_posts_author_created_id', '(author_id, created_at, id)']
+    ['idx_posts_author_created_id', '(author_id, created_at, id)'],
+    ['idx_posts_parent_created_id', '(parent_post_id, created_at, id)']
   ];
   for (const [name, columns] of indexes) {
     const [rows] = await db.query(
@@ -1094,6 +1132,22 @@ function isoOrNull(value) {
 // Shape of the self-service data export. Password/recovery hashes and other
 // users' data are deliberately excluded.
 export function buildAccountExport({ user, posts = [], votes = [], exportedAt = new Date() }) {
+  const shapePost = (post) => ({
+    id: String(post.id),
+    parentPostId: (post.parentPostId ?? post.parent_post_id) != null
+      ? String(post.parentPostId ?? post.parent_post_id)
+      : null,
+    type: post.type ?? post.post_type,
+    content: post.content,
+    mediaUrl: post.mediaUrl ?? post.media_url ?? null,
+    isHidden: Boolean(Number(post.isHidden ?? post.is_hidden ?? 0)),
+    createdAt: isoOrNull(post.createdAt ?? post.created_at),
+    options: (post.options || []).map((option) => ({
+      id: String(option.id),
+      label: option.label ?? option.option_label,
+      votes: Number(option.votes ?? option.votes_count ?? 0)
+    }))
+  });
   return {
     exportedAt: isoOrNull(exportedAt),
     account: {
@@ -1104,19 +1158,8 @@ export function buildAccountExport({ user, posts = [], votes = [], exportedAt = 
       avatarUrl: user.avatarUrl ?? user.avatar_url ?? null,
       createdAt: isoOrNull(user.createdAt ?? user.created_at)
     },
-    posts: posts.map((post) => ({
-      id: String(post.id),
-      type: post.type ?? post.post_type,
-      content: post.content,
-      mediaUrl: post.mediaUrl ?? post.media_url ?? null,
-      isHidden: Boolean(Number(post.isHidden ?? post.is_hidden ?? 0)),
-      createdAt: isoOrNull(post.createdAt ?? post.created_at),
-      options: (post.options || []).map((option) => ({
-        id: String(option.id),
-        label: option.label ?? option.option_label,
-        votes: Number(option.votes ?? option.votes_count ?? 0)
-      }))
-    })),
+    posts: posts.filter((post) => !isReplyPost(post)).map(shapePost),
+    replies: posts.filter((post) => isReplyPost(post)).map(shapePost),
     votesCast: votes.map((vote) => ({
       postId: String(vote.postId ?? vote.post_id),
       optionId: String(vote.optionId ?? vote.option_id),
@@ -1496,6 +1539,17 @@ const createPostLimiter = dbRateLimit({
   message: 'وصلت إلى حد النشر المؤقت. حاول مجددًا بعد قليل.',
   keysFor: (req) => [`ip:${requestIp(req)}`, ownerKeyForPublisher(req.publisher) ? `owner:${ownerKeyForPublisher(req.publisher)}` : null]
 });
+const createReplyLimiter = dbRateLimit({
+  scope: 'create-reply',
+  windowMs: 15 * 60 * 1000,
+  limit: 20,
+  message: 'وصلت إلى حد الردود المؤقت. حاول مجددًا بعد قليل.',
+  keysFor: (req) => [
+    `ip:${requestIp(req)}`,
+    ownerKeyForPublisher(req.publisher) ? `owner:${ownerKeyForPublisher(req.publisher)}` : null,
+    `ip:${requestIp(req)}:post:${String(req.params.id || '')}`
+  ]
+});
 const uploadSignLimiter = dbRateLimit({
   scope: 'upload-sign',
   windowMs: 15 * 60 * 1000,
@@ -1604,6 +1658,9 @@ function mapPost(post, optionsByPost, { excerpt = true } = {}) {
   const type = post.type;
   return {
     id: String(post.id),
+    parentPostId: post.parentPostId != null ? String(post.parentPostId) : null,
+    isReply: post.parentPostId != null,
+    replyCount: Number(post.replyCount || 0),
     type,
     content: text,
     contentTruncated: truncated,
@@ -1628,7 +1685,20 @@ function mapPost(post, optionsByPost, { excerpt = true } = {}) {
   };
 }
 
-async function loadPostsWithOptions(limit, { includeHidden = false, authorId = null, cursor = null, excerpt = true } = {}) {
+// Post lists. By default only top-level posts are returned, so replies
+// never appear in the home feed or on a profile as standalone posts.
+// parentId lists one post's direct replies (oldest first); includeReplies
+// is for the admin list and the account export.
+async function loadPostsWithOptions(limit, {
+  includeHidden = false,
+  authorId = null,
+  cursor = null,
+  excerpt = true,
+  parentId = null,
+  includeReplies = false,
+  ascending = false,
+  countAllReplies = false
+} = {}) {
   const conditions = [];
   const params = [];
   if (!includeHidden) {
@@ -1636,25 +1706,42 @@ async function loadPostsWithOptions(limit, { includeHidden = false, authorId = n
     // A banned author's posts disappear from public views but stay for admin.
     conditions.push('(p.author_id IS NULL OR COALESCE(u.is_banned, 0) = 0)');
   }
+  if (parentId != null) {
+    conditions.push('p.parent_post_id = ?');
+    params.push(String(parentId));
+  } else if (!includeReplies) {
+    conditions.push('p.parent_post_id IS NULL');
+  }
   if (authorId != null) {
     conditions.push('p.author_id = ?');
     params.push(String(authorId));
   }
   if (cursor) {
-    conditions.push('(p.created_at < ? OR (p.created_at = ? AND p.id < ?))');
+    const op = ascending ? '>' : '<';
+    conditions.push(`(p.created_at ${op} ? OR (p.created_at = ? AND p.id ${op} ?))`);
     const cursorDate = new Date(cursor.createdAtMs);
     params.push(cursorDate, cursorDate, cursor.id);
   }
   const whereSql = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
+  const direction = ascending ? 'ASC' : 'DESC';
+  // Direct-reply count shown on cards. Public counts exclude hidden replies
+  // and banned authors, matching what the replies list itself shows.
+  const replyCountSql = countAllReplies
+    ? '(SELECT COUNT(*) FROM posts r WHERE r.parent_post_id = p.id)'
+    : `(SELECT COUNT(*) FROM posts r
+        LEFT JOIN users ru ON ru.id = r.author_id
+        WHERE r.parent_post_id = p.id AND r.is_hidden = 0
+          AND (r.author_id IS NULL OR COALESCE(ru.is_banned, 0) = 0))`;
   const [rows] = await pool.query(
-    `SELECT p.id, p.post_type AS type, p.content, p.media_url AS mediaUrl,
+    `SELECT p.id, p.parent_post_id AS parentPostId, p.post_type AS type, p.content, p.media_url AS mediaUrl,
             p.created_at AS createdAt, p.is_hidden AS isHidden,
             p.author_id AS authorId, u.username AS authorUsername,
-            u.display_name AS authorDisplayName, u.avatar_url AS authorAvatarUrl
+            u.display_name AS authorDisplayName, u.avatar_url AS authorAvatarUrl,
+            ${replyCountSql} AS replyCount
      FROM posts p
      LEFT JOIN users u ON u.id = p.author_id
      ${whereSql}
-     ORDER BY p.created_at DESC, p.id DESC LIMIT ?`,
+     ORDER BY p.created_at ${direction}, p.id ${direction} LIMIT ?`,
     [...params, limit + 1]
   );
   const hasMore = rows.length > limit;
@@ -1983,7 +2070,7 @@ app.get('/api/auth/export', requireUser, accountExportLimiter, async (req, res) 
       [req.currentUser.id]
     );
     if (!userRows.length) return res.status(404).json({ error: 'الحساب غير موجود.' });
-    const { posts } = await loadPostsWithOptions(1000, { authorId: req.currentUser.id, includeHidden: true, excerpt: false });
+    const { posts } = await loadPostsWithOptions(1000, { authorId: req.currentUser.id, includeHidden: true, excerpt: false, includeReplies: true });
     // Votes are keyed by the signed voter cookie, not the account; include
     // this browser's votes when the cookie is present.
     const voterId = verifyVoterCookie(parseCookies(req)[VOTER_COOKIE]);
@@ -2029,17 +2116,23 @@ app.post('/api/auth/delete-account', requireUser, accountDeleteLimiter, async (r
     }
     // Collect owned media before rows disappear; remote assets are released
     // after commit under the H1 reference rules (shared assets survive).
-    const [postMedia] = await connection.execute(
-      'SELECT media_public_id AS publicId, post_type AS postType FROM posts WHERE author_id = ? AND media_public_id IS NOT NULL',
+    const [ownPosts] = await connection.execute(
+      'SELECT id FROM posts WHERE author_id = ?',
       [req.currentUser.id]
     );
+    // Replies by other users under this account's posts go with them, so
+    // their media is collected for release too.
+    const subtree = await collectPostSubtree(connection, ownPosts.map((row) => row.id));
+    const postMedia = subtree
+      .filter((row) => row.mediaPublicId)
+      .map((row) => ({ publicId: row.mediaPublicId, type: row.postType }));
     const [ownedMedia] = await connection.execute(
       'SELECT public_id AS publicId, resource_type AS resourceType FROM media_uploads WHERE owner_key = ?',
       [`user:${req.currentUser.id}`]
     );
     const seen = new Set();
     for (const item of [
-      ...postMedia.map((row) => ({ publicId: row.publicId, type: row.postType })),
+      ...postMedia,
       ...ownedMedia.map((row) => ({ publicId: row.publicId, type: row.resourceType })),
       ...(rows[0].avatarPublicId ? [{ publicId: rows[0].avatarPublicId, type: 'image' }] : [])
     ]) {
@@ -2067,7 +2160,9 @@ app.post('/api/auth/delete-account', requireUser, accountDeleteLimiter, async (r
     }
     await connection.execute('DELETE FROM post_reports WHERE reporter_user_id = ?', [req.currentUser.id]);
     // Posts cascade to poll options, votes on them, and reports about them.
-    await connection.execute('DELETE FROM posts WHERE author_id = ?', [req.currentUser.id]);
+    // The subtree covers this account's posts and replies plus other users'
+    // replies nested under them.
+    await deletePostSubtree(connection, ownPosts.map((row) => row.id));
     await connection.execute('DELETE FROM users WHERE id = ?', [req.currentUser.id]);
     await insertAudit(connection, {
       actor: `user:${req.currentUser.id}`,
@@ -2117,7 +2212,7 @@ app.get('/api/users/:username', async (req, res) => {
       cursor: page.cursor
     });
     const [[countRow]] = await pool.execute(
-      'SELECT COUNT(*) AS count FROM posts WHERE author_id = ? AND is_hidden = 0',
+      'SELECT COUNT(*) AS count FROM posts WHERE author_id = ? AND is_hidden = 0 AND parent_post_id IS NULL',
       [profile.id]
     );
     res.json({
@@ -2147,34 +2242,72 @@ app.get('/api/posts', async (req, res) => {
 
 // Full text for one post; list responses carry excerpts only. Hidden posts
 // and banned authors' posts stay visible to their owner and the admin. The
-// same loader backs the single post page at /p/:id.
+// same loader backs the single post page at /p/:id. Replies resolve through
+// the same path: the whole ancestor chain must be visible, and the direct
+// parent is returned as context for the reply page.
 async function loadSinglePost(req, postId) {
   if (!/^\d{1,20}$/.test(String(postId))) return null;
-  const [rows] = await pool.query(
-    `SELECT p.id, p.post_type AS type, p.content, p.media_url AS mediaUrl,
+  const selectSql = `SELECT p.id, p.parent_post_id AS parentPostId, p.post_type AS type, p.content, p.media_url AS mediaUrl,
             p.created_at AS createdAt, p.is_hidden AS isHidden,
             p.author_id AS authorId, u.username AS authorUsername,
             u.display_name AS authorDisplayName, u.avatar_url AS authorAvatarUrl,
             COALESCE(u.is_banned, 0) AS authorBanned
      FROM posts p
      LEFT JOIN users u ON u.id = p.author_id
-     WHERE p.id = ?`,
-    [postId]
-  );
+     WHERE p.id = ?`;
+  const [rows] = await pool.query(selectSql, [postId]);
   if (!rows.length) return null;
   const row = rows[0];
   const currentUser = isUserAuthEnabled() ? await loadCurrentUser(req).catch(() => null) : null;
-  const isOwner = Boolean(currentUser && row.authorId != null && String(currentUser.id) === String(row.authorId));
   const isAdmin = Boolean(readAdminSession(req));
+  const ownerOf = (r) => Boolean(currentUser && r.authorId != null && String(currentUser.id) === String(r.authorId));
+  const isOwner = ownerOf(row);
   if (!isPostVisibleTo(row, { isOwner, isAdmin })) return null;
+  // Walk the ancestor chain (bounded; replies nest one level per reply).
+  const chain = [{ ...row, isOwner }];
+  let parentRow = null;
+  let cursorId = row.parentPostId;
+  for (let depth = 0; cursorId != null && depth < 100; depth += 1) {
+    const [parentRows] = await pool.query(selectSql, [String(cursorId)]);
+    if (!parentRows.length) return isAdmin ? finishSinglePost(row, null, isOwner, isAdmin) : null;
+    const ancestor = parentRows[0];
+    if (!parentRow) parentRow = ancestor;
+    chain.push({ ...ancestor, isOwner: ownerOf(ancestor) });
+    cursorId = ancestor.parentPostId;
+  }
+  if (cursorId != null) return null;
+  if (!isPostChainVisibleTo(chain, { isAdmin })) return null;
+  return finishSinglePost(row, parentRow, isOwner, isAdmin);
+}
+
+async function finishSinglePost(row, parentRow, isOwner, isAdmin) {
   const [options] = await pool.query(
     'SELECT id, post_id AS postId, option_label AS label, votes_count AS votes FROM poll_options WHERE post_id = ? ORDER BY id',
-    [postId]
+    [row.id]
   );
-  const optionsByPost = new Map([[String(postId), options.map((option) => ({
+  const optionsByPost = new Map([[String(row.id), options.map((option) => ({
     id: String(option.id), label: option.label, votes: Number(option.votes)
   }))]]);
-  return { post: mapPost(row, optionsByPost, { excerpt: false }), isOwner, isAdmin };
+  const replyCountSql = isAdmin
+    ? 'SELECT COUNT(*) AS count FROM posts WHERE parent_post_id = ?'
+    : `SELECT COUNT(*) AS count FROM posts r
+       LEFT JOIN users ru ON ru.id = r.author_id
+       WHERE r.parent_post_id = ? AND r.is_hidden = 0
+         AND (r.author_id IS NULL OR COALESCE(ru.is_banned, 0) = 0)`;
+  const [[countRow]] = await pool.query(replyCountSql, [row.id]);
+  const post = mapPost({ ...row, replyCount: Number(countRow?.count || 0) }, optionsByPost, { excerpt: false });
+  post.parent = parentRow
+    ? {
+        id: String(parentRow.id),
+        type: parentRow.type,
+        content: excerptContent(parentRow.content, 300).text,
+        isHidden: Boolean(Number(parentRow.isHidden)),
+        author: parentRow.authorUsername
+          ? { id: String(parentRow.authorId), username: parentRow.authorUsername, displayName: parentRow.authorDisplayName }
+          : null
+      }
+    : null;
+  return { post, isOwner, isAdmin };
 }
 
 app.get('/api/posts/:id', async (req, res) => {
@@ -2186,6 +2319,42 @@ app.get('/api/posts/:id', async (req, res) => {
     res.status(500).json({ error: 'تعذر تحميل المنشور الآن.' });
   }
 });
+
+// Collect a post and every reply below it (breadth-first, bounded batches).
+// Deleting a post removes its whole reply branch so no orphan replies are
+// left pointing at a missing parent; media is released by the caller after
+// commit under the usual reference rules.
+async function collectPostSubtree(connection, rootIds) {
+  const collected = new Map();
+  let frontier = [...new Set(rootIds.map(String))];
+  while (frontier.length) {
+    const placeholders = frontier.map(() => '?').join(',');
+    const [rows] = await connection.query(
+      `SELECT id, author_id AS authorId, post_type AS postType, media_public_id AS mediaPublicId
+       FROM posts WHERE id IN (${placeholders})`,
+      frontier
+    );
+    const fresh = rows.filter((row) => !collected.has(String(row.id)));
+    for (const row of fresh) collected.set(String(row.id), row);
+    if (!fresh.length) break;
+    const parentPlaceholders = fresh.map(() => '?').join(',');
+    const [children] = await connection.query(
+      `SELECT id FROM posts WHERE parent_post_id IN (${parentPlaceholders})`,
+      fresh.map((row) => String(row.id))
+    );
+    frontier = children.map((row) => String(row.id)).filter((id) => !collected.has(id));
+  }
+  return [...collected.values()];
+}
+
+async function deletePostSubtree(connection, rootIds) {
+  const rows = await collectPostSubtree(connection, rootIds);
+  if (!rows.length) return rows;
+  const placeholders = rows.map(() => '?').join(',');
+  // Poll options/votes and reports cascade through their foreign keys.
+  await connection.query(`DELETE FROM posts WHERE id IN (${placeholders})`, rows.map((row) => String(row.id)));
+  return rows;
+}
 
 async function destroyR2Asset(publicId) {
   if (!String(publicId || '').startsWith('r2:') || !isR2Configured()) return false;
@@ -2440,12 +2609,21 @@ app.post('/api/uploads/sign', requirePublisher, uploadSignLimiter, async (req, r
   });
 });
 
-app.post('/api/posts', requirePublisher, createPostLimiter, async (req, res) => {
+// One creation path for top-level posts and replies. Replies (parentId set)
+// accept text and/or one image/video, never a poll, and the parent must be
+// publicly visible (the admin may reply under a hidden post for moderation
+// notes). Media ownership/verification is identical either way.
+async function createPost(req, res, parentId = null) {
   const type = String(req.body?.type || '');
   const content = String(req.body?.content || '').trim();
-  if (!postTypes.has(type)) return res.status(400).json({ error: 'نوع المشاركة غير صالح.' });
-  if (content.length > MAX_CONTENT_LENGTH) return res.status(400).json({ error: 'النص أطول من الحد المسموح. اختصر المنشور ثم حاول مجددًا.' });
-  if ((type === 'text' || type === 'poll') && !content) return res.status(400).json({ error: 'اكتب نص المشاركة أولًا.' });
+  const validationError = validatePostCreation(type, content, { isReply: parentId != null });
+  if (validationError) return res.status(400).json({ error: validationError });
+  if (parentId != null) {
+    const loadedParent = await loadSinglePost(req, parentId).catch(() => null);
+    if (!loadedParent || (loadedParent.post.isHidden && !req.publisher?.isAdmin)) {
+      return res.status(404).json({ error: 'المنشور غير موجود.' });
+    }
+  }
 
   let options = [];
   if (type === 'poll') {
@@ -2482,25 +2660,69 @@ app.post('/api/posts', requirePublisher, createPostLimiter, async (req, res) => 
   try {
     connection = await pool.getConnection();
     await connection.beginTransaction();
+    if (parentId != null) {
+      // Re-check under lock so a parent deleted/hidden mid-upload cannot
+      // collect a reply; rolling back also undoes any media claim below.
+      const [parentRows] = await connection.execute(
+        'SELECT id, is_hidden AS isHidden FROM posts WHERE id = ? FOR UPDATE',
+        [parentId]
+      );
+      if (!parentRows.length || (Number(parentRows[0].isHidden) && !req.publisher?.isAdmin)) {
+        await connection.rollback();
+        return res.status(404).json({ error: 'المنشور غير موجود.' });
+      }
+    }
     if (signedAttachment && !await claimMediaUpload(connection, mediaPublicId, ownerKey, type)) {
       await connection.rollback();
       return res.status(400).json({ error: 'هذه الوسائط لا تتبع حسابك أو سبق استخدامها. ارفع الملف مجددًا.' });
     }
     const [result] = await connection.execute(
-      'INSERT INTO posts (author_id, post_type, content, media_url, media_public_id) VALUES (?, ?, ?, ?, ?)',
-      [req.publisher?.authorId || null, type, content, mediaUrl, mediaPublicId]
+      'INSERT INTO posts (author_id, parent_post_id, post_type, content, media_url, media_public_id) VALUES (?, ?, ?, ?, ?, ?)',
+      [req.publisher?.authorId || null, parentId, type, content, mediaUrl, mediaPublicId]
     );
     const postId = result.insertId;
     if (type === 'poll') {
       for (const label of options) await connection.execute('INSERT INTO poll_options (post_id, option_label) VALUES (?, ?)', [postId, label]);
     }
     await connection.commit();
-    res.status(201).json({ id: String(postId) });
+    res.status(201).json({ id: String(postId), parentPostId: parentId });
   } catch {
     if (connection) await connection.rollback().catch(() => {});
     res.status(500).json({ error: 'تعذر حفظ المشاركة الآن.' });
   } finally {
     connection?.release();
+  }
+}
+
+app.post('/api/posts', requirePublisher, createPostLimiter, (req, res) => createPost(req, res, null));
+
+app.post('/api/posts/:id/replies', requirePublisher, createReplyLimiter, (req, res) => {
+  const parentId = String(req.params.id);
+  if (!/^\d{1,20}$/.test(parentId)) return res.status(400).json({ error: 'معرّف المنشور غير صالح.' });
+  return createPost(req, res, parentId);
+});
+
+// Direct replies of one post, oldest first, cursor-paginated. The parent
+// must be visible to the caller; hidden replies and banned authors are
+// excluded for everyone except the admin.
+app.get('/api/posts/:id/replies', async (req, res) => {
+  const parentId = String(req.params.id);
+  if (!/^\d{1,20}$/.test(parentId)) return res.status(400).json({ error: 'معرّف المنشور غير صالح.' });
+  const page = parsePostPageParams(req, 20, 100);
+  if (!page) return res.status(400).json({ error: 'معاملات الترقيم غير صالحة.' });
+  try {
+    const loaded = await loadSinglePost(req, parentId);
+    if (!loaded) return res.status(404).json({ error: 'المنشور غير موجود.' });
+    const { posts, nextCursor } = await loadPostsWithOptions(page.limit, {
+      parentId,
+      ascending: true,
+      cursor: page.cursor,
+      includeHidden: loaded.isAdmin,
+      countAllReplies: loaded.isAdmin
+    });
+    res.json({ replies: posts, nextCursor, replyCount: loaded.post.replyCount });
+  } catch {
+    res.status(500).json({ error: 'تعذر تحميل الردود الآن.' });
   }
 });
 
@@ -2569,15 +2791,11 @@ app.post('/api/posts/:id/report', reportLimiter, reportPostLimiter, async (req, 
   }
   try {
     const currentUser = isUserAuthEnabled() ? await loadCurrentUser(req) : null;
-    const [rows] = await pool.execute(
-      `SELECT p.id, p.author_id AS authorId FROM posts p
-       LEFT JOIN users u ON u.id = p.author_id
-       WHERE p.id = ? AND p.is_hidden = 0
-         AND (p.author_id IS NULL OR COALESCE(u.is_banned, 0) = 0)`,
-      [postId]
-    );
-    if (!rows.length) return res.status(404).json({ error: 'المنشور غير موجود.' });
-    if (currentUser && String(rows[0].authorId || '') === currentUser.id) {
+    // Same visibility rule as the post page, ancestor chain included, so a
+    // reply under a hidden parent cannot be reported either.
+    const loaded = await loadSinglePost(req, postId);
+    if (!loaded || loaded.post.isHidden) return res.status(404).json({ error: 'المنشور غير موجود.' });
+    if (currentUser && String(loaded.post.author?.id || '') === currentUser.id) {
       return res.status(400).json({ error: 'لا يمكنك الإبلاغ عن منشورك. يمكنك حذفه بنفسك.' });
     }
     // Reporter identity: the account when signed in, otherwise the signed
@@ -2631,11 +2849,13 @@ app.delete('/api/posts/:id', async (req, res) => {
       await connection.rollback();
       return res.status(403).json({ error: 'يمكنك حذف منشوراتك فقط.' });
     }
-    await connection.execute('DELETE FROM posts WHERE id = ?', [postId]);
+    const removed = await deletePostSubtree(connection, [postId]);
     await connection.commit();
     connection.release();
     connection = null;
-    await releaseMediaAsset(post.media_public_id, post.post_type);
+    for (const row of removed) {
+      if (row.mediaPublicId) await releaseMediaAsset(row.mediaPublicId, row.postType);
+    }
     res.json({ ok: true });
   } catch {
     if (connection) await connection.rollback().catch(() => {});
@@ -2696,7 +2916,7 @@ app.get('/api/admin/posts', requireAdmin, async (req, res) => {
   const page = parsePostPageParams(req, 200, 200);
   if (!page) return res.status(400).json({ error: 'معاملات الترقيم غير صالحة.' });
   try {
-    const { posts, nextCursor } = await loadPostsWithOptions(page.limit, { includeHidden: true, cursor: page.cursor });
+    const { posts, nextCursor } = await loadPostsWithOptions(page.limit, { includeHidden: true, cursor: page.cursor, includeReplies: true, countAllReplies: true });
     res.json({ posts, nextCursor });
   } catch {
     res.status(500).json({ error: 'تعذر تحميل المشاركات الآن.' });
@@ -2755,7 +2975,7 @@ app.delete('/api/admin/posts/:id', requireAdmin, async (req, res) => {
       return res.status(404).json({ error: 'المنشور غير موجود.' });
     }
     const post = rows[0];
-    await connection.execute('DELETE FROM posts WHERE id = ?', [postId]);
+    const removed = await deletePostSubtree(connection, [postId]);
     await insertAudit(connection, {
       actor: 'admin',
       action: 'post.delete',
@@ -2765,7 +2985,9 @@ app.delete('/api/admin/posts/:id', requireAdmin, async (req, res) => {
     await connection.commit();
     connection.release();
     connection = null;
-    await releaseMediaAsset(post.media_public_id, post.post_type);
+    for (const row of removed) {
+      if (row.mediaPublicId) await releaseMediaAsset(row.mediaPublicId, row.postType);
+    }
     res.json({ ok: true });
   } catch {
     if (connection) await connection.rollback().catch(() => {});
@@ -2783,7 +3005,8 @@ app.get('/api/admin/users', requireAdmin, async (req, res) => {
       `SELECT u.id, u.username, u.display_name AS displayName, u.avatar_url AS avatarUrl,
               u.is_banned AS isBanned, u.banned_at AS bannedAt, u.ban_reason AS banReason,
               u.created_at AS createdAt,
-              (SELECT COUNT(*) FROM posts p WHERE p.author_id = u.id) AS postCount
+              (SELECT COUNT(*) FROM posts p WHERE p.author_id = u.id AND p.parent_post_id IS NULL) AS postCount,
+              (SELECT COUNT(*) FROM posts p WHERE p.author_id = u.id AND p.parent_post_id IS NOT NULL) AS replyCount
        FROM users u
        WHERE (? = '' OR u.username LIKE ? OR u.display_name LIKE ?)
        ORDER BY u.created_at DESC, u.id DESC LIMIT 100`,
@@ -2799,6 +3022,7 @@ app.get('/api/admin/users', requireAdmin, async (req, res) => {
         bannedAt: row.bannedAt instanceof Date ? row.bannedAt.toISOString() : row.bannedAt,
         banReason: row.banReason || null,
         postCount: Number(row.postCount || 0),
+        replyCount: Number(row.replyCount || 0),
         createdAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : row.createdAt
       }))
     });
@@ -2868,7 +3092,7 @@ app.get('/api/admin/reports', requireAdmin, async (req, res) => {
     const [rows] = await pool.query(
       `SELECT r.id, r.post_id AS postId, r.reason, r.status,
               r.created_at AS createdAt, r.resolved_at AS resolvedAt,
-              p.post_type AS postType, p.content AS postContent, p.is_hidden AS postHidden,
+              p.post_type AS postType, p.content AS postContent, p.is_hidden AS postHidden, p.parent_post_id AS parentPostId,
               pu.username AS postAuthorUsername, pu.display_name AS postAuthorDisplayName,
               ru.username AS reporterUsername
        FROM post_reports r
@@ -2888,6 +3112,7 @@ app.get('/api/admin/reports', requireAdmin, async (req, res) => {
         createdAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : row.createdAt,
         resolvedAt: row.resolvedAt instanceof Date ? row.resolvedAt.toISOString() : row.resolvedAt,
         post: {
+          parentPostId: row.parentPostId != null ? String(row.parentPostId) : null,
           type: row.postType,
           content: String(row.postContent || '').slice(0, 300),
           isHidden: Boolean(Number(row.postHidden)),
@@ -3037,7 +3262,7 @@ app.get('/sitemap.xml', async (_req, res) => {
     const [posts] = await pool.query(
       `SELECT p.id, p.created_at AS createdAt
        FROM posts p LEFT JOIN users u ON u.id = p.author_id
-       WHERE p.is_hidden = 0 AND (p.author_id IS NULL OR u.is_banned = 0)
+       WHERE p.is_hidden = 0 AND p.parent_post_id IS NULL AND (p.author_id IS NULL OR u.is_banned = 0)
        ORDER BY p.created_at DESC LIMIT 500`
     );
     for (const post of posts) {
