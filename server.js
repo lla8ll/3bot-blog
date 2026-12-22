@@ -27,7 +27,7 @@ const RESERVED_USERNAMES = new Set([
   'admin', 'administrator', 'api', 'auth', 'login', 'register', 'logout',
   'u', 'user', 'users', 'profile', 'account', 'settings', '3bot', 'blog',
   'support', 'help', 'about', 'privacy', 'terms', 'health', 'root', 'system', 'bookmarks',
-  'search', 'tag', 'tags', 'trending', 'explore', 'notifications', 'messages'
+  'search', 'tag', 'tags', 'trending', 'explore', 'notifications', 'messages', 'communities', 'c'
 ]);
 export const MAX_CONTENT_LENGTH = 1000000;
 // 1M UTF-16 code units of Arabic/emoji text are ~2MB of UTF-8 (more when
@@ -128,6 +128,7 @@ export function buildRobotsTxt(origin = SITE_ORIGIN) {
     'Disallow: /settings',
     'Disallow: /bookmarks',
     'Disallow: /notifications',
+    'Disallow: /messages',
     'Disallow: /search',
     '',
     `Sitemap: ${origin}/sitemap.xml`,
@@ -156,8 +157,19 @@ export function postPath(id) {
   return /^\d{1,20}$/.test(String(id)) ? `/p/${id}` : null;
 }
 
-export function isPostVisibleTo(row, { isOwner = false, isAdmin = false, isApprovedFollower = false, isMuted = false, isBlockedEither = false } = {}) {
+export function isPostVisibleTo(row, { isOwner = false, isAdmin = false, isApprovedFollower = false, isMuted = false, isBlockedEither = false, isCommunityMember = false } = {}) {
   if (!row) return false;
+  // Community gate first: a private (or admin-hidden) community's posts are
+  // visible only to its approved members and the admin — not even to their
+  // author after leaving, and never through a protected-follower approval.
+  const communityVisibility = row.communityVisibility ?? row.community_visibility ?? null;
+  const communityHidden = Number(row.communityHidden ?? row.community_hidden ?? 0);
+  const member = isCommunityMember || Boolean(Number(row.viewerIsCommunityMember || 0));
+  if ((row.communityId ?? row.community_id) != null && !isAdmin) {
+    if (communityHidden) return false;
+    if (communityVisibility === 'private' && !member) return false;
+    if (!communityVisibility) return false;
+  }
   if ((Number(row.isHidden) || Number(row.authorBanned)) && !isOwner && !isAdmin) return false;
   if (Number(row.authorProtected) && !isOwner && !isAdmin && !isApprovedFollower) return false;
   if (!isOwner && isContentHiddenByRelation({ isMuted, isBlockedEither, isAdmin })) return false;
@@ -345,7 +357,7 @@ export function notificationTargetPath(notification) {
   if (['follow', 'follow_approved'].includes(type) && actorUsername) {
     return `/u/${encodeURIComponent(actorUsername)}`;
   }
-  if (type === 'direct_message') return '/messages';
+  if (type === 'direct_message') return actorUsername ? `/messages/${encodeURIComponent(actorUsername)}` : '/messages';
   return '/notifications';
 }
 
@@ -362,6 +374,89 @@ export function notificationText(type, actorName) {
     mention: `ذكرك ${name} في منشور`,
     direct_message: `أرسل لك ${name} رسالة خاصة`
   }[type] || `لديك إشعار جديد من ${name}`;
+}
+
+
+// --- Direct messages / communities (pure, unit-tested) ---
+
+export const MAX_DIRECT_MESSAGE_LENGTH = 10000;
+export const COMMUNITY_SLUG_PATTERN = /^[a-z0-9][a-z0-9_-]{2,29}$/;
+export const RESERVED_COMMUNITY_SLUGS = new Set([
+  'admin', 'api', 'auth', 'login', 'register', 'settings', 'bookmarks',
+  'search', 'tag', 'tags', 'trending', 'explore', 'notifications',
+  'messages', 'communities', 'c', 'u', 'p', 'privacy', 'about', 'help',
+  'support', '3bot', 'blog', 'new', 'create'
+]);
+
+export function validateCommunitySlug(value) {
+  const slug = String(value ?? '').trim().toLowerCase();
+  if (!COMMUNITY_SLUG_PATTERN.test(slug) || RESERVED_COMMUNITY_SLUGS.has(slug)) return null;
+  return slug;
+}
+
+export function validateCommunityInput({ name, slug, description, visibility } = {}) {
+  const cleanName = String(name ?? '').trim().replace(/\s+/g, ' ');
+  if (!cleanName || [...cleanName].length > 60) return { error: 'اكتب اسم مجتمع لا يتجاوز 60 حرفًا.' };
+  const cleanSlug = validateCommunitySlug(slug);
+  if (!cleanSlug) return { error: 'معرّف المجتمع يجب أن يكون 3 إلى 30 حرفًا إنجليزيًا صغيرًا أو رقمًا أو شرطة، وألا يكون محجوزًا.' };
+  const cleanDescription = String(description ?? '').trim();
+  if ([...cleanDescription].length > 500) return { error: 'وصف المجتمع يجب ألا يتجاوز 500 حرف.' };
+  if (!['public', 'private'].includes(visibility)) return { error: 'اختر خصوصية المجتمع: عام أو خاص.' };
+  return { name: cleanName, slug: cleanSlug, description: cleanDescription, visibility };
+}
+
+// Returns null when sending is allowed, else a stable reason code. A mute
+// never blocks sending (it only silences the recipient's notifications and
+// unread counter); a block in either direction, a ban on either side, and
+// a protected recipient who neither approved the sender as a follower nor
+// follows the sender all block it.
+export function directMessageBlockReason({
+  isSelf = false, senderBanned = false, recipientBanned = false,
+  blockedBySender = false, blockedByRecipient = false,
+  recipientProtected = false, senderApprovedFollower = false,
+  recipientFollowsSender = false
+} = {}) {
+  if (isSelf) return 'self';
+  if (senderBanned) return 'sender_banned';
+  if (recipientBanned) return 'recipient_banned';
+  if (blockedBySender) return 'blocked_by_sender';
+  if (blockedByRecipient) return 'blocked_by_recipient';
+  if (recipientProtected && !senderApprovedFollower && !recipientFollowsSender) return 'protected';
+  return null;
+}
+
+export function validateDirectMessage(content, mediaType = null) {
+  const text = String(content ?? '').trim();
+  if (mediaType != null && !['image', 'video'].includes(mediaType)) return 'نوع وسائط الرسالة غير صالح.';
+  if (!text && !mediaType) return 'اكتب رسالة أو أرفق صورة أو فيديو أولًا.';
+  if ([...text].length > MAX_DIRECT_MESSAGE_LENGTH) {
+    return `الرسالة أطول من الحد المسموح (${MAX_DIRECT_MESSAGE_LENGTH} حرف). اختصرها ثم حاول مجددًا.`;
+  }
+  return null;
+}
+
+// Who may read a community's posts and member list. Public communities are
+// readable by anyone; private ones only by approved members and the admin.
+// An admin-hidden community is readable by the admin alone.
+export function canViewCommunity({ visibility, isHidden = false, isMember = false, isAdmin = false } = {}) {
+  if (isAdmin) return true;
+  if (isHidden) return false;
+  if (visibility === 'public') return true;
+  return visibility === 'private' && Boolean(isMember);
+}
+
+export const COMMUNITY_ROLES = ['owner', 'moderator', 'member'];
+
+// Moderation hierarchy: the owner manages everyone; a moderator manages
+// plain members and join requests, never the owner or fellow moderators.
+export function canModerateCommunityMember(actorRole, targetRole) {
+  if (actorRole === 'owner') return targetRole !== 'owner';
+  if (actorRole === 'moderator') return targetRole === 'member';
+  return false;
+}
+
+export function communityRoleLabel(role) {
+  return { owner: 'المالك', moderator: 'مشرف', member: 'عضو' }[role] || 'عضو';
 }
 
 // Escape LIKE wildcards so a search for "100%" or "a_b" stays literal.
@@ -395,6 +490,10 @@ export function canRepostOrQuote(row) {
   if (!row) return false;
   if (Number(row.isHidden) || Number(row.authorBanned)) return false;
   if (Number(row.authorProtected)) return false;
+  // Community posts (public or private) are exclusive to their community:
+  // never reposted or quoted anywhere, so they cannot be carried into the
+  // home feed, a profile, or another community.
+  if ((row.communityId ?? row.community_id) != null) return false;
   if ((row.parentPostId ?? row.parent_post_id) != null) return false;
   return true;
 }
@@ -420,7 +519,8 @@ export function isPostChainVisibleTo(chain, { isAdmin = false, ignoreMute = fals
     isAdmin,
     isApprovedFollower: Boolean(row.isApprovedFollower),
     isMuted: ignoreMute ? false : Boolean(Number(row.authorMutedByViewer || 0)),
-    isBlockedEither: Boolean(Number(row.authorBlockedEither || 0))
+    isBlockedEither: Boolean(Number(row.authorBlockedEither || 0)),
+    isCommunityMember: Boolean(Number(row.viewerIsCommunityMember || 0))
   }));
 }
 
@@ -995,6 +1095,56 @@ async function initializeSchema(db) {
     CONSTRAINT fk_notifications_actor FOREIGN KEY (actor_id) REFERENCES users(id) ON DELETE CASCADE,
     CONSTRAINT fk_notifications_post FOREIGN KEY (post_id) REFERENCES posts(id) ON DELETE CASCADE
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
+  // Direct messages + communities. Additive only. A conversation is the
+  // pair of users on direct_messages (no separate table); deleting either
+  // account cascades its messages. posts.community_id is added by
+  // ensureCommunityIdColumn without a foreign key (TiDB-safe on existing
+  // tables); membership/ownership cleanup is enforced in the routes, and
+  // deleting a community deletes its posts first.
+  await db.query(`CREATE TABLE IF NOT EXISTS direct_messages (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    sender_id BIGINT UNSIGNED NOT NULL,
+    recipient_id BIGINT UNSIGNED NOT NULL,
+    content MEDIUMTEXT NOT NULL,
+    media_type ENUM('image','video') NULL,
+    media_url VARCHAR(512) NULL,
+    media_public_id VARCHAR(255) NULL,
+    read_at TIMESTAMP NULL DEFAULT NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_dm_sender_created (sender_id, created_at, id),
+    INDEX idx_dm_recipient_unread (recipient_id, read_at, sender_id),
+    INDEX idx_dm_pair (sender_id, recipient_id, id),
+    CONSTRAINT fk_dm_sender FOREIGN KEY (sender_id) REFERENCES users(id) ON DELETE CASCADE,
+    CONSTRAINT fk_dm_recipient FOREIGN KEY (recipient_id) REFERENCES users(id) ON DELETE CASCADE
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
+  await db.query(`CREATE TABLE IF NOT EXISTS communities (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    slug VARCHAR(30) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+    name VARCHAR(60) NOT NULL,
+    description VARCHAR(500) NULL,
+    visibility ENUM('public','private') NOT NULL DEFAULT 'public',
+    owner_id BIGINT UNSIGNED NOT NULL,
+    is_hidden TINYINT(1) NOT NULL DEFAULT 0,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE KEY uq_communities_slug (slug),
+    INDEX idx_communities_owner (owner_id),
+    INDEX idx_communities_visibility_created (visibility, is_hidden, created_at),
+    CONSTRAINT fk_communities_owner FOREIGN KEY (owner_id) REFERENCES users(id) ON DELETE CASCADE
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
+  await db.query(`CREATE TABLE IF NOT EXISTS community_members (
+    community_id BIGINT UNSIGNED NOT NULL,
+    user_id BIGINT UNSIGNED NOT NULL,
+    role ENUM('owner','moderator','member') NOT NULL DEFAULT 'member',
+    status ENUM('pending','approved','invited','banned') NOT NULL DEFAULT 'approved',
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP ON UPDATE CURRENT_TIMESTAMP,
+    PRIMARY KEY (community_id, user_id),
+    INDEX idx_community_members_user (user_id, status),
+    INDEX idx_community_members_status (community_id, status, created_at),
+    CONSTRAINT fk_community_members_community FOREIGN KEY (community_id) REFERENCES communities(id) ON DELETE CASCADE,
+    CONSTRAINT fk_community_members_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
+  await ensureCommunityIdColumn(db);
   await ensureReplyPolicyColumn(db);
   await ensureMediaPublicIdColumn(db);
   await ensureIsHiddenColumn(db);
@@ -1004,6 +1154,29 @@ async function initializeSchema(db) {
   await ensureUserProfileColumns(db);
   await ensureContentColumnType(db);
   await ensurePostIndexes(db);
+}
+
+async function ensureCommunityIdColumn(db) {
+  const [rows] = await db.query(
+    `SELECT COUNT(*) AS count
+     FROM information_schema.COLUMNS
+     WHERE TABLE_SCHEMA = DATABASE()
+       AND TABLE_NAME = 'posts'
+       AND COLUMN_NAME = 'community_id'`
+  );
+  if (Number(rows[0]?.count || 0) === 0) {
+    await db.query('ALTER TABLE posts ADD COLUMN community_id BIGINT UNSIGNED NULL');
+  }
+  const [indexRows] = await db.query(
+    `SELECT COUNT(*) AS count
+     FROM information_schema.STATISTICS
+     WHERE TABLE_SCHEMA = DATABASE()
+       AND TABLE_NAME = 'posts'
+       AND INDEX_NAME = 'idx_posts_community_created'`
+  );
+  if (Number(indexRows[0]?.count || 0) === 0) {
+    await db.query('ALTER TABLE posts ADD INDEX idx_posts_community_created (community_id, created_at, id)');
+  }
 }
 
 async function ensureReplyPolicyColumn(db) {
@@ -1565,6 +1738,11 @@ export function buildAccountExport({ user, posts = [], votes = [], social = {}, 
     mediaUrl: post.mediaUrl ?? post.media_url ?? null,
     isHidden: Boolean(Number(post.isHidden ?? post.is_hidden ?? 0)),
     replyPolicy: validateReplyPolicy(post.replyPolicy ?? post.reply_policy) || 'everyone',
+    community: post.community
+      ? { slug: post.community.slug, name: post.community.name, visibility: post.community.visibility }
+      : ((post.communityId ?? post.community_id) != null
+        ? { id: String(post.communityId ?? post.community_id) }
+        : null),
     hashtags: Array.isArray(post.hashtags) ? post.hashtags : [],
     createdAt: isoOrNull(post.createdAt ?? post.created_at),
     options: (post.options || []).map((option) => ({
@@ -1625,6 +1803,24 @@ export function buildAccountExport({ user, posts = [], votes = [], social = {}, 
     bookmarks: (social.bookmarks || []).map((row) => ({
       postId: String(row.postId ?? row.post_id),
       folderId: (row.folderId ?? row.folder_id) != null ? String(row.folderId ?? row.folder_id) : null,
+      createdAt: isoOrNull(row.createdAt ?? row.created_at)
+    })),
+    directMessages: (social.directMessages || []).map((row) => ({
+      id: String(row.id),
+      direction: row.direction,
+      otherUsername: row.otherUsername ?? row.other_username ?? null,
+      content: row.content,
+      mediaType: row.mediaType ?? row.media_type ?? null,
+      mediaUrl: row.mediaUrl ?? row.media_url ?? null,
+      readAt: isoOrNull(row.readAt ?? row.read_at),
+      createdAt: isoOrNull(row.createdAt ?? row.created_at)
+    })),
+    communities: (social.communities || []).map((row) => ({
+      slug: row.slug,
+      name: row.name,
+      visibility: row.visibility,
+      role: row.role,
+      status: row.status,
       createdAt: isoOrNull(row.createdAt ?? row.created_at)
     })),
     notifications: (social.notifications || []).map((row) => ({
@@ -1947,13 +2143,18 @@ function notificationVisibleSql(recipientId) {
         AND NOT EXISTS (SELECT 1 FROM user_blocks npb
           WHERE (npb.blocker_id = ? AND npb.blocked_id = p.author_id)
              OR (npb.blocker_id = p.author_id AND npb.blocked_id = ?))
+        AND (p.community_id IS NULL OR EXISTS (
+          SELECT 1 FROM communities nc WHERE nc.id = p.community_id AND nc.is_hidden = 0
+            AND (nc.visibility = 'public' OR EXISTS (
+              SELECT 1 FROM community_members ncm
+              WHERE ncm.community_id = nc.id AND ncm.user_id = ? AND ncm.status = 'approved'))))
         ${ancestorFilter ? `AND ${ancestorFilter.condition}` : ''}
       ))
     )`;
   const params = [
     recipientId, recipientId, recipientId,
     recipientId, recipientId, recipientId,
-    recipientId, recipientId, recipientId,
+    recipientId, recipientId, recipientId, recipientId,
     ...(ancestorFilter ? ancestorFilter.params : [])
   ];
   return { cte: ancestorFilter?.cte || null, cteParams: ancestorFilter?.cteParams || [], sql, params };
@@ -1969,6 +2170,24 @@ async function unreadNotificationCountFor(recipientId) {
      LEFT JOIN users pu ON pu.id = p.author_id
      WHERE n.recipient_id = ? AND n.read_at IS NULL AND ${visible.sql}`,
     [...visible.cteParams, String(recipientId), ...visible.params]
+  );
+  return Number(row?.count || 0);
+}
+
+// Unread direct messages for the header badge. Messages from muted
+// senders are delivered but never counted (and never notified); blocked
+// or banned senders cannot send, and their older unread rows stop
+// counting while the block/ban stands.
+async function unreadMessageCountFor(recipientId) {
+  const [[row]] = await pool.execute(
+    `SELECT COUNT(*) AS count FROM direct_messages dm
+     JOIN users su ON su.id = dm.sender_id
+     WHERE dm.recipient_id = ? AND dm.read_at IS NULL AND su.is_banned = 0
+       AND NOT EXISTS (SELECT 1 FROM user_mutes mm WHERE mm.muter_id = ? AND mm.muted_id = dm.sender_id)
+       AND NOT EXISTS (SELECT 1 FROM user_blocks mb
+         WHERE (mb.blocker_id = ? AND mb.blocked_id = dm.sender_id)
+            OR (mb.blocker_id = dm.sender_id AND mb.blocked_id = ?))`,
+    [String(recipientId), String(recipientId), String(recipientId), String(recipientId)]
   );
   return Number(row?.count || 0);
 }
@@ -2362,6 +2581,20 @@ const quoteLimiter = dbRateLimit({
 });
 // Search/tag/trending scan post text, so they get their own ceiling on
 // top of the general API limiter.
+const directMessageLimiter = dbRateLimit({
+  scope: 'direct-message',
+  windowMs: 15 * 60 * 1000,
+  limit: 60,
+  message: 'رسائل كثيرة خلال فترة قصيرة. حاول مجددًا بعد قليل.',
+  keysFor: (req) => [`ip:${requestIp(req)}`, req.currentUser ? `user:${req.currentUser.id}` : null]
+});
+const communityCreateLimiter = dbRateLimit({
+  scope: 'community-create',
+  windowMs: 60 * 60 * 1000,
+  limit: 5,
+  message: 'أنشأت مجتمعات كثيرة خلال فترة قصيرة. حاول مجددًا بعد ساعة.',
+  keysFor: (req) => [`ip:${requestIp(req)}`, req.currentUser ? `user:${req.currentUser.id}` : null]
+});
 const searchLimiter = dbRateLimit({
   scope: 'search',
   windowMs: 15 * 60 * 1000,
@@ -2396,6 +2629,14 @@ function mapPost(post, optionsByPost, { excerpt = true } = {}) {
     parentPostId: post.parentPostId != null ? String(post.parentPostId) : null,
     quotedPostId: post.quotedPostId != null ? String(post.quotedPostId) : null,
     quotedPost: post.quotedPost || null,
+    community: post.communityId != null
+      ? {
+          id: String(post.communityId),
+          slug: post.communitySlug || null,
+          name: post.communityName || null,
+          visibility: post.communityVisibility || null
+        }
+      : null,
     isReply: post.parentPostId != null,
     replyCount: Number(post.replyCount || 0),
     likeCount: Number(post.likeCount || 0),
@@ -2469,7 +2710,7 @@ function postSelectSql(viewer, { countAllReplies = false } = {}) {
           ${quoteRelation ? `AND ${quoteRelation.sql}` : ''})`;
   if (quoteProtected) params.push(...quoteProtected.params);
   if (quoteRelation) params.push(...quoteRelation.params);
-  params.push(viewerId, viewerId, viewerId, viewerId, viewerId, viewerId, viewerId, viewerId, viewerId);
+  params.push(viewerId, viewerId, viewerId, viewerId, viewerId, viewerId, viewerId, viewerId, viewerId, viewerId);
   const sql = `p.id, p.parent_post_id AS parentPostId, p.quoted_post_id AS quotedPostId,
             p.reply_policy AS replyPolicy,
             p.post_type AS type, p.content, p.media_url AS mediaUrl,
@@ -2490,7 +2731,14 @@ function postSelectSql(viewer, { countAllReplies = false } = {}) {
             EXISTS (SELECT 1 FROM user_blocks ube WHERE ube.blocker_id = p.author_id AND ube.blocked_id = ?) AS authorBlocksViewer,
             EXISTS (SELECT 1 FROM follows afv WHERE afv.follower_id = p.author_id AND afv.following_id = ? AND afv.status = 'approved') AS authorFollowsViewer,
             EXISTS (SELECT 1 FROM follows vfa WHERE vfa.follower_id = ? AND vfa.following_id = p.author_id AND vfa.status = 'approved') AS viewerFollowsAuthor,
-            (p.author_id IS NOT NULL AND p.author_id = ?) AS viewerIsAuthor`;
+            (p.author_id IS NOT NULL AND p.author_id = ?) AS viewerIsAuthor,
+            p.community_id AS communityId,
+            (SELECT c.slug FROM communities c WHERE c.id = p.community_id) AS communitySlug,
+            (SELECT c.name FROM communities c WHERE c.id = p.community_id) AS communityName,
+            (SELECT c.visibility FROM communities c WHERE c.id = p.community_id) AS communityVisibility,
+            (SELECT c.is_hidden FROM communities c WHERE c.id = p.community_id) AS communityHidden,
+            EXISTS (SELECT 1 FROM community_members cmv
+              WHERE cmv.community_id = p.community_id AND cmv.user_id = ? AND cmv.status = 'approved') AS viewerIsCommunityMember`;
   return { sql, params };
 }
 
@@ -2528,7 +2776,8 @@ async function enrichPosts(rows, viewer, { excerpt = true } = {}) {
       if (!isPostVisibleTo(row, {
         isOwner, isAdmin: Boolean(viewer?.isAdmin), isApprovedFollower: approved,
         isMuted: Boolean(Number(row.authorMutedByViewer || 0)),
-        isBlockedEither: Boolean(Number(row.authorBlockedByViewer || 0) || Number(row.authorBlocksViewer || 0))
+        isBlockedEither: Boolean(Number(row.authorBlockedByViewer || 0) || Number(row.authorBlocksViewer || 0)),
+        isCommunityMember: Boolean(Number(row.viewerIsCommunityMember || 0))
       })) continue;
       row.canViewerReply = canReplyUnderPolicy(row.replyPolicy, {
         isOwner, isAdmin: Boolean(viewer?.isAdmin),
@@ -2626,13 +2875,18 @@ function ancestorVisibleSql(viewer, seed = null) {
         OR EXISTS (SELECT 1 FROM user_blocks ab
           WHERE (ab.blocker_id = ? AND ab.blocked_id = ap.author_id)
              OR (ab.blocker_id = ap.author_id AND ab.blocked_id = ?))
+        OR (ap.community_id IS NOT NULL AND NOT EXISTS (
+          SELECT 1 FROM communities ac WHERE ac.id = ap.community_id AND ac.is_hidden = 0
+            AND (ac.visibility = 'public' OR EXISTS (
+              SELECT 1 FROM community_members acm
+              WHERE acm.community_id = ac.id AND acm.user_id = ? AND acm.status = 'approved'))))
       )
     )`;
   return {
     cte,
     cteParams: seed?.params || [],
     condition,
-    params: [viewerId, viewerId, viewerId, viewerId, viewerId, viewerId, viewerId]
+    params: [viewerId, viewerId, viewerId, viewerId, viewerId, viewerId, viewerId, viewerId]
   };
 }
 
@@ -2649,6 +2903,13 @@ async function loadPostsWithOptions(limit, {
   hashtagTag = null,
   searchText = null,
   discovery = false,
+  // Community scope: 'member' (discovery default) shows community posts
+  // only to approved members of that community; 'specific' restricts to
+  // communityId (the community page, already visibility-checked);
+  // 'all' is for the admin list, the owner's export, and reply lists
+  // whose parent was already visibility-checked.
+  communityScope = 'member',
+  communityId = null,
   viewer = { userId: null, isAdmin: false }
 } = {}) {
   const conditions = [];
@@ -2687,6 +2948,19 @@ async function loadPostsWithOptions(limit, {
   if (authorId != null) {
     conditions.push('p.author_id = ?');
     params.push(String(authorId));
+  }
+  if (communityScope === 'specific') {
+    conditions.push('p.community_id = ?');
+    params.push(String(communityId));
+  } else if (communityScope === 'member' && !viewer.isAdmin) {
+    // Community posts never leak into discovery for non-members, public
+    // communities included; members see them tagged with the community.
+    // An admin-hidden community's posts are excluded for everyone else.
+    conditions.push(`(p.community_id IS NULL OR EXISTS (
+      SELECT 1 FROM communities dc WHERE dc.id = p.community_id AND dc.is_hidden = 0
+        AND EXISTS (SELECT 1 FROM community_members dcm
+          WHERE dcm.community_id = dc.id AND dcm.user_id = ? AND dcm.status = 'approved')))`);
+    params.push(viewer.userId || null);
   }
   if (hashtagTag != null) {
     conditions.push('h.tag = ?');
@@ -2755,7 +3029,7 @@ async function loadFeedWithReposts(limit, { cursor = null, authorId = null, view
   const cursorRank = cursor?.kind === 'repost' ? 1 : 0;
   const cursorDate = cursor ? new Date(cursor.createdAtMs) : null;
 
-  const postConditions = ['p.parent_post_id IS NULL'];
+  const postConditions = ['p.parent_post_id IS NULL', 'p.community_id IS NULL'];
   if (!includeHiddenPosts) {
     postConditions.push('p.is_hidden = 0', '(p.author_id IS NULL OR COALESCE(u.is_banned, 0) = 0)');
   }
@@ -2793,7 +3067,7 @@ async function loadFeedWithReposts(limit, { cursor = null, authorId = null, view
     [...postSelect.params, ...postParams, fetchLimit]
   );
 
-  const repostConditions = ['p.is_hidden = 0', 'p.parent_post_id IS NULL',
+  const repostConditions = ['p.is_hidden = 0', 'p.parent_post_id IS NULL', 'p.community_id IS NULL',
     '(p.author_id IS NULL OR COALESCE(u.is_banned, 0) = 0)',
     'COALESCE(ru.is_banned, 0) = 0'];
   const repostParams = [];
@@ -2896,6 +3170,13 @@ async function visibleHashtagCounts(viewer, { tag = null, tagLike = null, sinceD
   if (relation) {
     conditions.push(relation.sql);
     params.push(...relation.params);
+  }
+  if (!viewer.isAdmin) {
+    conditions.push(`(p.community_id IS NULL OR EXISTS (
+      SELECT 1 FROM communities hc WHERE hc.id = p.community_id AND hc.is_hidden = 0
+        AND EXISTS (SELECT 1 FROM community_members hcm
+          WHERE hcm.community_id = hc.id AND hcm.user_id = ? AND hcm.status = 'approved')))`);
+    params.push(viewer.userId || null);
   }
   const seedConditions = ['sp.parent_post_id IS NOT NULL'];
   const seedParams = [];
@@ -3073,7 +3354,8 @@ app.get('/api/auth/me', async (req, res) => {
   try {
     const user = isUserAuthEnabled() ? await loadCurrentUser(req) : null;
     const unreadNotificationCount = user ? await unreadNotificationCountFor(user.id) : 0;
-    res.json({ user, admin: Boolean(readAdminSession(req)), accountsEnabled: isUserAuthEnabled(), turnstileSiteKey: evaluateTurnstileConfig().siteKey, unreadNotificationCount });
+    const unreadMessageCount = user ? await unreadMessageCountFor(user.id) : 0;
+    res.json({ user, admin: Boolean(readAdminSession(req)), accountsEnabled: isUserAuthEnabled(), turnstileSiteKey: evaluateTurnstileConfig().siteKey, unreadNotificationCount, unreadMessageCount });
   } catch {
     res.status(500).json({ error: 'تعذر التحقق من تسجيل الدخول الآن.' });
   }
@@ -3279,6 +3561,7 @@ app.get('/api/auth/export', requireUser, accountExportLimiter, async (req, res) 
     if (!userRows.length) return res.status(404).json({ error: 'الحساب غير موجود.' });
     const { posts } = await loadPostsWithOptions(1000, {
       authorId: req.currentUser.id, includeHidden: true, excerpt: false, includeReplies: true,
+      communityScope: 'all',
       viewer: { userId: req.currentUser.id, isAdmin: false }
     });
     const [likes] = await pool.execute(
@@ -3335,9 +3618,26 @@ app.get('/api/auth/export', requireUser, accountExportLimiter, async (req, res) 
        WHERE n.recipient_id = ? ORDER BY n.created_at DESC, n.id DESC LIMIT 1000`,
       [req.currentUser.id]
     );
+    const [directMessages] = await pool.execute(
+      `SELECT dm.id, dm.content, dm.media_type AS mediaType, dm.media_url AS mediaUrl,
+              dm.read_at AS readAt, dm.created_at AS createdAt,
+              CASE WHEN dm.sender_id = ? THEN 'sent' ELSE 'received' END AS direction,
+              ou.username AS otherUsername
+       FROM direct_messages dm
+       JOIN users ou ON ou.id = CASE WHEN dm.sender_id = ? THEN dm.recipient_id ELSE dm.sender_id END
+       WHERE dm.sender_id = ? OR dm.recipient_id = ?
+       ORDER BY dm.created_at DESC, dm.id DESC LIMIT 1000`,
+      [req.currentUser.id, req.currentUser.id, req.currentUser.id, req.currentUser.id]
+    );
+    const [communities] = await pool.execute(
+      `SELECT c.slug, c.name, c.visibility, cm.role, cm.status, cm.created_at AS createdAt
+       FROM community_members cm JOIN communities c ON c.id = cm.community_id
+       WHERE cm.user_id = ? ORDER BY cm.created_at DESC LIMIT 1000`,
+      [req.currentUser.id]
+    );
     const payload = buildAccountExport({
       user: userRows[0], posts, votes,
-      social: { likes, reposts, following, followers, muted, blocked, bookmarkFolders, bookmarks, notifications }
+      social: { likes, reposts, following, followers, muted, blocked, bookmarkFolders, bookmarks, notifications, directMessages, communities }
     });
     res.setHeader('Content-Disposition', `attachment; filename="3bot-blog-${req.currentUser.username}-export.json"`);
     res.type('application/json').send(JSON.stringify(payload, null, 2));
@@ -3372,13 +3672,35 @@ app.post('/api/auth/delete-account', requireUser, accountDeleteLimiter, async (r
     }
     // Collect owned media before rows disappear; remote assets are released
     // after commit under the H1 reference rules (shared assets survive).
+    // Communities this account owns are deleted with it (including other
+    // members' posts inside them); memberships elsewhere cascade, and
+    // direct messages cascade with the account row. Media from all of
+    // these is collected for release after commit.
+    const [ownedCommunities] = await connection.execute(
+      'SELECT id FROM communities WHERE owner_id = ?',
+      [req.currentUser.id]
+    );
+    let communityPostIds = [];
+    if (ownedCommunities.length) {
+      const placeholders = ownedCommunities.map(() => '?').join(',');
+      const [communityPosts] = await connection.query(
+        `SELECT id FROM posts WHERE community_id IN (${placeholders})`,
+        ownedCommunities.map((row) => String(row.id))
+      );
+      communityPostIds = communityPosts.map((row) => row.id);
+    }
+    const [dmMedia] = await connection.execute(
+      'SELECT media_public_id AS publicId, media_type AS mediaType FROM direct_messages WHERE sender_id = ? AND media_public_id IS NOT NULL',
+      [req.currentUser.id]
+    );
     const [ownPosts] = await connection.execute(
       'SELECT id FROM posts WHERE author_id = ?',
       [req.currentUser.id]
     );
     // Replies by other users under this account's posts go with them, so
     // their media is collected for release too.
-    const subtree = await collectPostSubtree(connection, ownPosts.map((row) => row.id));
+    const subtree = await collectPostSubtree(connection,
+      [...ownPosts.map((row) => row.id), ...communityPostIds]);
     const postMedia = subtree
       .filter((row) => row.mediaPublicId)
       .map((row) => ({ publicId: row.mediaPublicId, type: row.postType }));
@@ -3390,6 +3712,7 @@ app.post('/api/auth/delete-account', requireUser, accountDeleteLimiter, async (r
     for (const item of [
       ...postMedia,
       ...ownedMedia.map((row) => ({ publicId: row.publicId, type: row.resourceType })),
+      ...dmMedia.map((row) => ({ publicId: row.publicId, type: row.mediaType })),
       ...(rows[0].avatarPublicId ? [{ publicId: rows[0].avatarPublicId, type: 'image' }] : [])
     ]) {
       if (item.publicId && !seen.has(item.publicId)) {
@@ -3418,7 +3741,15 @@ app.post('/api/auth/delete-account', requireUser, accountDeleteLimiter, async (r
     // Posts cascade to poll options, votes on them, and reports about them.
     // The subtree covers this account's posts and replies plus other users'
     // replies nested under them.
-    await deletePostSubtree(connection, ownPosts.map((row) => row.id));
+    await deletePostSubtree(connection,
+      [...ownPosts.map((row) => row.id), ...communityPostIds]);
+    if (ownedCommunities.length) {
+      const placeholders = ownedCommunities.map(() => '?').join(',');
+      await connection.query(
+        `DELETE FROM communities WHERE id IN (${placeholders})`,
+        ownedCommunities.map((row) => String(row.id))
+      );
+    }
     await connection.execute('DELETE FROM users WHERE id = ?', [req.currentUser.id]);
     await insertAudit(connection, {
       actor: `user:${req.currentUser.id}`,
@@ -3543,7 +3874,7 @@ app.get('/api/users/:username', async (req, res) => {
       muteFilter: false
     });
     const [[countRow]] = await pool.execute(
-      'SELECT COUNT(*) AS count FROM posts WHERE author_id = ? AND is_hidden = 0 AND parent_post_id IS NULL',
+      'SELECT COUNT(*) AS count FROM posts WHERE author_id = ? AND is_hidden = 0 AND parent_post_id IS NULL AND community_id IS NULL',
       [String(row.id)]
     );
     res.json({
@@ -3952,6 +4283,7 @@ app.get('/api/search', searchLimiter, async (req, res) => {
     });
     let users = [];
     let hashtags = [];
+    let communities = [];
     if (!page.cursor) {
       const like = `%${escapeLikePattern(parsed.kind === 'hashtag' ? parsed.tag : parsed.query.replace(/^@/, ''))}%`;
       const viewerId = viewer.userId || null;
@@ -3975,8 +4307,11 @@ app.get('/api/search', searchLimiter, async (req, res) => {
         tagLike: parsed.kind === 'hashtag' ? parsed.tag : parsed.query.replace(/^#/, ''),
         limit: 20
       });
+      if (parsed.kind === 'text') {
+        communities = await searchCommunities(viewer, parsed.query.replace(/^@/, ''), 20);
+      }
     }
-    res.json({ query: parsed.query, kind: parsed.kind, tag: parsed.tag, posts, nextCursor, users, hashtags });
+    res.json({ query: parsed.query, kind: parsed.kind, tag: parsed.tag, posts, nextCursor, users, hashtags, communities });
   } catch {
     res.status(500).json({ error: 'تعذر تنفيذ البحث الآن. حاول مجددًا.' });
   }
@@ -4120,6 +4455,961 @@ app.post('/api/notifications/:id/read', requireUser, socialActionLimiter, async 
     res.json({ ok: true, unreadCount: await unreadNotificationCountFor(req.currentUser.id) });
   } catch {
     res.status(500).json({ error: 'تعذر تعليم الإشعار كمقروء الآن.' });
+  }
+});
+
+// --- Direct messages (private, participants only) ---
+// There is deliberately no admin route that reads message content: the
+// admin panel never lists conversations or messages. A conversation is
+// only ever loaded for one of its two participants.
+
+function mapDirectMessage(row, viewerId) {
+  return {
+    id: String(row.id),
+    senderId: String(row.senderId),
+    recipientId: String(row.recipientId),
+    mine: String(row.senderId) === String(viewerId),
+    content: row.content,
+    mediaType: row.mediaType || null,
+    mediaUrl: row.mediaUrl || null,
+    mediaDisplayUrl: row.mediaUrl
+      ? cloudinaryDisplayUrl(row.mediaUrl, row.mediaType === 'video' ? 'video' : 'image', 1200)
+      : null,
+    mediaPosterUrl: row.mediaType === 'video' && row.mediaUrl ? cloudinaryPosterUrl(row.mediaUrl) : null,
+    readAt: row.readAt instanceof Date ? row.readAt.toISOString() : row.readAt,
+    createdAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : row.createdAt
+  };
+}
+
+async function directMessageGate(senderId, target) {
+  const relation = await relationState(senderId, target.id);
+  const [followRows] = await pool.execute(
+    `SELECT follower_id AS followerId FROM follows
+     WHERE status = 'approved'
+       AND ((follower_id = ? AND following_id = ?) OR (follower_id = ? AND following_id = ?))`,
+    [String(senderId), String(target.id), String(target.id), String(senderId)]
+  );
+  const reason = directMessageBlockReason({
+    isSelf: String(senderId) === String(target.id),
+    recipientBanned: isBannedUserRow(target),
+    blockedBySender: relation.blockedByViewer,
+    blockedByRecipient: relation.blocksViewer,
+    recipientProtected: Boolean(Number(target.isProtected)),
+    senderApprovedFollower: followRows.some((row) => String(row.followerId) === String(senderId)),
+    recipientFollowsSender: followRows.some((row) => String(row.followerId) === String(target.id))
+  });
+  return { reason, relation };
+}
+
+function directMessageGateError(res, reason) {
+  if (reason === 'self') return res.status(400).json({ error: 'لا يمكنك مراسلة نفسك.' });
+  if (reason === 'recipient_banned') return res.status(404).json({ error: 'هذا المستخدم غير موجود.' });
+  if (reason === 'blocked_by_sender') {
+    return res.status(403).json({ error: 'أنت حاظر هذا الحساب. ألغِ الحظر أولًا إن أردت مراسلته.' });
+  }
+  if (reason === 'protected') {
+    return res.status(403).json({ error: 'هذا حساب محمي، ولا يستقبل الرسائل إلا من متابعيه المعتمدين أو من يتابعهم.' });
+  }
+  return res.status(403).json({ error: 'لا يمكن إرسال رسالة إلى هذا الحساب.' });
+}
+
+app.get('/api/messages', requireUser, async (req, res) => {
+  try {
+    const me = req.currentUser.id;
+    const [rows] = await pool.query(
+      `SELECT dm.id, dm.sender_id AS senderId, dm.recipient_id AS recipientId,
+              dm.content, dm.media_type AS mediaType, dm.read_at AS readAt,
+              dm.created_at AS createdAt,
+              ou.id AS otherId, ou.username AS otherUsername,
+              ou.display_name AS otherDisplayName, ou.avatar_url AS otherAvatarUrl,
+              COALESCE(ou.is_protected, 0) AS otherProtected,
+              COALESCE(ou.is_banned, 0) AS otherBanned,
+              (SELECT COUNT(*) FROM direct_messages um
+                WHERE um.sender_id = ou.id AND um.recipient_id = ? AND um.read_at IS NULL) AS unreadCount,
+              EXISTS (SELECT 1 FROM user_mutes mm WHERE mm.muter_id = ? AND mm.muted_id = ou.id) AS isMuted,
+              EXISTS (SELECT 1 FROM user_blocks mb WHERE mb.blocker_id = ? AND mb.blocked_id = ou.id) AS isBlocked
+       FROM direct_messages dm
+       JOIN users ou ON ou.id = CASE WHEN dm.sender_id = ? THEN dm.recipient_id ELSE dm.sender_id END
+       WHERE dm.id IN (
+         SELECT MAX(id) FROM direct_messages
+         WHERE sender_id = ? OR recipient_id = ?
+         GROUP BY CASE WHEN sender_id = ? THEN recipient_id ELSE sender_id END
+       )
+       ORDER BY dm.created_at DESC, dm.id DESC LIMIT 100`,
+      [me, me, me, me, me, me, me]
+    );
+    const conversations = rows.map((row) => {
+      const isMuted = Boolean(Number(row.isMuted || 0));
+      return {
+        user: publicUser({
+          id: row.otherId, username: row.otherUsername, displayName: row.otherDisplayName,
+          avatarUrl: row.otherAvatarUrl, isProtected: row.otherProtected
+        }),
+        lastMessage: {
+          id: String(row.id),
+          mine: String(row.senderId) === String(me),
+          excerpt: excerptContent(row.content, 120).text,
+          mediaType: row.mediaType || null,
+          createdAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : row.createdAt
+        },
+        // A muted sender's messages stay listed for the participant but
+        // never raise the unread counter.
+        unreadCount: isMuted || Number(row.otherBanned) ? 0 : Number(row.unreadCount || 0),
+        isMuted,
+        isBlocked: Boolean(Number(row.isBlocked || 0))
+      };
+    });
+    res.json({ conversations, unreadCount: await unreadMessageCountFor(me) });
+  } catch {
+    res.status(500).json({ error: 'تعذر تحميل المحادثات الآن.' });
+  }
+});
+
+app.get('/api/messages/unread-count', requireUser, async (req, res) => {
+  try {
+    res.json({ unreadCount: await unreadMessageCountFor(req.currentUser.id) });
+  } catch {
+    res.status(500).json({ error: 'تعذر تحميل عدد الرسائل الآن.' });
+  }
+});
+
+app.get('/api/messages/:username', requireUser, async (req, res) => {
+  const username = normalizeUsername(req.params.username);
+  const limit = parsePageLimit(req.query?.limit, 30, 50);
+  if (limit === null) return res.status(400).json({ error: 'معاملات الترقيم غير صالحة.' });
+  const beforeId = req.query?.before ? String(req.query.before) : null;
+  if (beforeId && !/^\d{1,20}$/.test(beforeId)) {
+    return res.status(400).json({ error: 'معاملات الترقيم غير صالحة.' });
+  }
+  try {
+    const target = await loadProfileTarget(username);
+    if (!target) return res.status(404).json({ error: 'هذا المستخدم غير موجود.' });
+    if (String(target.id) === String(req.currentUser.id)) {
+      return res.status(400).json({ error: 'لا يمكنك مراسلة نفسك.' });
+    }
+    const me = req.currentUser.id;
+    const conditions = ['((dm.sender_id = ? AND dm.recipient_id = ?) OR (dm.sender_id = ? AND dm.recipient_id = ?))'];
+    const params = [me, String(target.id), String(target.id), me];
+    if (beforeId) {
+      conditions.push('dm.id < ?');
+      params.push(beforeId);
+    }
+    const [rows] = await pool.query(
+      `SELECT dm.id, dm.sender_id AS senderId, dm.recipient_id AS recipientId,
+              dm.content, dm.media_type AS mediaType, dm.media_url AS mediaUrl,
+              dm.read_at AS readAt, dm.created_at AS createdAt
+       FROM direct_messages dm
+       WHERE ${conditions.join(' AND ')}
+       ORDER BY dm.id DESC LIMIT ?`,
+      [...params, limit + 1]
+    );
+    if (isBannedUserRow(target) && !rows.length && !beforeId) {
+      return res.status(404).json({ error: 'هذا المستخدم غير موجود.' });
+    }
+    const hasMore = rows.length > limit;
+    const pageRows = (hasMore ? rows.slice(0, limit) : rows).reverse();
+    if (!beforeId) {
+      // Opening the conversation marks its incoming messages (and their
+      // notifications) read.
+      await pool.execute(
+        'UPDATE direct_messages SET read_at = NOW() WHERE sender_id = ? AND recipient_id = ? AND read_at IS NULL',
+        [String(target.id), me]
+      );
+      await pool.execute(
+        "UPDATE notifications SET read_at = COALESCE(read_at, NOW()) WHERE recipient_id = ? AND actor_id = ? AND type = 'direct_message' AND read_at IS NULL",
+        [me, String(target.id)]
+      );
+      for (const row of pageRows) {
+        if (String(row.recipientId) === String(me) && !row.readAt) row.readAt = new Date();
+      }
+    }
+    const gate = await directMessageGate(me, target);
+    res.json({
+      user: publicUser(target),
+      messages: pageRows.map((row) => mapDirectMessage(row, me)),
+      nextBeforeId: hasMore && pageRows.length ? String(pageRows[0].id) : null,
+      canSend: !gate.reason,
+      sendBlockReason: gate.reason,
+      isMuted: gate.relation.isMuted,
+      isBlocked: gate.relation.blockedByViewer,
+      unreadCount: await unreadMessageCountFor(me)
+    });
+  } catch {
+    res.status(500).json({ error: 'تعذر تحميل المحادثة الآن.' });
+  }
+});
+
+app.post('/api/messages/:username/read', requireUser, socialActionLimiter, async (req, res) => {
+  const username = normalizeUsername(req.params.username);
+  try {
+    const target = await loadProfileTarget(username);
+    if (!target) return res.status(404).json({ error: 'هذا المستخدم غير موجود.' });
+    await pool.execute(
+      'UPDATE direct_messages SET read_at = NOW() WHERE sender_id = ? AND recipient_id = ? AND read_at IS NULL',
+      [String(target.id), req.currentUser.id]
+    );
+    res.json({ ok: true, unreadCount: await unreadMessageCountFor(req.currentUser.id) });
+  } catch {
+    res.status(500).json({ error: 'تعذر تعليم الرسائل كمقروءة الآن.' });
+  }
+});
+
+app.post('/api/messages/:username', requireUser, directMessageLimiter, async (req, res) => {
+  const username = normalizeUsername(req.params.username);
+  const content = String(req.body?.content || '').trim();
+  const mediaType = req.body?.mediaType ? String(req.body.mediaType) : null;
+  const validationError = validateDirectMessage(content, mediaType);
+  if (validationError) return res.status(400).json({ error: validationError });
+  let mediaUrl = null;
+  let mediaPublicId = null;
+  const ownerKey = `user:${req.currentUser.id}`;
+  if (mediaType) {
+    mediaUrl = String(req.body?.mediaUrl || '').trim();
+    mediaPublicId = String(req.body?.mediaPublicId || '').trim();
+    if (!mediaUrl || !mediaPublicId) return res.status(400).json({ error: 'اختر ملف الوسائط المطلوب.' });
+    if (!mediaProvider()) return res.status(503).json({ error: 'رفع الوسائط غير متاح حاليًا لأن خدمة التخزين غير مُعدّة.' });
+    if (!isOwnedMediaAsset(mediaUrl, mediaPublicId, mediaType)) {
+      return res.status(400).json({ error: 'رابط الوسائط غير صالح أو لا ينتمي إلى حساب التخزين.' });
+    }
+    const prepared = await prepareSignedAttachment(mediaPublicId, ownerKey, mediaType)
+      .catch(() => ({ ok: false, status: 500, error: 'تعذر التحقق من الوسائط الآن. حاول مجددًا.' }));
+    if (!prepared.ok) return res.status(prepared.status).json({ error: prepared.error });
+  }
+  let connection;
+  try {
+    const target = await loadProfileTarget(username);
+    if (!target) return res.status(404).json({ error: 'هذا المستخدم غير موجود.' });
+    const gate = await directMessageGate(req.currentUser.id, target);
+    if (gate.reason) return directMessageGateError(res, gate.reason);
+    connection = await pool.getConnection();
+    await connection.beginTransaction();
+    // Re-check bans/blocks/protection under lock so a block or protection
+    // change landing mid-send still wins.
+    const [lockedUsers] = await connection.query(
+      'SELECT id, is_protected AS isProtected, is_banned AS isBanned FROM users WHERE id IN (?, ?) ORDER BY id FOR UPDATE',
+      [req.currentUser.id, String(target.id)]
+    );
+    const lockedTarget = lockedUsers.find((row) => String(row.id) === String(target.id));
+    const lockedSender = lockedUsers.find((row) => String(row.id) === String(req.currentUser.id));
+    if (!lockedTarget || !lockedSender || isBannedUserRow(lockedSender)) {
+      await connection.rollback();
+      return res.status(403).json({ error: 'لا يمكن إرسال رسالة الآن.' });
+    }
+    const [blockRows] = await connection.execute(
+      `SELECT blocker_id AS blockerId FROM user_blocks
+       WHERE (blocker_id = ? AND blocked_id = ?) OR (blocker_id = ? AND blocked_id = ?)`,
+      [req.currentUser.id, String(target.id), String(target.id), req.currentUser.id]
+    );
+    const [followRows] = await connection.execute(
+      `SELECT follower_id AS followerId FROM follows
+       WHERE status = 'approved'
+         AND ((follower_id = ? AND following_id = ?) OR (follower_id = ? AND following_id = ?))`,
+      [req.currentUser.id, String(target.id), String(target.id), req.currentUser.id]
+    );
+    const reason = directMessageBlockReason({
+      recipientBanned: isBannedUserRow(lockedTarget),
+      blockedBySender: blockRows.some((row) => String(row.blockerId) === String(req.currentUser.id)),
+      blockedByRecipient: blockRows.some((row) => String(row.blockerId) === String(target.id)),
+      recipientProtected: Boolean(Number(lockedTarget.isProtected)),
+      senderApprovedFollower: followRows.some((row) => String(row.followerId) === String(req.currentUser.id)),
+      recipientFollowsSender: followRows.some((row) => String(row.followerId) === String(target.id))
+    });
+    if (reason) {
+      await connection.rollback();
+      return directMessageGateError(res, reason);
+    }
+    if (mediaPublicId && !await claimMediaUpload(connection, mediaPublicId, ownerKey, mediaType)) {
+      await connection.rollback();
+      return res.status(400).json({ error: 'هذه الوسائط لا تتبع حسابك أو سبق استخدامها. ارفع الملف مجددًا.' });
+    }
+    const [result] = await connection.execute(
+      'INSERT INTO direct_messages (sender_id, recipient_id, content, media_type, media_url, media_public_id) VALUES (?, ?, ?, ?, ?, ?)',
+      [req.currentUser.id, String(target.id), content, mediaType, mediaUrl, mediaPublicId]
+    );
+    // Notification carries no message text; insertNotification also
+    // suppresses it when the recipient muted or blocked the sender.
+    await insertNotification(connection, {
+      recipientId: target.id, actorId: req.currentUser.id, type: 'direct_message'
+    });
+    const [[row]] = await connection.execute(
+      `SELECT id, sender_id AS senderId, recipient_id AS recipientId, content,
+              media_type AS mediaType, media_url AS mediaUrl, read_at AS readAt,
+              created_at AS createdAt FROM direct_messages WHERE id = ?`,
+      [String(result.insertId)]
+    );
+    await connection.commit();
+    connection.release();
+    connection = null;
+    res.status(201).json({ message: mapDirectMessage(row, req.currentUser.id) });
+  } catch {
+    if (connection) await connection.rollback().catch(() => {});
+    res.status(500).json({ error: 'تعذر إرسال الرسالة الآن. حاول مجددًا.' });
+  } finally {
+    connection?.release();
+  }
+});
+
+// Delete (unsend) one's own message; the row and its media go for both
+// sides. Nobody can delete the other participant's messages.
+app.delete('/api/messages/by-id/:id', requireUser, socialActionLimiter, async (req, res) => {
+  const messageId = String(req.params.id);
+  if (!/^\d{1,20}$/.test(messageId)) return res.status(400).json({ error: 'معرّف الرسالة غير صالح.' });
+  let connection;
+  try {
+    connection = await pool.getConnection();
+    await connection.beginTransaction();
+    const [rows] = await connection.execute(
+      'SELECT id, sender_id AS senderId, media_type AS mediaType, media_public_id AS mediaPublicId FROM direct_messages WHERE id = ? FOR UPDATE',
+      [messageId]
+    );
+    if (!rows.length) {
+      await connection.rollback();
+      return res.status(404).json({ error: 'الرسالة غير موجودة.' });
+    }
+    if (String(rows[0].senderId) !== String(req.currentUser.id)) {
+      await connection.rollback();
+      return res.status(403).json({ error: 'يمكنك حذف رسائلك فقط.' });
+    }
+    await connection.execute('DELETE FROM direct_messages WHERE id = ?', [messageId]);
+    await connection.commit();
+    connection.release();
+    connection = null;
+    if (rows[0].mediaPublicId) await releaseMediaAsset(rows[0].mediaPublicId, rows[0].mediaType);
+    res.json({ ok: true });
+  } catch {
+    if (connection) await connection.rollback().catch(() => {});
+    res.status(500).json({ error: 'تعذر حذف الرسالة الآن.' });
+  } finally {
+    connection?.release();
+  }
+});
+
+// --- Communities ---
+
+function mapCommunity(row) {
+  return {
+    id: String(row.id),
+    slug: row.slug,
+    name: row.name,
+    description: row.description || '',
+    visibility: row.visibility,
+    isHidden: Boolean(Number(row.isHidden || 0)),
+    owner: row.ownerUsername
+      ? { id: String(row.ownerId), username: row.ownerUsername, displayName: row.ownerDisplayName }
+      : null,
+    memberCount: row.memberCount == null ? null : Number(row.memberCount),
+    postCount: row.postCount == null ? null : Number(row.postCount),
+    viewerRole: row.viewerRole || null,
+    viewerStatus: row.viewerStatus || null,
+    createdAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : row.createdAt
+  };
+}
+
+async function loadCommunityRow(slug, viewerId, executor = pool) {
+  const [rows] = await executor.query(
+    `SELECT c.id, c.slug, c.name, c.description, c.visibility,
+            c.is_hidden AS isHidden, c.owner_id AS ownerId, c.created_at AS createdAt,
+            ou.username AS ownerUsername, ou.display_name AS ownerDisplayName,
+            (SELECT COUNT(*) FROM community_members mc
+              WHERE mc.community_id = c.id AND mc.status = 'approved') AS memberCount,
+            (SELECT COUNT(*) FROM posts pc
+              WHERE pc.community_id = c.id AND pc.parent_post_id IS NULL AND pc.is_hidden = 0) AS postCount,
+            vm.role AS viewerRole, vm.status AS viewerStatus
+     FROM communities c
+     JOIN users ou ON ou.id = c.owner_id
+     LEFT JOIN community_members vm ON vm.community_id = c.id AND vm.user_id = ?
+     WHERE c.slug = ?`,
+    [viewerId || null, slug]
+  );
+  return rows[0] || null;
+}
+
+async function searchCommunities(viewer, query, limit = 20) {
+  const like = `%${escapeLikePattern(query)}%`;
+  const [rows] = await pool.query(
+    `SELECT c.id, c.slug, c.name, c.description, c.visibility,
+            c.is_hidden AS isHidden, c.owner_id AS ownerId, c.created_at AS createdAt,
+            ou.username AS ownerUsername, ou.display_name AS ownerDisplayName,
+            (SELECT COUNT(*) FROM community_members mc
+              WHERE mc.community_id = c.id AND mc.status = 'approved') AS memberCount,
+            NULL AS postCount, vm.role AS viewerRole, vm.status AS viewerStatus
+     FROM communities c
+     JOIN users ou ON ou.id = c.owner_id
+     LEFT JOIN community_members vm ON vm.community_id = c.id AND vm.user_id = ?
+     WHERE c.is_hidden = 0
+       AND (c.name LIKE ? ESCAPE '\\\\' OR c.slug LIKE ? ESCAPE '\\\\')
+       AND (c.visibility = 'public' OR vm.status IN ('approved', 'pending', 'invited'))
+     ORDER BY (c.slug = ?) DESC, c.name ASC, c.id ASC LIMIT ?`,
+    [viewer.userId || null, like, like, String(query).toLowerCase(), limit]
+  );
+  return rows.map((row) => mapCommunity(row));
+}
+
+async function deleteCommunityCascade(communityId) {
+  let connection;
+  const media = [];
+  try {
+    connection = await pool.getConnection();
+    await connection.beginTransaction();
+    const [rows] = await connection.execute(
+      'SELECT id FROM communities WHERE id = ? FOR UPDATE',
+      [String(communityId)]
+    );
+    if (!rows.length) {
+      await connection.rollback();
+      return { ok: false };
+    }
+    const [postRows] = await connection.execute(
+      'SELECT id FROM posts WHERE community_id = ?',
+      [String(communityId)]
+    );
+    const removed = await deletePostSubtree(connection, postRows.map((row) => row.id));
+    for (const row of removed) {
+      if (row.mediaPublicId) media.push({ publicId: row.mediaPublicId, type: row.postType });
+    }
+    await connection.execute('DELETE FROM communities WHERE id = ?', [String(communityId)]);
+    await connection.commit();
+    connection.release();
+    connection = null;
+    for (const item of media) await releaseMediaAsset(item.publicId, item.type);
+    return { ok: true };
+  } catch (error) {
+    if (connection) await connection.rollback().catch(() => {});
+    throw error;
+  } finally {
+    connection?.release();
+  }
+}
+
+app.get('/api/communities', async (req, res) => {
+  try {
+    const viewer = await loadViewer(req);
+    const query = String(req.query?.q || '').trim().slice(0, 100);
+    let communities;
+    if (query) {
+      communities = await searchCommunities(viewer, query, 50);
+    } else {
+      const [rows] = await pool.query(
+        `SELECT c.id, c.slug, c.name, c.description, c.visibility,
+                c.is_hidden AS isHidden, c.owner_id AS ownerId, c.created_at AS createdAt,
+                ou.username AS ownerUsername, ou.display_name AS ownerDisplayName,
+                (SELECT COUNT(*) FROM community_members mc
+                  WHERE mc.community_id = c.id AND mc.status = 'approved') AS memberCount,
+                NULL AS postCount, vm.role AS viewerRole, vm.status AS viewerStatus
+         FROM communities c
+         JOIN users ou ON ou.id = c.owner_id
+         LEFT JOIN community_members vm ON vm.community_id = c.id AND vm.user_id = ?
+         WHERE c.visibility = 'public' AND c.is_hidden = 0
+         ORDER BY memberCount DESC, c.created_at DESC, c.id DESC LIMIT 100`,
+        [viewer.userId || null]
+      );
+      communities = rows.map((row) => mapCommunity(row));
+    }
+    let mine = [];
+    if (viewer.userId) {
+      const [rows] = await pool.query(
+        `SELECT c.id, c.slug, c.name, c.description, c.visibility,
+                c.is_hidden AS isHidden, c.owner_id AS ownerId, c.created_at AS createdAt,
+                ou.username AS ownerUsername, ou.display_name AS ownerDisplayName,
+                (SELECT COUNT(*) FROM community_members mc
+                  WHERE mc.community_id = c.id AND mc.status = 'approved') AS memberCount,
+                NULL AS postCount, vm.role AS viewerRole, vm.status AS viewerStatus
+         FROM community_members vm
+         JOIN communities c ON c.id = vm.community_id
+         JOIN users ou ON ou.id = c.owner_id
+         WHERE vm.user_id = ? AND vm.status IN ('approved', 'pending', 'invited')
+         ORDER BY vm.status = 'approved' DESC, c.name ASC LIMIT 100`,
+        [viewer.userId]
+      );
+      mine = rows.map((row) => mapCommunity(row));
+    }
+    res.json({ communities, mine });
+  } catch {
+    res.status(500).json({ error: 'تعذر تحميل المجتمعات الآن.' });
+  }
+});
+
+app.post('/api/communities', requireUser, communityCreateLimiter, async (req, res) => {
+  const input = validateCommunityInput(req.body || {});
+  if (input.error) return res.status(400).json({ error: input.error });
+  let connection;
+  try {
+    connection = await pool.getConnection();
+    await connection.beginTransaction();
+    const [result] = await connection.execute(
+      'INSERT INTO communities (slug, name, description, visibility, owner_id) VALUES (?, ?, ?, ?, ?)',
+      [input.slug, input.name, input.description || null, input.visibility, req.currentUser.id]
+    );
+    await connection.execute(
+      "INSERT INTO community_members (community_id, user_id, role, status) VALUES (?, ?, 'owner', 'approved')",
+      [String(result.insertId), req.currentUser.id]
+    );
+    await connection.commit();
+    connection.release();
+    connection = null;
+    const row = await loadCommunityRow(input.slug, req.currentUser.id);
+    res.status(201).json({ community: mapCommunity(row) });
+  } catch (error) {
+    if (connection) await connection.rollback().catch(() => {});
+    if (error?.code === 'ER_DUP_ENTRY') {
+      return res.status(409).json({ error: 'معرّف المجتمع مستخدم من قبل. اختر معرّفًا آخر.' });
+    }
+    res.status(500).json({ error: 'تعذر إنشاء المجتمع الآن. حاول مجددًا.' });
+  } finally {
+    connection?.release();
+  }
+});
+
+app.get('/api/communities/:slug', async (req, res) => {
+  const slug = validateCommunitySlug(req.params.slug);
+  if (!slug) return res.status(404).json({ error: 'المجتمع غير موجود.' });
+  const page = parsePostPageParams(req, 20, 50);
+  if (!page) return res.status(400).json({ error: 'معاملات الترقيم غير صالحة.' });
+  try {
+    const viewer = await loadViewer(req);
+    const row = await loadCommunityRow(slug, viewer.userId);
+    if (!row || (Number(row.isHidden) && !viewer.isAdmin)) {
+      return res.status(404).json({ error: 'المجتمع غير موجود.' });
+    }
+    const isMember = row.viewerStatus === 'approved';
+    const canView = canViewCommunity({
+      visibility: row.visibility, isHidden: Boolean(Number(row.isHidden)),
+      isMember, isAdmin: viewer.isAdmin
+    });
+    const community = mapCommunity(row);
+    if (!canView) {
+      // Private community for non-members: identity for the join request
+      // only — no posts, members, or counts.
+      return res.json({
+        community: { ...community, memberCount: null, postCount: null },
+        posts: [], nextCursor: null, members: [], requests: [], bannedMembers: [],
+        canViewContent: false, viewer: viewer.user, admin: viewer.isAdmin
+      });
+    }
+    const { posts, nextCursor } = await loadPostsWithOptions(page.limit, {
+      cursor: page.cursor, communityScope: 'specific', communityId: row.id, viewer
+    });
+    let members = [];
+    let requests = [];
+    let bannedMembers = [];
+    if (!page.cursor) {
+      const [memberRows] = await pool.query(
+        `SELECT u.id, u.username, u.display_name AS displayName, u.avatar_url AS avatarUrl,
+                u.is_protected AS isProtected, cm.role, cm.created_at AS joinedAt
+         FROM community_members cm JOIN users u ON u.id = cm.user_id
+         WHERE cm.community_id = ? AND cm.status = 'approved' AND u.is_banned = 0
+         ORDER BY FIELD(cm.role, 'owner', 'moderator', 'member'), cm.created_at ASC LIMIT 200`,
+        [String(row.id)]
+      );
+      members = memberRows.map((member) => ({
+        user: publicUser(member),
+        role: member.role,
+        roleLabel: communityRoleLabel(member.role),
+        joinedAt: member.joinedAt instanceof Date ? member.joinedAt.toISOString() : member.joinedAt
+      }));
+      const isModerator = isMember && ['owner', 'moderator'].includes(row.viewerRole);
+      if (isModerator || viewer.isAdmin) {
+        const [requestRows] = await pool.query(
+          `SELECT u.id, u.username, u.display_name AS displayName, u.avatar_url AS avatarUrl,
+                  u.is_protected AS isProtected, cm.created_at AS requestedAt
+           FROM community_members cm JOIN users u ON u.id = cm.user_id
+           WHERE cm.community_id = ? AND cm.status = 'pending' AND u.is_banned = 0
+           ORDER BY cm.created_at ASC LIMIT 200`,
+          [String(row.id)]
+        );
+        requests = requestRows.map((request) => ({
+          user: publicUser(request),
+          requestedAt: request.requestedAt instanceof Date ? request.requestedAt.toISOString() : request.requestedAt
+        }));
+        const [bannedRows] = await pool.query(
+          `SELECT u.id, u.username, u.display_name AS displayName, u.avatar_url AS avatarUrl,
+                  u.is_protected AS isProtected
+           FROM community_members cm JOIN users u ON u.id = cm.user_id
+           WHERE cm.community_id = ? AND cm.status = 'banned'
+           ORDER BY cm.updated_at DESC LIMIT 200`,
+          [String(row.id)]
+        );
+        bannedMembers = bannedRows.map((member) => ({ user: publicUser(member) }));
+      }
+    }
+    res.json({
+      community, posts, nextCursor, members, requests, bannedMembers,
+      canViewContent: true, viewer: viewer.user, admin: viewer.isAdmin
+    });
+  } catch {
+    res.status(500).json({ error: 'تعذر تحميل المجتمع الآن.' });
+  }
+});
+
+async function loadCommunityForAction(req, res, { moderator = false, owner = false } = {}) {
+  const slug = validateCommunitySlug(req.params.slug);
+  if (!slug) {
+    res.status(404).json({ error: 'المجتمع غير موجود.' });
+    return null;
+  }
+  const row = await loadCommunityRow(slug, req.currentUser.id);
+  if (!row || Number(row.isHidden)) {
+    res.status(404).json({ error: 'المجتمع غير موجود.' });
+    return null;
+  }
+  if (owner && !(row.viewerStatus === 'approved' && row.viewerRole === 'owner')) {
+    res.status(403).json({ error: 'هذا الإجراء لمالك المجتمع فقط.' });
+    return null;
+  }
+  if (moderator && !(row.viewerStatus === 'approved' && ['owner', 'moderator'].includes(row.viewerRole))) {
+    res.status(403).json({ error: 'هذا الإجراء لمالك المجتمع ومشرفيه فقط.' });
+    return null;
+  }
+  return row;
+}
+
+app.post('/api/communities/:slug/join', requireUser, socialActionLimiter, async (req, res) => {
+  try {
+    const row = await loadCommunityForAction(req, res);
+    if (!row) return;
+    if (row.viewerStatus === 'banned') {
+      return res.status(403).json({ error: 'أنت محظور من هذا المجتمع، فلا يمكنك الانضمام إليه.' });
+    }
+    if (row.viewerStatus === 'approved') {
+      return res.json({ status: 'approved', role: row.viewerRole });
+    }
+    const ownerRelation = await relationState(req.currentUser.id, row.ownerId);
+    if (ownerRelation.blocksViewer) return res.status(404).json({ error: 'المجتمع غير موجود.' });
+    if (ownerRelation.blockedByViewer) {
+      return res.status(403).json({ error: 'أنت حاظر مالك هذا المجتمع. ألغِ الحظر أولًا إن أردت الانضمام.' });
+    }
+    const nextStatus = row.viewerStatus === 'invited' || row.visibility === 'public'
+      ? 'approved' : 'pending';
+    await pool.execute(
+      `INSERT INTO community_members (community_id, user_id, role, status) VALUES (?, ?, 'member', ?)
+       ON DUPLICATE KEY UPDATE status = IF(status = 'banned', status, VALUES(status))`,
+      [String(row.id), req.currentUser.id, nextStatus]
+    );
+    const updated = await loadCommunityRow(row.slug, req.currentUser.id);
+    res.json({ status: updated.viewerStatus, role: updated.viewerRole });
+  } catch {
+    res.status(500).json({ error: 'تعذر تحديث عضويتك الآن.' });
+  }
+});
+
+app.post('/api/communities/:slug/leave', requireUser, socialActionLimiter, async (req, res) => {
+  try {
+    const row = await loadCommunityForAction(req, res);
+    if (!row) return;
+    if (row.viewerStatus === 'approved' && row.viewerRole === 'owner') {
+      return res.status(400).json({ error: 'مالك المجتمع لا يغادر مباشرة: انقل الملكية إلى عضو أو احذف المجتمع.' });
+    }
+    await pool.execute(
+      "DELETE FROM community_members WHERE community_id = ? AND user_id = ? AND status <> 'banned'",
+      [String(row.id), req.currentUser.id]
+    );
+    res.json({ ok: true, status: null });
+  } catch {
+    res.status(500).json({ error: 'تعذر مغادرة المجتمع الآن.' });
+  }
+});
+
+app.post('/api/communities/:slug/invite', requireUser, socialActionLimiter, async (req, res) => {
+  const username = normalizeUsername(req.body?.username);
+  if (!USERNAME_PATTERN.test(username)) {
+    return res.status(400).json({ error: 'اكتب اسم مستخدم صالحًا للدعوة.' });
+  }
+  try {
+    const row = await loadCommunityForAction(req, res, { moderator: true });
+    if (!row) return;
+    const target = await loadProfileTarget(username);
+    if (!target || isBannedUserRow(target)) {
+      return res.status(404).json({ error: 'هذا المستخدم غير موجود.' });
+    }
+    const relation = await relationState(req.currentUser.id, target.id);
+    if (relation.blocksViewer || relation.blockedByViewer) {
+      return res.status(403).json({ error: 'لا يمكن دعوة هذا الحساب.' });
+    }
+    const [existing] = await pool.execute(
+      'SELECT status FROM community_members WHERE community_id = ? AND user_id = ?',
+      [String(row.id), String(target.id)]
+    );
+    if (existing[0]?.status === 'approved') {
+      return res.status(409).json({ error: 'هذا المستخدم عضو في المجتمع أصلًا.' });
+    }
+    if (existing[0]?.status === 'banned') {
+      return res.status(409).json({ error: 'هذا المستخدم محظور من المجتمع. ألغِ حظره أولًا.' });
+    }
+    if (existing[0]?.status === 'pending') {
+      return res.status(409).json({ error: 'لدى هذا المستخدم طلب انضمام معلّق. وافق عليه من طلبات الانضمام.' });
+    }
+    await pool.execute(
+      `INSERT INTO community_members (community_id, user_id, role, status) VALUES (?, ?, 'member', 'invited')
+       ON DUPLICATE KEY UPDATE status = 'invited'`,
+      [String(row.id), String(target.id)]
+    );
+    res.status(201).json({ ok: true, username: target.username, status: 'invited' });
+  } catch {
+    res.status(500).json({ error: 'تعذر إرسال الدعوة الآن.' });
+  }
+});
+
+app.post('/api/communities/:slug/requests/:userId/:action', requireUser, socialActionLimiter, async (req, res) => {
+  const targetId = String(req.params.userId);
+  const action = String(req.params.action);
+  if (!/^\d{1,20}$/.test(targetId) || !['approve', 'reject'].includes(action)) {
+    return res.status(400).json({ error: 'طلب غير صالح.' });
+  }
+  try {
+    const row = await loadCommunityForAction(req, res, { moderator: true });
+    if (!row) return;
+    if (action === 'approve') {
+      const [updated] = await pool.execute(
+        "UPDATE community_members SET status = 'approved' WHERE community_id = ? AND user_id = ? AND status = 'pending'",
+        [String(row.id), targetId]
+      );
+      if (!updated.affectedRows) return res.status(404).json({ error: 'طلب الانضمام غير موجود.' });
+    } else {
+      const [deleted] = await pool.execute(
+        "DELETE FROM community_members WHERE community_id = ? AND user_id = ? AND status = 'pending'",
+        [String(row.id), targetId]
+      );
+      if (!deleted.affectedRows) return res.status(404).json({ error: 'طلب الانضمام غير موجود.' });
+    }
+    res.json({ ok: true, status: action === 'approve' ? 'approved' : null });
+  } catch {
+    res.status(500).json({ error: 'تعذر حسم طلب الانضمام الآن.' });
+  }
+});
+
+app.post('/api/communities/:slug/members/:userId/role', requireUser, socialActionLimiter, async (req, res) => {
+  const targetId = String(req.params.userId);
+  const role = String(req.body?.role || '');
+  if (!/^\d{1,20}$/.test(targetId) || !['moderator', 'member'].includes(role)) {
+    return res.status(400).json({ error: 'الدور المطلوب غير صالح.' });
+  }
+  try {
+    const row = await loadCommunityForAction(req, res, { owner: true });
+    if (!row) return;
+    const [updated] = await pool.execute(
+      "UPDATE community_members SET role = ? WHERE community_id = ? AND user_id = ? AND status = 'approved' AND role <> 'owner'",
+      [role, String(row.id), targetId]
+    );
+    if (!updated.affectedRows) return res.status(404).json({ error: 'العضو غير موجود.' });
+    res.json({ ok: true, role });
+  } catch {
+    res.status(500).json({ error: 'تعذر تحديث دور العضو الآن.' });
+  }
+});
+
+app.post('/api/communities/:slug/transfer', requireUser, socialActionLimiter, async (req, res) => {
+  const targetId = String(req.body?.userId || '');
+  if (!/^\d{1,20}$/.test(targetId)) return res.status(400).json({ error: 'معرّف العضو غير صالح.' });
+  let connection;
+  try {
+    const row = await loadCommunityForAction(req, res, { owner: true });
+    if (!row) return;
+    if (targetId === String(req.currentUser.id)) {
+      return res.status(400).json({ error: 'أنت مالك المجتمع أصلًا.' });
+    }
+    connection = await pool.getConnection();
+    await connection.beginTransaction();
+    const [communityRows] = await connection.execute(
+      'SELECT id, owner_id AS ownerId FROM communities WHERE id = ? FOR UPDATE',
+      [String(row.id)]
+    );
+    if (!communityRows.length || String(communityRows[0].ownerId) !== String(req.currentUser.id)) {
+      await connection.rollback();
+      return res.status(403).json({ error: 'هذا الإجراء لمالك المجتمع فقط.' });
+    }
+    const [targetRows] = await connection.execute(
+      "SELECT role FROM community_members WHERE community_id = ? AND user_id = ? AND status = 'approved' FOR UPDATE",
+      [String(row.id), targetId]
+    );
+    if (!targetRows.length) {
+      await connection.rollback();
+      return res.status(404).json({ error: 'انقل الملكية إلى عضو معتمد في المجتمع.' });
+    }
+    await connection.execute(
+      "UPDATE community_members SET role = 'moderator' WHERE community_id = ? AND user_id = ?",
+      [String(row.id), req.currentUser.id]
+    );
+    await connection.execute(
+      "UPDATE community_members SET role = 'owner' WHERE community_id = ? AND user_id = ?",
+      [String(row.id), targetId]
+    );
+    await connection.execute(
+      'UPDATE communities SET owner_id = ? WHERE id = ?',
+      [targetId, String(row.id)]
+    );
+    await connection.commit();
+    res.json({ ok: true, ownerId: targetId });
+  } catch {
+    if (connection) await connection.rollback().catch(() => {});
+    res.status(500).json({ error: 'تعذر نقل الملكية الآن.' });
+  } finally {
+    connection?.release();
+  }
+});
+
+app.post('/api/communities/:slug/members/:userId/:action', requireUser, socialActionLimiter, async (req, res) => {
+  const targetId = String(req.params.userId);
+  const action = String(req.params.action);
+  if (!/^\d{1,20}$/.test(targetId) || !['remove', 'ban', 'unban'].includes(action)) {
+    return res.status(400).json({ error: 'إجراء غير صالح.' });
+  }
+  try {
+    const row = await loadCommunityForAction(req, res, { moderator: true });
+    if (!row) return;
+    if (targetId === String(req.currentUser.id)) {
+      return res.status(400).json({ error: 'لا يمكنك تنفيذ هذا الإجراء على نفسك.' });
+    }
+    const [targetRows] = await pool.execute(
+      'SELECT role, status FROM community_members WHERE community_id = ? AND user_id = ?',
+      [String(row.id), targetId]
+    );
+    if (!targetRows.length) return res.status(404).json({ error: 'العضو غير موجود.' });
+    if (!canModerateCommunityMember(row.viewerRole, targetRows[0].role)) {
+      return res.status(403).json({ error: 'لا يمكنك إدارة هذا العضو بصلاحياتك الحالية.' });
+    }
+    if (action === 'remove') {
+      await pool.execute(
+        "DELETE FROM community_members WHERE community_id = ? AND user_id = ? AND status <> 'banned'",
+        [String(row.id), targetId]
+      );
+    } else if (action === 'ban') {
+      await pool.execute(
+        "UPDATE community_members SET status = 'banned', role = 'member' WHERE community_id = ? AND user_id = ?",
+        [String(row.id), targetId]
+      );
+    } else {
+      const [deleted] = await pool.execute(
+        "DELETE FROM community_members WHERE community_id = ? AND user_id = ? AND status = 'banned'",
+        [String(row.id), targetId]
+      );
+      if (!deleted.affectedRows) return res.status(404).json({ error: 'هذا المستخدم غير محظور من المجتمع.' });
+    }
+    res.json({ ok: true, action });
+  } catch {
+    res.status(500).json({ error: 'تعذر تنفيذ الإجراء الآن.' });
+  }
+});
+
+app.post('/api/communities/:slug/posts/:postId/hide', requireUser, socialActionLimiter, async (req, res) => {
+  const postId = String(req.params.postId);
+  if (!/^\d{1,20}$/.test(postId)) return res.status(400).json({ error: 'معرّف المنشور غير صالح.' });
+  let connection;
+  try {
+    const row = await loadCommunityForAction(req, res, { moderator: true });
+    if (!row) return;
+    connection = await pool.getConnection();
+    await connection.beginTransaction();
+    const [updated] = await connection.execute(
+      'UPDATE posts SET is_hidden = 1 WHERE id = ? AND community_id = ?',
+      [postId, String(row.id)]
+    );
+    if (!updated.affectedRows) {
+      const [existing] = await connection.execute(
+        'SELECT id FROM posts WHERE id = ? AND community_id = ?',
+        [postId, String(row.id)]
+      );
+      if (!existing.length) {
+        await connection.rollback();
+        return res.status(404).json({ error: 'المنشور غير موجود في هذا المجتمع.' });
+      }
+    }
+    await insertAudit(connection, {
+      actor: `user:${req.currentUser.id}`,
+      action: 'community.post.hide',
+      targetType: 'post',
+      targetId: postId
+    });
+    await connection.commit();
+    res.json({ ok: true, id: postId, isHidden: true });
+  } catch {
+    if (connection) await connection.rollback().catch(() => {});
+    res.status(500).json({ error: 'تعذر إخفاء المنشور الآن.' });
+  } finally {
+    connection?.release();
+  }
+});
+
+app.delete('/api/communities/:slug', requireUser, socialActionLimiter, async (req, res) => {
+  try {
+    const row = await loadCommunityForAction(req, res, { owner: true });
+    if (!row) return;
+    const result = await deleteCommunityCascade(row.id);
+    if (!result.ok) return res.status(404).json({ error: 'المجتمع غير موجود.' });
+    res.json({ ok: true });
+  } catch {
+    res.status(500).json({ error: 'تعذر حذف المجتمع الآن.' });
+  }
+});
+
+// Admin community oversight: list, hide/unhide, delete. Message content
+// is never exposed here.
+app.get('/api/admin/communities', requireAdmin, async (req, res) => {
+  try {
+    const [rows] = await pool.query(
+      `SELECT c.id, c.slug, c.name, c.description, c.visibility,
+              c.is_hidden AS isHidden, c.owner_id AS ownerId, c.created_at AS createdAt,
+              ou.username AS ownerUsername, ou.display_name AS ownerDisplayName,
+              (SELECT COUNT(*) FROM community_members mc
+                WHERE mc.community_id = c.id AND mc.status = 'approved') AS memberCount,
+              (SELECT COUNT(*) FROM posts pc WHERE pc.community_id = c.id) AS postCount,
+              NULL AS viewerRole, NULL AS viewerStatus
+       FROM communities c JOIN users ou ON ou.id = c.owner_id
+       ORDER BY c.created_at DESC, c.id DESC LIMIT 200`
+    );
+    res.json({ communities: rows.map((row) => mapCommunity(row)) });
+  } catch {
+    res.status(500).json({ error: 'تعذر تحميل المجتمعات الآن.' });
+  }
+});
+
+app.patch('/api/admin/communities/:id/hidden', requireAdmin, async (req, res) => {
+  const communityId = String(req.params.id);
+  if (!/^\d{1,20}$/.test(communityId)) return res.status(400).json({ error: 'معرّف المجتمع غير صالح.' });
+  if (typeof req.body?.hidden !== 'boolean') return res.status(400).json({ error: 'قيمة الإخفاء غير صالحة.' });
+  let connection;
+  try {
+    connection = await pool.getConnection();
+    await connection.beginTransaction();
+    const [updated] = await connection.execute(
+      'UPDATE communities SET is_hidden = ? WHERE id = ?',
+      [req.body.hidden ? 1 : 0, communityId]
+    );
+    if (!updated.affectedRows) {
+      const [existing] = await connection.execute('SELECT id FROM communities WHERE id = ?', [communityId]);
+      if (!existing.length) {
+        await connection.rollback();
+        return res.status(404).json({ error: 'المجتمع غير موجود.' });
+      }
+    }
+    await insertAudit(connection, {
+      actor: 'admin',
+      action: req.body.hidden ? 'community.hide' : 'community.unhide',
+      targetType: 'community',
+      targetId: communityId,
+      reason: validateReportReason(req.body?.reason)
+    });
+    await connection.commit();
+    res.json({ ok: true, id: communityId, isHidden: req.body.hidden });
+  } catch {
+    if (connection) await connection.rollback().catch(() => {});
+    res.status(500).json({ error: 'تعذر تحديث ظهور المجتمع الآن.' });
+  } finally {
+    connection?.release();
+  }
+});
+
+app.delete('/api/admin/communities/:id', requireAdmin, async (req, res) => {
+  const communityId = String(req.params.id);
+  if (!/^\d{1,20}$/.test(communityId)) return res.status(400).json({ error: 'معرّف المجتمع غير صالح.' });
+  try {
+    const result = await deleteCommunityCascade(communityId);
+    if (!result.ok) return res.status(404).json({ error: 'المجتمع غير موجود.' });
+    await insertAudit(pool, {
+      actor: 'admin', action: 'community.delete', targetType: 'community', targetId: communityId
+    }).catch(() => {});
+    res.json({ ok: true });
+  } catch {
+    res.status(500).json({ error: 'تعذر حذف المجتمع الآن.' });
   }
 });
 
@@ -4287,8 +5577,9 @@ async function countMediaReferences(publicId, connection = pool) {
   const [rows] = await connection.execute(
     `SELECT
        (SELECT COUNT(*) FROM posts WHERE media_public_id = ?) +
-       (SELECT COUNT(*) FROM users WHERE avatar_public_id = ?) AS refs`,
-    [publicId, publicId]
+       (SELECT COUNT(*) FROM users WHERE avatar_public_id = ?) +
+       (SELECT COUNT(*) FROM direct_messages WHERE media_public_id = ?) AS refs`,
+    [publicId, publicId, publicId]
   );
   return Number(rows[0]?.refs || 0);
 }
@@ -4514,6 +5805,17 @@ async function createPost(req, res, parentId = null) {
   if (validationError) return res.status(400).json({ error: validationError });
   const replyPolicy = validateReplyPolicy(req.body?.replyPolicy);
   if (!replyPolicy) return res.status(400).json({ error: 'خيار من يمكنه الرد غير صالح.' });
+  // Community target (top-level posts only; replies inherit the parent's
+  // community). Only an approved member account may post into a community
+  // — the blog/admin identity is not a member and moderates instead.
+  let communitySlug = null;
+  if (parentId == null && req.body?.communitySlug != null && String(req.body.communitySlug).trim() !== '') {
+    communitySlug = validateCommunitySlug(req.body.communitySlug);
+    if (!communitySlug) return res.status(400).json({ error: 'معرّف المجتمع غير صالح.' });
+    if (!req.publisher?.authorId) {
+      return res.status(403).json({ error: 'النشر داخل مجتمع يكون بحساب عضو فيه.' });
+    }
+  }
   if (parentId != null) {
     // Mute only hides content from the muter's feeds/post page; a
     // deliberate reply is still allowed. Block still answers 404.
@@ -4571,6 +5873,7 @@ async function createPost(req, res, parentId = null) {
       // undoes any media claim below.
       const [parentRows] = await connection.execute(
         `SELECT p.id, p.is_hidden AS isHidden, p.author_id AS authorId, p.reply_policy AS replyPolicy,
+                p.community_id AS communityId,
                 COALESCE(u.is_protected, 0) AS authorProtected, COALESCE(u.is_banned, 0) AS authorBanned
          FROM posts p LEFT JOIN users u ON u.id = p.author_id WHERE p.id = ? FOR UPDATE`,
         [parentId]
@@ -4631,13 +5934,76 @@ async function createPost(req, res, parentId = null) {
         }
       }
     }
+    let communityId = null;
+    if (parentId != null) {
+      // Replies stay inside the parent's community; the replier must be an
+      // approved member of a private community (public community replies
+      // follow the normal visibility/reply-policy rules). The admin may
+      // reply anywhere for moderation.
+      const [parentCommunity] = await connection.execute(
+        'SELECT community_id AS communityId FROM posts WHERE id = ?',
+        [parentId]
+      );
+      communityId = parentCommunity[0]?.communityId ?? null;
+      if (communityId != null && !req.publisher?.isAdmin) {
+        const [communityRows] = await connection.execute(
+          'SELECT visibility, is_hidden AS isHidden FROM communities WHERE id = ? FOR UPDATE',
+          [String(communityId)]
+        );
+        if (!communityRows.length || Number(communityRows[0].isHidden)) {
+          await connection.rollback();
+          return res.status(404).json({ error: 'المنشور غير موجود.' });
+        }
+        if (communityRows[0].visibility === 'private') {
+          const [memberRows] = await connection.execute(
+            "SELECT 1 AS ok FROM community_members WHERE community_id = ? AND user_id = ? AND status = 'approved'",
+            [String(communityId), req.publisher?.authorId || null]
+          );
+          if (!memberRows.length) {
+            await connection.rollback();
+            return res.status(404).json({ error: 'المنشور غير موجود.' });
+          }
+        } else {
+          const [bannedRows] = await connection.execute(
+            "SELECT 1 AS ok FROM community_members WHERE community_id = ? AND user_id = ? AND status = 'banned'",
+            [String(communityId), req.publisher?.authorId || null]
+          );
+          if (bannedRows.length) {
+            await connection.rollback();
+            return res.status(403).json({ error: 'أنت محظور من هذا المجتمع، فلا يمكنك الرد على منشوراته.' });
+          }
+        }
+      }
+    } else if (communitySlug) {
+      const [communityRows] = await connection.execute(
+        'SELECT id, is_hidden AS isHidden FROM communities WHERE slug = ? FOR UPDATE',
+        [communitySlug]
+      );
+      if (!communityRows.length || Number(communityRows[0].isHidden)) {
+        await connection.rollback();
+        return res.status(404).json({ error: 'المجتمع غير موجود.' });
+      }
+      communityId = communityRows[0].id;
+      const [memberRows] = await connection.execute(
+        "SELECT status FROM community_members WHERE community_id = ? AND user_id = ? FOR UPDATE",
+        [String(communityId), req.publisher.authorId]
+      );
+      if (memberRows[0]?.status === 'banned') {
+        await connection.rollback();
+        return res.status(403).json({ error: 'أنت محظور من هذا المجتمع، فلا يمكنك النشر فيه.' });
+      }
+      if (memberRows[0]?.status !== 'approved') {
+        await connection.rollback();
+        return res.status(403).json({ error: 'انضم إلى المجتمع أولًا لتتمكن من النشر فيه.' });
+      }
+    }
     if (signedAttachment && !await claimMediaUpload(connection, mediaPublicId, ownerKey, type)) {
       await connection.rollback();
       return res.status(400).json({ error: 'هذه الوسائط لا تتبع حسابك أو سبق استخدامها. ارفع الملف مجددًا.' });
     }
     const [result] = await connection.execute(
-      'INSERT INTO posts (author_id, parent_post_id, reply_policy, post_type, content, media_url, media_public_id) VALUES (?, ?, ?, ?, ?, ?, ?)',
-      [req.publisher?.authorId || null, parentId, replyPolicy, type, content, mediaUrl, mediaPublicId]
+      'INSERT INTO posts (author_id, parent_post_id, community_id, reply_policy, post_type, content, media_url, media_public_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      [req.publisher?.authorId || null, parentId, communityId, replyPolicy, type, content, mediaUrl, mediaPublicId]
     );
     const postId = result.insertId;
     if (type === 'poll') {
@@ -4654,7 +6020,7 @@ async function createPost(req, res, parentId = null) {
       primaryRecipientId: parentId != null ? notifyParentAuthorId : null,
       primaryType: parentId != null ? 'reply' : null
     }).catch(() => {});
-    res.status(201).json({ id: String(postId), parentPostId: parentId, replyPolicy, hashtags });
+    res.status(201).json({ id: String(postId), parentPostId: parentId, communityId: communityId != null ? String(communityId) : null, communitySlug, replyPolicy, hashtags });
   } catch {
     if (connection) await connection.rollback().catch(() => {});
     res.status(500).json({ error: 'تعذر حفظ المشاركة الآن.' });
@@ -4688,6 +6054,7 @@ app.get('/api/posts/:id/replies', async (req, res) => {
       cursor: page.cursor,
       includeHidden: loaded.isAdmin,
       countAllReplies: loaded.isAdmin,
+      communityScope: 'all',
       viewer: loaded.viewer
     });
     res.json({ replies: posts, nextCursor, replyCount: loaded.post.replyCount });
@@ -4767,12 +6134,15 @@ app.post('/api/posts/:id/repost', requireUser, socialActionLimiter, async (req, 
     if (loaded.post.author?.isProtected) {
       return res.status(403).json({ error: 'هذا حساب محمي، فلا يمكن إعادة نشر منشوراته.' });
     }
+    if (loaded.post.community) {
+      return res.status(403).json({ error: 'منشورات المجتمعات حصرية داخل مجتمعها، فلا يمكن إعادة نشرها.' });
+    }
     connection = await pool.getConnection();
     await connection.beginTransaction();
     // Re-check protection under lock: the author may have protected the
     // account between the visibility check and now.
     const [postRows] = await connection.execute(
-      `SELECT p.id, p.author_id AS authorId, COALESCE(u.is_protected, 0) AS authorProtected, p.parent_post_id AS parentPostId, p.is_hidden AS isHidden
+      `SELECT p.id, p.author_id AS authorId, COALESCE(u.is_protected, 0) AS authorProtected, p.parent_post_id AS parentPostId, p.community_id AS communityId, p.is_hidden AS isHidden
        FROM posts p LEFT JOIN users u ON u.id = p.author_id WHERE p.id = ? FOR UPDATE`,
       [postId]
     );
@@ -4838,10 +6208,13 @@ app.post('/api/posts/:id/quote', requireUser, quoteLimiter, async (req, res) => 
     if (loaded.post.author?.isProtected) {
       return res.status(403).json({ error: 'هذا حساب محمي، فلا يمكن اقتباس منشوراته.' });
     }
+    if (loaded.post.community) {
+      return res.status(403).json({ error: 'منشورات المجتمعات حصرية داخل مجتمعها، فلا يمكن اقتباسها خارجها.' });
+    }
     connection = await pool.getConnection();
     await connection.beginTransaction();
     const [postRows] = await connection.execute(
-      `SELECT p.id, p.author_id AS authorId, COALESCE(u.is_protected, 0) AS authorProtected, p.parent_post_id AS parentPostId, p.is_hidden AS isHidden
+      `SELECT p.id, p.author_id AS authorId, COALESCE(u.is_protected, 0) AS authorProtected, p.parent_post_id AS parentPostId, p.community_id AS communityId, p.is_hidden AS isHidden
        FROM posts p LEFT JOIN users u ON u.id = p.author_id WHERE p.id = ? FOR UPDATE`,
       [postId]
     );
@@ -4853,9 +6226,34 @@ app.post('/api/posts/:id/quote', requireUser, quoteLimiter, async (req, res) => 
       await connection.rollback();
       return res.status(403).json({ error: 'لا يمكن اقتباس هذا المنشور.' });
     }
+    let quoteCommunityId = null;
+    if (req.body?.communitySlug != null && String(req.body.communitySlug).trim() !== '') {
+      const slug = validateCommunitySlug(req.body.communitySlug);
+      if (!slug) {
+        await connection.rollback();
+        return res.status(400).json({ error: 'معرّف المجتمع غير صالح.' });
+      }
+      const [communityRows] = await connection.execute(
+        'SELECT id, is_hidden AS isHidden FROM communities WHERE slug = ? FOR UPDATE',
+        [slug]
+      );
+      if (!communityRows.length || Number(communityRows[0].isHidden)) {
+        await connection.rollback();
+        return res.status(404).json({ error: 'المجتمع غير موجود.' });
+      }
+      quoteCommunityId = communityRows[0].id;
+      const [memberRows] = await connection.execute(
+        "SELECT status FROM community_members WHERE community_id = ? AND user_id = ? FOR UPDATE",
+        [String(quoteCommunityId), req.currentUser.id]
+      );
+      if (memberRows[0]?.status !== 'approved') {
+        await connection.rollback();
+        return res.status(403).json({ error: 'انضم إلى المجتمع أولًا لتتمكن من الاقتباس داخله.' });
+      }
+    }
     const [result] = await connection.execute(
-      "INSERT INTO posts (author_id, parent_post_id, quoted_post_id, reply_policy, post_type, content) VALUES (?, NULL, ?, ?, 'text', ?)",
-      [req.currentUser.id, postId, replyPolicy, content]
+      "INSERT INTO posts (author_id, parent_post_id, quoted_post_id, community_id, reply_policy, post_type, content) VALUES (?, NULL, ?, ?, ?, 'text', ?)",
+      [req.currentUser.id, postId, quoteCommunityId, replyPolicy, content]
     );
     const hashtags = await attachHashtags(connection, result.insertId, content);
     const [[countRow]] = await connection.execute(
@@ -5350,7 +6748,7 @@ app.get('/api/admin/posts', requireAdmin, async (req, res) => {
   const page = parsePostPageParams(req, 200, 200);
   if (!page) return res.status(400).json({ error: 'معاملات الترقيم غير صالحة.' });
   try {
-    const { posts, nextCursor } = await loadPostsWithOptions(page.limit, { includeHidden: true, cursor: page.cursor, includeReplies: true, countAllReplies: true, viewer: { userId: null, isAdmin: true } });
+    const { posts, nextCursor } = await loadPostsWithOptions(page.limit, { includeHidden: true, cursor: page.cursor, includeReplies: true, countAllReplies: true, communityScope: 'all', viewer: { userId: null, isAdmin: true } });
     res.json({ posts, nextCursor });
   } catch {
     res.status(500).json({ error: 'تعذر تحميل المشاركات الآن.' });
@@ -5529,10 +6927,12 @@ app.get('/api/admin/reports', requireAdmin, async (req, res) => {
               r.created_at AS createdAt, r.resolved_at AS resolvedAt,
               p.post_type AS postType, p.content AS postContent, p.is_hidden AS postHidden, p.parent_post_id AS parentPostId,
               pu.username AS postAuthorUsername, pu.display_name AS postAuthorDisplayName,
+              rc.slug AS communitySlug, rc.name AS communityName, rc.visibility AS communityVisibility,
               ru.username AS reporterUsername
        FROM post_reports r
        JOIN posts p ON p.id = r.post_id
        LEFT JOIN users pu ON pu.id = p.author_id
+       LEFT JOIN communities rc ON rc.id = p.community_id
        LEFT JOIN users ru ON ru.id = r.reporter_user_id
        WHERE (? = 'all' OR r.status = ?)
        ORDER BY r.created_at DESC, r.id DESC LIMIT 200`,
@@ -5585,6 +6985,9 @@ app.get('/api/admin/reports', requireAdmin, async (req, res) => {
           isHidden: Boolean(Number(row.postHidden)),
           author: row.postAuthorUsername
             ? { username: row.postAuthorUsername, displayName: row.postAuthorDisplayName }
+            : null,
+          community: row.communitySlug
+            ? { slug: row.communitySlug, name: row.communityName, visibility: row.communityVisibility }
             : null
         },
         reporterUsername: row.reporterUsername || null
@@ -5757,8 +7160,18 @@ app.get('/bookmarks', (_req, res) => {
 
 // Search, hashtag, and notifications pages reuse the main shell; app.js
 // renders each mode from the path. Notifications asks guests to sign in.
-app.get(['/search', '/notifications'], (_req, res) => {
+app.get(['/search', '/notifications', '/messages', '/communities'], (_req, res) => {
   res.setHeader('Cache-Control', 'no-store');
+  res.sendFile(path.join(publicDir, 'index.html'));
+});
+
+app.get('/messages/:username', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.sendFile(path.join(publicDir, 'index.html'));
+});
+
+app.get('/c/:slug', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-cache');
   res.sendFile(path.join(publicDir, 'index.html'));
 });
 
@@ -5814,7 +7227,7 @@ app.get('/sitemap.xml', async (_req, res) => {
        FROM posts p LEFT JOIN users u ON u.id = p.author_id
        LEFT JOIN posts qp ON qp.id = p.quoted_post_id
        LEFT JOIN users qu ON qu.id = qp.author_id
-       WHERE p.is_hidden = 0 AND p.parent_post_id IS NULL
+       WHERE p.is_hidden = 0 AND p.parent_post_id IS NULL AND p.community_id IS NULL
          AND (p.author_id IS NULL OR (u.is_banned = 0 AND u.is_protected = 0))
          AND (p.quoted_post_id IS NULL OR qp.id IS NULL OR qp.author_id IS NULL OR qu.is_protected = 0)
        ORDER BY p.created_at DESC LIMIT 500`
@@ -5825,6 +7238,18 @@ app.get('/sitemap.xml', async (_req, res) => {
         lastmod: post.createdAt instanceof Date ? post.createdAt.toISOString().slice(0, 10) : undefined
       });
     }
+    // Only public, non-hidden communities are listed; their posts and all
+    // private communities stay out of the sitemap.
+    const [communities] = await pool.query(
+      "SELECT slug, created_at AS createdAt FROM communities WHERE visibility = 'public' AND is_hidden = 0 ORDER BY created_at DESC LIMIT 500"
+    );
+    for (const community of communities) {
+      entries.push({
+        path: `/c/${encodeURIComponent(community.slug)}`,
+        lastmod: community.createdAt instanceof Date ? community.createdAt.toISOString().slice(0, 10) : undefined
+      });
+    }
+    entries.push({ path: '/communities' });
   } catch {
     // Sitemap stays valid with the static pages when the database is down.
   }

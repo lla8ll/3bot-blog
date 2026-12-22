@@ -22,10 +22,20 @@ const tagName = tagMatch ? decodeURIComponent(tagMatch[1]) : null;
 const isSearchPage = location.pathname === '/search';
 const searchQuery = isSearchPage ? (new URLSearchParams(location.search).get('q') || '') : '';
 const isNotificationsPage = location.pathname === '/notifications';
-const isDiscoveryPage = Boolean(tagName || isSearchPage || isNotificationsPage);
+const isMessagesPage = location.pathname === '/messages';
+const conversationMatch = location.pathname.match(/^\/messages\/([^/]+)\/?$/);
+const conversationUsername = conversationMatch ? decodeURIComponent(conversationMatch[1]).toLowerCase() : null;
+const isCommunitiesPage = location.pathname === '/communities';
+const communityMatch = location.pathname.match(/^\/c\/([^/]+)\/?$/);
+const communitySlug = communityMatch ? decodeURIComponent(communityMatch[1]).toLowerCase() : null;
+const isDiscoveryPage = Boolean(tagName || isSearchPage || isNotificationsPage
+  || isMessagesPage || conversationUsername || isCommunitiesPage || communitySlug);
 let currentUser = null;
 let isAdmin = false;
 let unreadNotificationCount = 0;
+let unreadMessageCount = 0;
+let myCommunities = [];
+let currentCommunity = null;
 let profileUser = null;
 let isProfileOwner = false;
 let nextCursor = null;
@@ -589,9 +599,10 @@ function toggleQuoteForm(post, card, button) {
     button.setAttribute('aria-expanded', 'false');
   });
   const policySelect = makeReplyPolicySelect('quote-reply-policy');
+  const communitySelect = makeCommunitySelect('quote-community-select');
   const row = make('div', 'quote-form-actions');
   row.append(submit, cancel);
-  formEl.append(textarea, policySelect, row);
+  formEl.append(textarea, policySelect, communitySelect, row);
   formEl.addEventListener('submit', async (event) => {
     event.preventDefault();
     const content = textarea.value.trim();
@@ -607,7 +618,7 @@ function toggleQuoteForm(post, card, button) {
         method: 'POST',
         credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-        body: JSON.stringify({ content, replyPolicy: policySelect.value })
+        body: JSON.stringify({ content, replyPolicy: policySelect.value, communitySlug: communitySelect.value || undefined })
       });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.error || 'تعذر نشر الاقتباس.');
@@ -684,6 +695,12 @@ function renderPost(post, { single = false } = {}) {
   const metaStart = make('span', 'post-meta-start');
   metaStart.append(make('span', 'post-kind', kind));
   if (post.isHidden) metaStart.append(make('span', 'hidden-badge', 'مخفي عن الزوّار'));
+  if (post.community) {
+    const badge = make('a', 'community-badge',
+      `${post.community.visibility === 'private' ? '🔒' : '👥'} ${post.community.name || post.community.slug}`);
+    badge.href = `/c/${encodeURIComponent(post.community.slug || '')}`;
+    metaStart.append(badge);
+  }
   if (post.replyPolicy && post.replyPolicy !== 'everyone') {
     metaStart.append(make('span', 'reply-policy-badge', `الردود: ${post.replyPolicyLabel || post.replyPolicy}`));
   }
@@ -702,6 +719,31 @@ function renderPost(post, { single = false } = {}) {
     reportButton.setAttribute('aria-label', 'الإبلاغ عن هذا المنشور');
     reportButton.addEventListener('click', () => reportPost(post, reportButton));
     metaEnd.append(reportButton);
+  }
+  if (post.community && currentCommunity
+    && currentCommunity.slug === post.community.slug
+    && currentCommunity.viewerStatus === 'approved'
+    && ['owner', 'moderator'].includes(currentCommunity.viewerRole)
+    && !post.isHidden) {
+    const hideButton = make('button', 'report-post-button', 'إخفاء (إشراف)');
+    hideButton.type = 'button';
+    hideButton.addEventListener('click', async () => {
+      if (!window.confirm('إخفاء هذا المنشور عن أعضاء المجتمع؟')) return;
+      hideButton.disabled = true;
+      try {
+        const response = await fetch(
+          `/api/communities/${encodeURIComponent(post.community.slug)}/posts/${encodeURIComponent(post.id)}/hide`,
+          { method: 'POST', credentials: 'same-origin', headers: { Accept: 'application/json' } });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(data.error || 'تعذر إخفاء المنشور.');
+        showToast('أُخفي المنشور عن المجتمع.', 'success');
+        card.remove();
+      } catch (error) {
+        hideButton.disabled = false;
+        showToast(error.message || 'تعذر إخفاء المنشور.', 'error');
+      }
+    });
+    metaEnd.append(hideButton);
   }
   const shareButton = make('button', 'share-post-button', 'مشاركة');
   shareButton.type = 'button';
@@ -766,21 +808,26 @@ function renderPost(post, { single = false } = {}) {
   actions.append(replyLink, countLink, likeButton, bookmarkButton);
   if (!post.isReply) {
     const authorProtected = Boolean(post.author?.isProtected);
+    const inCommunity = Boolean(post.community);
     const repostButton = make('button', 'social-button repost-button');
     repostButton.type = 'button';
     syncRepostButton(post, repostButton);
-    if (authorProtected) {
+    if (authorProtected || inCommunity) {
       repostButton.disabled = true;
-      repostButton.title = 'حساب محمي: لا يمكن إعادة نشر منشوراته';
+      repostButton.title = inCommunity
+        ? 'منشورات المجتمعات حصرية داخل مجتمعها'
+        : 'حساب محمي: لا يمكن إعادة نشر منشوراته';
     } else {
       repostButton.addEventListener('click', () => toggleRepost(post, repostButton));
     }
     const quoteButton = make('button', 'social-button quote-button', `اقتباس ${Number(post.quoteCount || 0)}`);
     quoteButton.type = 'button';
     quoteButton.setAttribute('aria-expanded', 'false');
-    if (authorProtected) {
+    if (authorProtected || inCommunity) {
       quoteButton.disabled = true;
-      quoteButton.title = 'حساب محمي: لا يمكن اقتباس منشوراته';
+      quoteButton.title = inCommunity
+        ? 'منشورات المجتمعات حصرية داخل مجتمعها'
+        : 'حساب محمي: لا يمكن اقتباس منشوراته';
     } else {
       quoteButton.addEventListener('click', () => toggleQuoteForm(post, card, quoteButton));
     }
@@ -959,7 +1006,9 @@ function renderProfileSocial(data) {
       const reportButton = make('button', 'button button-small button-outline', 'بلاغ عن الحساب');
       reportButton.type = 'button';
       reportButton.addEventListener('click', () => reportAccount(profileUser.username, reportButton));
-      host.append(muteButton, blockButton, reportButton);
+      const messageButton = make('a', 'button button-small button-outline', '✉ رسالة خاصة');
+      messageButton.href = `/messages/${encodeURIComponent(profileUser.username)}`;
+      host.append(messageButton, muteButton, blockButton, reportButton);
       if (data.isMuted) {
         host.append(make('p', 'protected-note', 'هذا الحساب مكتوم لديك: لا تظهر منشوراته في الرئيسية وصفحة المنشور والردود، وتراها هنا فقط لأنك زرت صفحته.'));
       }
@@ -1052,6 +1101,7 @@ function applyProfileHeader(data) {
 function feedUrl(cursor) {
   const params = new URLSearchParams({ limit: String(PAGE_LIMIT) });
   if (cursor) params.set('cursor', cursor);
+  if (communitySlug) return `/api/communities/${encodeURIComponent(communitySlug)}?${params}`;
   if (tagName) return `/api/tags/${encodeURIComponent(tagName)}?${params}`;
   if (isSearchPage) {
     params.set('q', searchQuery);
@@ -1166,6 +1216,8 @@ async function loadSearchPage() {
     if (usersSection) feed.append(usersSection);
     const hashtagsSection = renderSearchHashtags(data.hashtags || []);
     if (hashtagsSection) feed.append(hashtagsSection);
+    const communitiesSection = renderSearchCommunities(data.communities || []);
+    if (communitiesSection) feed.append(communitiesSection);
     feed.append(make('h3', 'search-section-title', 'المنشورات'));
     if (!(data.posts || []).length) {
       feed.append(make('p', 'empty-state', 'لا منشورات مطابقة لبحثك.'));
@@ -1311,6 +1363,668 @@ async function loadNotificationsPage() {
     await appendPage(true);
   } catch (error) {
     feed.replaceChildren(make('p', 'empty-state', error.message || 'تعذر تحميل الإشعارات.'));
+  }
+}
+
+// --- Direct messages + communities pages ---
+
+function makeCommunitySelect(className) {
+  const select = make('select', className);
+  select.setAttribute('aria-label', 'النشر في مجتمع');
+  const general = make('option', '', 'المدونة العامة');
+  general.value = '';
+  select.append(general);
+  for (const community of myCommunities) {
+    if (community.viewerStatus !== 'approved') continue;
+    const option = make('option', '',
+      `${community.visibility === 'private' ? '🔒' : '👥'} ${community.name}`);
+    option.value = community.slug;
+    select.append(option);
+  }
+  if (communitySlug) select.value = communitySlug;
+  return select;
+}
+
+async function loadMyCommunities() {
+  if (!currentUser) { myCommunities = []; return; }
+  try {
+    const response = await fetch('/api/communities', {
+      headers: { Accept: 'application/json' }, credentials: 'same-origin'
+    });
+    const data = await response.json().catch(() => ({}));
+    if (response.ok) myCommunities = data.mine || [];
+  } catch {
+    myCommunities = [];
+  }
+  const select = document.querySelector('#communitySelect');
+  if (select) {
+    const current = select.value;
+    select.replaceChildren();
+    const general = make('option', '', 'المدونة العامة (صفحتي والرئيسية)');
+    general.value = '';
+    select.append(general);
+    for (const community of myCommunities) {
+      if (community.viewerStatus !== 'approved') continue;
+      const option = make('option', '',
+        `${community.visibility === 'private' ? '🔒' : '👥'} ${community.name} (مجتمع)`);
+      option.value = community.slug;
+      select.append(option);
+    }
+    select.value = communitySlug || current || '';
+  }
+}
+
+function loginPromptBox(text) {
+  const box = make('div', 'empty-state empty-cta');
+  box.append(make('p', '', text));
+  const login = make('a', 'button button-primary', 'تسجيل الدخول');
+  login.href = '/login';
+  const register = make('a', 'button button-outline', 'إنشاء حساب');
+  register.href = '/register';
+  box.append(login, register);
+  return box;
+}
+
+function formatDateTime(value) {
+  const date = new Date(value);
+  return Number.isNaN(date.valueOf()) ? ''
+    : new Intl.DateTimeFormat('ar', { dateStyle: 'medium', timeStyle: 'short' }).format(date);
+}
+
+async function loadMessagesPage() {
+  setupDiscoveryShell('رسائلك الخاصة', 'الرسائل');
+  nextCursor = null;
+  if (!currentUser) {
+    feed.replaceChildren(loginPromptBox('سجّل الدخول أولًا لعرض رسائلك الخاصة.'));
+    return;
+  }
+  feed.replaceChildren(make('p', 'loading-state', 'جارٍ تحميل المحادثات...'));
+  try {
+    const response = await fetch('/api/messages', {
+      headers: { Accept: 'application/json' }, credentials: 'same-origin'
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || 'تعذر تحميل المحادثات.');
+    unreadMessageCount = Number(data.unreadCount || 0);
+    renderAccountActions();
+    feed.replaceChildren();
+    feed.append(make('p', 'protected-note',
+      'الرسائل الخاصة بينك وبين الطرف الآخر فقط، ولا تظهر في البحث أو الإشعارات بنصها. لبدء محادثة افتح صفحة المستخدم واضغط «رسالة خاصة».'));
+    if (!(data.conversations || []).length) {
+      feed.append(make('p', 'empty-state', 'لا محادثات بعد.'));
+      return;
+    }
+    for (const conversation of data.conversations) {
+      const card = make('article', `notification-item${conversation.unreadCount ? ' is-unread' : ''}`);
+      const icon = make('span', 'notification-icon', '✉');
+      icon.setAttribute('aria-hidden', 'true');
+      const copy = make('div', 'notification-copy');
+      const link = make('a', 'notification-text',
+        `${conversation.user.displayName || conversation.user.username} (@${conversation.user.username})`
+        + (conversation.isMuted ? ' · مكتوم' : '')
+        + (conversation.isBlocked ? ' · محظور لديك' : ''));
+      link.href = `/messages/${encodeURIComponent(conversation.user.username)}`;
+      copy.append(link);
+      const excerpt = conversation.lastMessage.mediaType
+        ? (conversation.lastMessage.excerpt
+          || (conversation.lastMessage.mediaType === 'video' ? '🎬 فيديو' : '🖼 صورة'))
+        : conversation.lastMessage.excerpt;
+      copy.append(make('span', 'notification-time',
+        `${conversation.lastMessage.mine ? 'أنت: ' : ''}${excerpt} · ${formatDateTime(conversation.lastMessage.createdAt)}`));
+      card.append(icon, copy);
+      if (conversation.unreadCount) {
+        const badge = make('span', 'notification-badge',
+          conversation.unreadCount > 99 ? '99+' : String(conversation.unreadCount));
+        badge.setAttribute('aria-label', `${conversation.unreadCount} رسالة غير مقروءة`);
+        card.append(badge);
+      }
+      card.addEventListener('click', (event) => {
+        if (event.target.closest('a, button')) return;
+        location.href = link.href;
+      });
+      feed.append(card);
+    }
+  } catch (error) {
+    feed.replaceChildren(make('p', 'empty-state', error.message || 'تعذر تحميل المحادثات.'));
+  }
+}
+
+function renderDirectMessage(message) {
+  const bubble = make('article', `dm-bubble${message.mine ? ' dm-bubble--mine' : ''}`);
+  if (message.content) bubble.append(make('p', 'dm-content', message.content));
+  if (message.mediaType === 'image' && message.mediaUrl) {
+    const image = document.createElement('img');
+    image.className = 'post-image dm-media';
+    image.src = message.mediaDisplayUrl || message.mediaUrl;
+    image.alt = 'صورة في رسالة خاصة';
+    image.loading = 'lazy';
+    bubble.append(image);
+  }
+  if (message.mediaType === 'video' && message.mediaUrl) {
+    const video = document.createElement('video');
+    video.className = 'post-video dm-media';
+    video.src = message.mediaDisplayUrl || message.mediaUrl;
+    if (message.mediaPosterUrl) video.poster = message.mediaPosterUrl;
+    video.controls = true;
+    video.preload = 'metadata';
+    bubble.append(video);
+  }
+  const meta = make('div', 'dm-meta');
+  meta.append(make('time', '', formatDateTime(message.createdAt)
+    + (message.mine ? (message.readAt ? ' · قُرئت' : ' · أُرسلت') : '')));
+  if (message.mine) {
+    const deleteButton = make('button', 'delete-post-button', 'حذف');
+    deleteButton.type = 'button';
+    deleteButton.addEventListener('click', async () => {
+      if (!window.confirm('حذف هذه الرسالة نهائيًا من المحادثة لدى الطرفين؟')) return;
+      deleteButton.disabled = true;
+      try {
+        const response = await fetch(`/api/messages/by-id/${encodeURIComponent(message.id)}`, {
+          method: 'DELETE', credentials: 'same-origin', headers: { Accept: 'application/json' }
+        });
+        const data = await response.json().catch(() => ({}));
+        if (!response.ok) throw new Error(data.error || 'تعذر حذف الرسالة.');
+        bubble.remove();
+        showToast('حُذفت الرسالة.', 'success');
+      } catch (error) {
+        deleteButton.disabled = false;
+        showToast(error.message || 'تعذر حذف الرسالة.', 'error');
+      }
+    });
+    meta.append(deleteButton);
+  }
+  bubble.append(meta);
+  return bubble;
+}
+
+async function loadConversationPage() {
+  setupDiscoveryShell('رسالة خاصة', `محادثة @${conversationUsername}`);
+  nextCursor = null;
+  if (!currentUser) {
+    feed.replaceChildren(loginPromptBox('سجّل الدخول أولًا لعرض هذه المحادثة.'));
+    return;
+  }
+  feed.replaceChildren(make('p', 'loading-state', 'جارٍ تحميل المحادثة...'));
+  try {
+    const response = await fetch(`/api/messages/${encodeURIComponent(conversationUsername)}?limit=30`, {
+      headers: { Accept: 'application/json' }, credentials: 'same-origin'
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || 'تعذر تحميل المحادثة.');
+    unreadMessageCount = Number(data.unreadCount || 0);
+    renderAccountActions();
+    setupDiscoveryShell('رسالة خاصة',
+      `${data.user.displayName || data.user.username} (@${data.user.username})`);
+    feed.replaceChildren();
+    const back = make('a', 'button button-small button-outline', '→ كل المحادثات');
+    back.href = '/messages';
+    const profile = make('a', 'button button-small button-outline', 'صفحة المستخدم');
+    profile.href = `/u/${encodeURIComponent(data.user.username)}`;
+    const toolbar = make('div', 'notifications-toolbar');
+    toolbar.append(back, profile);
+    feed.append(toolbar);
+    const list = make('div', 'dm-list');
+    if (data.nextBeforeId) {
+      const more = make('button', 'button button-secondary load-more', 'تحميل رسائل أقدم');
+      more.type = 'button';
+      let beforeId = data.nextBeforeId;
+      more.addEventListener('click', async () => {
+        more.disabled = true;
+        try {
+          const olderResponse = await fetch(
+            `/api/messages/${encodeURIComponent(conversationUsername)}?limit=30&before=${encodeURIComponent(beforeId)}`,
+            { headers: { Accept: 'application/json' }, credentials: 'same-origin' });
+          const older = await olderResponse.json().catch(() => ({}));
+          if (!olderResponse.ok) throw new Error(older.error || 'تعذر تحميل الرسائل الأقدم.');
+          const fragment = document.createDocumentFragment();
+          for (const message of older.messages || []) fragment.append(renderDirectMessage(message));
+          list.insertBefore(fragment, more.nextSibling);
+          beforeId = older.nextBeforeId;
+          if (!beforeId) more.remove();
+          else more.disabled = false;
+        } catch (error) {
+          more.disabled = false;
+          showToast(error.message || 'تعذر تحميل الرسائل الأقدم.', 'error');
+        }
+      });
+      list.append(more);
+    }
+    if (!(data.messages || []).length) {
+      list.append(make('p', 'empty-state', 'لا رسائل بعد. اكتب أول رسالة بالأسفل.'));
+    }
+    for (const message of data.messages || []) list.append(renderDirectMessage(message));
+    feed.append(list);
+
+    if (!data.canSend) {
+      const reasons = {
+        blocked_by_sender: 'أنت حاظر هذا الحساب، فلا يمكنك مراسلته. ألغِ الحظر من صفحته أولًا.',
+        protected: 'هذا حساب محمي، ولا يستقبل الرسائل إلا من متابعيه المعتمدين أو من يتابعهم.',
+        recipient_banned: 'هذا الحساب غير متاح للمراسلة.',
+        self: 'لا يمكنك مراسلة نفسك.'
+      };
+      feed.append(make('p', 'protected-note',
+        reasons[data.sendBlockReason] || 'لا يمكنك إرسال رسائل إلى هذا الحساب حاليًا.'));
+      return;
+    }
+    const formEl = make('form', 'reply-form dm-form');
+    const textarea = make('textarea', 'reply-content');
+    textarea.maxLength = 10000;
+    textarea.placeholder = 'اكتب رسالتك الخاصة... (حتى 10000 حرف)';
+    textarea.setAttribute('aria-label', 'نص الرسالة');
+    const fileInput = make('input', 'reply-file');
+    fileInput.type = 'file';
+    fileInput.accept = 'image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm';
+    fileInput.setAttribute('aria-label', 'إرفاق صورة أو فيديو');
+    const message = make('p', 'form-message', '');
+    message.setAttribute('role', 'status');
+    message.setAttribute('aria-live', 'polite');
+    const submit = make('button', 'button button-primary', 'إرسال');
+    submit.type = 'submit';
+    formEl.addEventListener('submit', async (event) => {
+      event.preventDefault();
+      const content = textarea.value.trim();
+      const file = fileInput.files[0];
+      const fail = (text) => {
+        message.textContent = text;
+        message.className = 'form-message error';
+        showToast(text, 'error');
+      };
+      if (!content && !file) return fail('اكتب رسالة أو أرفق صورة أو فيديو أولًا.');
+      if (file && file.size > MAX_MEDIA_BYTES) return fail('حجم الملف يتجاوز الحد الأقصى وهو 25 ميغابايت.');
+      submit.disabled = true;
+      submit.textContent = 'جارٍ الإرسال...';
+      message.textContent = '';
+      try {
+        let body = { content };
+        if (file) {
+          const mediaType = VIDEO_TYPES.has(file.type) ? 'video' : 'image';
+          const uploaded = await uploadMediaToCloudinary(file, mediaType);
+          body = { ...body, mediaType, mediaUrl: uploaded.mediaUrl, mediaPublicId: uploaded.mediaPublicId };
+        }
+        const sendResponse = await fetch(`/api/messages/${encodeURIComponent(conversationUsername)}`, {
+          method: 'POST',
+          credentials: 'same-origin',
+          headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+          body: JSON.stringify(body)
+        });
+        const result = await sendResponse.json().catch(() => ({}));
+        if (!sendResponse.ok) throw new Error(result.error || 'تعذر إرسال الرسالة.');
+        list.querySelector('.empty-state')?.remove();
+        list.append(renderDirectMessage(result.message));
+        formEl.reset();
+        showToast('أُرسلت الرسالة.', 'success');
+      } catch (error) {
+        fail(error.message || 'حدث خطأ أثناء الإرسال.');
+      } finally {
+        submit.disabled = false;
+        submit.textContent = 'إرسال';
+      }
+    });
+    formEl.append(textarea, fileInput, submit, message);
+    feed.append(formEl);
+  } catch (error) {
+    feed.replaceChildren(make('p', 'empty-state', error.message || 'تعذر تحميل المحادثة.'));
+  }
+}
+
+function renderCommunityCard(community) {
+  const card = make('article', 'notification-item community-card');
+  const icon = make('span', 'notification-icon', community.visibility === 'private' ? '🔒' : '👥');
+  icon.setAttribute('aria-hidden', 'true');
+  const copy = make('div', 'notification-copy');
+  const link = make('a', 'notification-text', community.name);
+  link.href = `/c/${encodeURIComponent(community.slug)}`;
+  copy.append(link);
+  const statusLabels = {
+    approved: community.viewerRole === 'owner' ? 'أنت المالك'
+      : community.viewerRole === 'moderator' ? 'أنت مشرف' : 'أنت عضو',
+    pending: 'طلبك قيد المراجعة',
+    invited: 'لديك دعوة للانضمام'
+  };
+  copy.append(make('span', 'notification-time',
+    `@${community.slug} · ${community.visibility === 'private' ? 'مجتمع خاص' : 'مجتمع عام'}`
+    + (community.memberCount != null ? ` · ${community.memberCount} عضو` : '')
+    + (community.isHidden ? ' · مخفي إداريًا' : '')
+    + (statusLabels[community.viewerStatus] ? ` · ${statusLabels[community.viewerStatus]}` : '')
+    + (community.description ? ` — ${community.description}` : '')));
+  card.append(icon, copy);
+  card.addEventListener('click', (event) => {
+    if (event.target.closest('a, button')) return;
+    location.href = link.href;
+  });
+  return card;
+}
+
+function renderSearchCommunities(communities) {
+  if (!communities.length) return null;
+  const section = make('section', 'search-section');
+  section.append(make('h3', 'search-section-title', 'المجتمعات'));
+  for (const community of communities) section.append(renderCommunityCard(community));
+  return section;
+}
+
+async function loadCommunitiesPage() {
+  setupDiscoveryShell('اكتشف وانضم', 'المجتمعات');
+  nextCursor = null;
+  feed.replaceChildren(make('p', 'loading-state', 'جارٍ تحميل المجتمعات...'));
+  try {
+    const response = await fetch('/api/communities', {
+      headers: { Accept: 'application/json' }, credentials: 'same-origin'
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || 'تعذر تحميل المجتمعات.');
+    myCommunities = data.mine || myCommunities;
+    feed.replaceChildren();
+    if (currentUser) {
+      const formEl = make('form', 'reply-form community-create-form');
+      formEl.append(make('h3', 'reply-composer-title', 'أنشئ مجتمعًا جديدًا'));
+      const name = make('input', 'option-input');
+      name.placeholder = 'اسم المجتمع (حتى 60 حرفًا)';
+      name.maxLength = 60;
+      name.required = true;
+      name.setAttribute('aria-label', 'اسم المجتمع');
+      const slug = make('input', 'option-input');
+      slug.placeholder = 'المعرّف بالإنجليزية مثل tech-talk (3 إلى 30 حرفًا)';
+      slug.maxLength = 30;
+      slug.required = true;
+      slug.dir = 'ltr';
+      slug.setAttribute('aria-label', 'معرّف المجتمع');
+      const description = make('textarea', 'reply-content');
+      description.placeholder = 'وصف المجتمع (اختياري، حتى 500 حرف)';
+      description.maxLength = 500;
+      description.setAttribute('aria-label', 'وصف المجتمع');
+      const visibility = make('select', 'reply-type');
+      visibility.setAttribute('aria-label', 'خصوصية المجتمع');
+      for (const [value, label] of [
+        ['public', 'عام: يراه الجميع وينضم إليه أي مسجّل'],
+        ['private', 'خاص: لا يرى محتواه وأعضاءه إلا أعضاؤه، والانضمام بطلب وموافقة']
+      ]) {
+        const option = make('option', '', label);
+        option.value = value;
+        visibility.append(option);
+      }
+      const message = make('p', 'form-message', '');
+      message.setAttribute('role', 'status');
+      const submit = make('button', 'button button-primary', 'إنشاء المجتمع');
+      submit.type = 'submit';
+      formEl.addEventListener('submit', async (event) => {
+        event.preventDefault();
+        submit.disabled = true;
+        submit.textContent = 'جارٍ الإنشاء...';
+        try {
+          const createResponse = await fetch('/api/communities', {
+            method: 'POST',
+            credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+            body: JSON.stringify({
+              name: name.value, slug: slug.value,
+              description: description.value, visibility: visibility.value
+            })
+          });
+          const result = await createResponse.json().catch(() => ({}));
+          if (!createResponse.ok) throw new Error(result.error || 'تعذر إنشاء المجتمع.');
+          showToast('أُنشئ المجتمع بنجاح.', 'success');
+          location.href = `/c/${encodeURIComponent(result.community.slug)}`;
+        } catch (error) {
+          submit.disabled = false;
+          submit.textContent = 'إنشاء المجتمع';
+          message.textContent = error.message || 'تعذر إنشاء المجتمع.';
+          message.className = 'form-message error';
+          showToast(message.textContent, 'error');
+        }
+      });
+      formEl.append(name, slug, description, visibility, submit, message);
+      feed.append(formEl);
+    } else {
+      feed.append(loginPromptBox('سجّل الدخول لإنشاء مجتمع أو الانضمام إلى مجتمع. المجتمعات العامة ظاهرة للزوّار بالأسفل.'));
+    }
+    if ((data.mine || []).length) {
+      feed.append(make('h3', 'search-section-title', 'مجتمعاتي وطلباتي ودعواتي'));
+      for (const community of data.mine) feed.append(renderCommunityCard(community));
+    }
+    feed.append(make('h3', 'search-section-title', 'المجتمعات العامة'));
+    if (!(data.communities || []).length) {
+      feed.append(make('p', 'empty-state', 'لا مجتمعات عامة بعد.'));
+    }
+    for (const community of data.communities || []) feed.append(renderCommunityCard(community));
+  } catch (error) {
+    feed.replaceChildren(make('p', 'empty-state', error.message || 'تعذر تحميل المجتمعات.'));
+  }
+}
+
+async function communityAction(path, { method = 'POST', body, confirmText, successText } = {}) {
+  if (confirmText && !window.confirm(confirmText)) return false;
+  try {
+    const response = await fetch(path, {
+      method,
+      credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: body === undefined ? undefined : JSON.stringify(body)
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || 'تعذر تنفيذ الإجراء.');
+    if (successText) showToast(successText, 'success');
+    return data;
+  } catch (error) {
+    showToast(error.message || 'تعذر تنفيذ الإجراء.', 'error');
+    return false;
+  }
+}
+
+async function loadCommunityPage() {
+  setupDiscoveryShell('مجتمع', `@${communitySlug}`);
+  nextCursor = null;
+  feed.replaceChildren(make('p', 'loading-state', 'جارٍ تحميل المجتمع...'));
+  try {
+    const response = await fetch(feedUrl(null), {
+      headers: { Accept: 'application/json' }, credentials: 'same-origin'
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || 'المجتمع غير موجود.');
+    currentCommunity = data.community;
+    const community = data.community;
+    setupDiscoveryShell(
+      community.visibility === 'private' ? 'مجتمع خاص 🔒' : 'مجتمع عام 👥',
+      community.name);
+    feed.replaceChildren();
+    const head = make('section', 'community-head');
+    head.append(make('p', 'protected-note',
+      `@${community.slug} · ${community.visibility === 'private' ? 'خاص' : 'عام'}`
+      + (community.memberCount != null ? ` · ${community.memberCount} عضو` : '')
+      + (community.postCount != null ? ` · ${community.postCount} منشور` : '')
+      + (community.owner ? ` · المالك ${community.owner.displayName} (@${community.owner.username})` : '')));
+    if (community.description) head.append(make('p', 'profile-bio', community.description));
+    const actions = make('div', 'community-actions');
+    const reload = async () => { await loadMyCommunities(); await loadCommunityPage(); syncPublisherVisibility(); };
+    if (!currentUser) {
+      const login = make('a', 'button button-small button-primary', 'سجّل الدخول للانضمام');
+      login.href = '/login';
+      actions.append(login);
+    } else if (community.viewerStatus === 'approved') {
+      const roleLabels = { owner: 'أنت المالك', moderator: 'أنت مشرف', member: 'أنت عضو' };
+      actions.append(make('span', 'protected-badge', roleLabels[community.viewerRole] || 'أنت عضو'));
+      if (community.viewerRole !== 'owner') {
+        const leave = make('button', 'button button-small button-outline', 'مغادرة المجتمع');
+        leave.type = 'button';
+        leave.addEventListener('click', async () => {
+          if (await communityAction(`/api/communities/${encodeURIComponent(community.slug)}/leave`,
+            { confirmText: 'مغادرة هذا المجتمع؟', successText: 'غادرت المجتمع.' })) await reload();
+        });
+        actions.append(leave);
+      } else {
+        const del = make('button', 'button button-small button-outline', 'حذف المجتمع');
+        del.type = 'button';
+        del.addEventListener('click', async () => {
+          const result = await communityAction(`/api/communities/${encodeURIComponent(community.slug)}`,
+            { method: 'DELETE', confirmText: 'حذف المجتمع وكل منشوراته نهائيًا؟ لا يمكن التراجع.', successText: 'حُذف المجتمع.' });
+          if (result) location.href = '/communities';
+        });
+        actions.append(del);
+      }
+    } else if (community.viewerStatus === 'pending') {
+      actions.append(make('span', 'protected-badge', 'طلب انضمامك قيد المراجعة'));
+      const cancel = make('button', 'button button-small button-outline', 'إلغاء الطلب');
+      cancel.type = 'button';
+      cancel.addEventListener('click', async () => {
+        if (await communityAction(`/api/communities/${encodeURIComponent(community.slug)}/leave`,
+          { successText: 'أُلغي طلب الانضمام.' })) await reload();
+      });
+      actions.append(cancel);
+    } else {
+      const join = make('button', 'button button-small button-primary',
+        community.viewerStatus === 'invited' ? 'قبول الدعوة والانضمام'
+          : community.visibility === 'private' ? 'طلب الانضمام' : 'الانضمام إلى المجتمع');
+      join.type = 'button';
+      join.addEventListener('click', async () => {
+        const result = await communityAction(`/api/communities/${encodeURIComponent(community.slug)}/join`,
+          { body: {}, successText: community.visibility === 'private' && community.viewerStatus !== 'invited'
+            ? 'أُرسل طلب الانضمام.' : 'انضممت إلى المجتمع.' });
+        if (result) await reload();
+      });
+      actions.append(join);
+      if (community.viewerStatus === 'invited') {
+        const decline = make('button', 'button button-small button-outline', 'رفض الدعوة');
+        decline.type = 'button';
+        decline.addEventListener('click', async () => {
+          if (await communityAction(`/api/communities/${encodeURIComponent(community.slug)}/leave`,
+            { successText: 'رُفضت الدعوة.' })) await reload();
+        });
+        actions.append(decline);
+      }
+    }
+    head.append(actions);
+    if (!data.canViewContent) {
+      head.append(make('p', 'protected-note',
+        'هذا مجتمع خاص: منشوراته وأعضاؤه متاحون لأعضائه المعتمدين فقط. اطلب الانضمام ليراجع المالك أو المشرفون طلبك.'));
+    }
+    feed.append(head);
+
+    const isModerator = community.viewerStatus === 'approved'
+      && ['owner', 'moderator'].includes(community.viewerRole);
+    if (isModerator) {
+      const panel = make('section', 'community-panel');
+      panel.append(make('h3', 'search-section-title', 'إدارة المجتمع'));
+      const inviteForm = make('form', 'community-invite-form');
+      const inviteInput = make('input', 'option-input');
+      inviteInput.placeholder = 'اسم مستخدم لدعوته';
+      inviteInput.setAttribute('aria-label', 'اسم مستخدم للدعوة');
+      const inviteButton = make('button', 'button button-small button-outline', 'دعوة');
+      inviteButton.type = 'submit';
+      inviteForm.append(inviteInput, inviteButton);
+      inviteForm.addEventListener('submit', async (event) => {
+        event.preventDefault();
+        const result = await communityAction(`/api/communities/${encodeURIComponent(community.slug)}/invite`,
+          { body: { username: inviteInput.value }, successText: 'أُرسلت الدعوة.' });
+        if (result) inviteInput.value = '';
+      });
+      panel.append(inviteForm);
+      if ((data.requests || []).length) {
+        panel.append(make('h4', 'search-section-title', 'طلبات الانضمام'));
+        for (const request of data.requests) {
+          const row = make('div', 'community-member-row');
+          const link = make('a', 'follow-list-link',
+            `${request.user.displayName || request.user.username} (@${request.user.username})`);
+          link.href = `/u/${encodeURIComponent(request.user.username)}`;
+          row.append(link);
+          for (const [action, label] of [['approve', 'موافقة'], ['reject', 'رفض']]) {
+            const button = make('button', 'button button-small button-outline', label);
+            button.type = 'button';
+            button.addEventListener('click', async () => {
+              if (await communityAction(
+                `/api/communities/${encodeURIComponent(community.slug)}/requests/${encodeURIComponent(request.user.id)}/${action}`,
+                { body: {}, successText: action === 'approve' ? 'قُبل العضو.' : 'رُفض الطلب.' })) await reload();
+            });
+            row.append(button);
+          }
+          panel.append(row);
+        }
+      }
+      if ((data.bannedMembers || []).length) {
+        panel.append(make('h4', 'search-section-title', 'المحظورون من المجتمع'));
+        for (const banned of data.bannedMembers) {
+          const row = make('div', 'community-member-row');
+          row.append(make('span', '', `${banned.user.displayName || banned.user.username} (@${banned.user.username})`));
+          const unban = make('button', 'button button-small button-outline', 'إلغاء الحظر');
+          unban.type = 'button';
+          unban.addEventListener('click', async () => {
+            if (await communityAction(
+              `/api/communities/${encodeURIComponent(community.slug)}/members/${encodeURIComponent(banned.user.id)}/unban`,
+              { body: {}, successText: 'أُلغي حظر العضو من المجتمع.' })) await reload();
+          });
+          row.append(unban);
+          panel.append(row);
+        }
+      }
+      feed.append(panel);
+    }
+
+    if (data.canViewContent && (data.members || []).length) {
+      const membersSection = make('section', 'community-panel');
+      membersSection.append(make('h3', 'search-section-title', `الأعضاء (${data.members.length})`));
+      for (const member of data.members) {
+        const row = make('div', 'community-member-row');
+        const link = make('a', 'follow-list-link',
+          `${member.user.displayName || member.user.username} (@${member.user.username}) · ${member.roleLabel}`);
+        link.href = `/u/${encodeURIComponent(member.user.username)}`;
+        row.append(link);
+        const isSelf = currentUser && String(member.user.id) === String(currentUser.id);
+        if (!isSelf && community.viewerRole === 'owner' && member.role !== 'owner') {
+          const roleButton = make('button', 'button button-small button-outline',
+            member.role === 'moderator' ? 'إلغاء الإشراف' : 'تعيين مشرفًا');
+          roleButton.type = 'button';
+          roleButton.addEventListener('click', async () => {
+            if (await communityAction(
+              `/api/communities/${encodeURIComponent(community.slug)}/members/${encodeURIComponent(member.user.id)}/role`,
+              { body: { role: member.role === 'moderator' ? 'member' : 'moderator' },
+                successText: 'حُدّث دور العضو.' })) await reload();
+          });
+          const transferButton = make('button', 'button button-small button-outline', 'نقل الملكية');
+          transferButton.type = 'button';
+          transferButton.addEventListener('click', async () => {
+            if (await communityAction(`/api/communities/${encodeURIComponent(community.slug)}/transfer`,
+              { body: { userId: member.user.id },
+                confirmText: `نقل ملكية المجتمع إلى @${member.user.username}؟ ستصبح مشرفًا.`,
+                successText: 'نُقلت الملكية.' })) await reload();
+          });
+          row.append(roleButton, transferButton);
+        }
+        const canModerate = !isSelf && isModerator && member.role !== 'owner'
+          && (community.viewerRole === 'owner' || member.role === 'member');
+        if (canModerate) {
+          for (const [action, label, confirmText] of [
+            ['remove', 'إزالة', 'إزالة هذا العضو من المجتمع؟'],
+            ['ban', 'حظر من المجتمع', 'حظر هذا العضو من المجتمع؟ لن يستطيع الانضمام أو النشر فيه.']
+          ]) {
+            const button = make('button', 'button button-small button-outline', label);
+            button.type = 'button';
+            button.addEventListener('click', async () => {
+              if (await communityAction(
+                `/api/communities/${encodeURIComponent(community.slug)}/members/${encodeURIComponent(member.user.id)}/${action}`,
+                { body: {}, confirmText, successText: 'تم تنفيذ الإجراء.' })) await reload();
+            });
+            row.append(button);
+          }
+        }
+        membersSection.append(row);
+      }
+      feed.append(membersSection);
+    }
+
+    if (data.canViewContent) {
+      feed.append(make('h3', 'search-section-title', 'منشورات المجتمع'));
+      nextCursor = data.nextCursor || null;
+      if (!(data.posts || []).length) {
+        feed.append(make('p', 'empty-state',
+          community.viewerStatus === 'approved'
+            ? 'لا منشورات في هذا المجتمع بعد. انشر أول منشور من نموذج النشر واختر هذا المجتمع.'
+            : 'لا منشورات في هذا المجتمع بعد.'));
+      }
+      for (const post of data.posts || []) feed.append(renderPost(post));
+      appendLoadMoreButton();
+    }
+    syncPublisherVisibility();
+  } catch (error) {
+    feed.replaceChildren(make('p', 'empty-state', error.message || 'تعذر تحميل المجتمع.'));
   }
 }
 
@@ -1569,6 +2283,10 @@ async function loadPosts() {
   if (tagName) return loadTagPage();
   if (isSearchPage) return loadSearchPage();
   if (isNotificationsPage) return loadNotificationsPage();
+  if (isMessagesPage) return loadMessagesPage();
+  if (conversationUsername) return loadConversationPage();
+  if (isCommunitiesPage) return loadCommunitiesPage();
+  if (communitySlug) return loadCommunityPage();
   nextCursor = null;
   feed.replaceChildren(make('p', 'loading-state', 'جارٍ تحميل المشاركات...'));
   try {
@@ -1631,6 +2349,7 @@ form.addEventListener('submit', async (event) => {
   const options = [...optionsHost.querySelectorAll('input')].map((input) => input.value.trim()).filter(Boolean);
   if (type === 'poll' && (options.length < 2 || options.length > MAX_OPTIONS)) return showMessage('أضف خيارين على الأقل للاستطلاع.', true);
   const replyPolicy = document.querySelector('#replyPolicy')?.value || 'everyone';
+  const selectedCommunity = document.querySelector('#communitySelect')?.value || '';
   const file = mediaInput.files[0];
   if ((type === 'image' || type === 'video') && !file) return showMessage('اختر ملفًا قبل النشر.', true);
   if (file && file.size > MAX_MEDIA_BYTES) return showMessage('حجم الملف يتجاوز الحد الأقصى وهو 25 ميغابايت.', true);
@@ -1644,14 +2363,16 @@ form.addEventListener('submit', async (event) => {
         method: 'POST',
         credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ type, content, replyPolicy, mediaUrl: uploaded.mediaUrl, mediaPublicId: uploaded.mediaPublicId })
+        body: JSON.stringify({ type, content, replyPolicy, communitySlug: selectedCommunity || undefined, mediaUrl: uploaded.mediaUrl, mediaPublicId: uploaded.mediaPublicId })
       });
     } else {
-      response = await fetch('/api/posts', {method:'POST', credentials:'same-origin', headers:{'Content-Type':'application/json'}, body:JSON.stringify({type, content, options, replyPolicy})});
+      response = await fetch('/api/posts', {method:'POST', credentials:'same-origin', headers:{'Content-Type':'application/json'}, body:JSON.stringify({type, content, options, replyPolicy, communitySlug: selectedCommunity || undefined})});
     }
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || 'تعذر نشر المشاركة.');
     form.reset(); optionsHost.replaceChildren(); syncComposer();
+    const communitySelectEl = document.querySelector('#communitySelect');
+    if (communitySelectEl) communitySelectEl.value = communitySlug || selectedCommunity || '';
     updateCharCount();
     showMessage('تم نشر مشاركتك بنجاح.');
     await loadPosts();
@@ -1664,6 +2385,10 @@ form.addEventListener('submit', async (event) => {
 });
 
 function canPublishHere() {
+  if (communitySlug) {
+    return Boolean(currentUser && currentCommunity
+      && currentCommunity.viewerStatus === 'approved');
+  }
   if (singlePostId || isDiscoveryPage) return false;
   return profileUsername ? isProfileOwner : Boolean(currentUser || isAdmin);
 }
@@ -1693,6 +2418,16 @@ function renderAccountActions() {
       badge.setAttribute('aria-label', `${unreadNotificationCount} إشعار غير مقروء`);
       notifications.append(badge);
     }
+    const messages = make('a', 'button button-small button-outline notifications-link', '✉ الرسائل');
+    messages.href = '/messages';
+    if (unreadMessageCount > 0) {
+      const badge = make('span', 'notification-badge',
+        unreadMessageCount > 99 ? '99+' : String(unreadMessageCount));
+      badge.setAttribute('aria-label', `${unreadMessageCount} رسالة غير مقروءة`);
+      messages.append(badge);
+    }
+    const communities = make('a', 'button button-small button-outline', '👥 المجتمعات');
+    communities.href = '/communities';
     const bookmarks = make('a', 'button button-small button-outline', 'المحفوظات');
     bookmarks.href = '/bookmarks';
     const settings = make('a', 'button button-small button-outline', 'تعديل صفحتي');
@@ -1707,7 +2442,7 @@ function renderAccountActions() {
         location.href = '/';
       }
     });
-    host.append(mine, notifications, bookmarks, settings, logout);
+    host.append(mine, notifications, messages, communities, bookmarks, settings, logout);
     return;
   }
   if (isAdmin) {
@@ -1716,11 +2451,13 @@ function renderAccountActions() {
     host.append(admin);
     return;
   }
+  const communities = make('a', 'button button-small button-outline', '👥 المجتمعات');
+  communities.href = '/communities';
   const login = make('a', 'button button-small button-outline', 'تسجيل الدخول');
   login.href = '/login';
   const register = make('a', 'button button-small button-primary', 'إنشاء حساب');
   register.href = '/register';
-  host.append(login, register);
+  host.append(communities, login, register);
 }
 
 async function init() {
@@ -1733,11 +2470,13 @@ async function init() {
     currentUser = data.user || null;
     isAdmin = Boolean(data.admin);
     unreadNotificationCount = Number(data.unreadNotificationCount || 0);
+    unreadMessageCount = Number(data.unreadMessageCount || 0);
   } catch {
     currentUser = null;
     isAdmin = false;
   }
   renderAccountActions();
+  await loadMyCommunities();
   syncPublisherVisibility();
   loadTrending();
   await loadPosts();

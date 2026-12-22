@@ -82,7 +82,15 @@ import {
   parseSearchQuery,
   escapeLikePattern,
   NOTIFICATION_TYPES,
-  MAX_HASHTAGS_PER_POST
+  MAX_HASHTAGS_PER_POST,
+  MAX_DIRECT_MESSAGE_LENGTH,
+  validateCommunitySlug,
+  validateCommunityInput,
+  directMessageBlockReason,
+  validateDirectMessage,
+  canViewCommunity,
+  canModerateCommunityMember,
+  communityRoleLabel
 } from '../server.js';
 
 test('media ownership: only the pending owner may attach, with matching type', () => {
@@ -939,4 +947,109 @@ test('export includes hashtags and notifications without content leak', () => {
   });
   assert.match(buildRobotsTxt(), /Disallow: \/notifications/);
   assert.match(buildRobotsTxt(), /Disallow: \/search/);
+});
+
+test('direct messages: gate reasons, length, media, notification target', () => {
+  assert.equal(directMessageBlockReason({}), null);
+  assert.equal(directMessageBlockReason({ isSelf: true }), 'self');
+  assert.equal(directMessageBlockReason({ senderBanned: true }), 'sender_banned');
+  assert.equal(directMessageBlockReason({ recipientBanned: true }), 'recipient_banned');
+  assert.equal(directMessageBlockReason({ blockedBySender: true }), 'blocked_by_sender');
+  assert.equal(directMessageBlockReason({ blockedByRecipient: true }), 'blocked_by_recipient');
+  assert.equal(directMessageBlockReason({ recipientProtected: true }), 'protected');
+  assert.equal(directMessageBlockReason({
+    recipientProtected: true, senderApprovedFollower: true
+  }), null);
+  assert.equal(directMessageBlockReason({
+    recipientProtected: true, recipientFollowsSender: true
+  }), null);
+  assert.equal(validateDirectMessage('مرحبًا'), null);
+  assert.equal(validateDirectMessage('', 'image'), null);
+  assert.match(validateDirectMessage(''), /اكتب رسالة/);
+  assert.match(validateDirectMessage('x'.repeat(MAX_DIRECT_MESSAGE_LENGTH + 1)), /أطول/);
+  assert.match(validateDirectMessage('نص', 'audio'), /غير صالح/);
+  assert.equal(
+    notificationTargetPath({ type: 'direct_message', actorUsername: 'sara' }),
+    '/messages/sara');
+  assert.equal(notificationTargetPath({ type: 'direct_message' }), '/messages');
+  // Notification text never carries message content.
+  assert.equal(notificationText('direct_message', 'سارة'), 'أرسل لك سارة رسالة خاصة');
+});
+
+test('communities: slug/input validation, visibility, moderation hierarchy', () => {
+  assert.equal(validateCommunitySlug('Tech-Talk_1'), 'tech-talk_1');
+  assert.equal(validateCommunitySlug('ab'), null);
+  assert.equal(validateCommunitySlug('-bad'), null);
+  assert.equal(validateCommunitySlug('messages'), null);
+  assert.equal(validateCommunitySlug('مجتمع'), null);
+  assert.deepEqual(
+    validateCommunityInput({ name: ' تقنية ', slug: 'Tech', description: ' وصف ', visibility: 'private' }),
+    { name: 'تقنية', slug: 'tech', description: 'وصف', visibility: 'private' });
+  assert.ok(validateCommunityInput({ name: '', slug: 'tech', visibility: 'public' }).error);
+  assert.ok(validateCommunityInput({ name: 'x', slug: 'tech', visibility: 'secret' }).error);
+  assert.ok(validateCommunityInput({
+    name: 'x', slug: 'tech', description: 'x'.repeat(501), visibility: 'public'
+  }).error);
+
+  assert.equal(canViewCommunity({ visibility: 'public' }), true);
+  assert.equal(canViewCommunity({ visibility: 'private' }), false);
+  assert.equal(canViewCommunity({ visibility: 'private', isMember: true }), true);
+  assert.equal(canViewCommunity({ visibility: 'public', isHidden: true }), false);
+  assert.equal(canViewCommunity({ visibility: 'private', isHidden: true, isAdmin: true }), true);
+
+  assert.equal(canModerateCommunityMember('owner', 'moderator'), true);
+  assert.equal(canModerateCommunityMember('owner', 'owner'), false);
+  assert.equal(canModerateCommunityMember('moderator', 'member'), true);
+  assert.equal(canModerateCommunityMember('moderator', 'moderator'), false);
+  assert.equal(canModerateCommunityMember('member', 'member'), false);
+  assert.equal(communityRoleLabel('owner'), 'المالك');
+});
+
+test('community posts: visibility gate and repost/quote ban', () => {
+  const privatePost = {
+    isHidden: 0, authorBanned: 0, authorProtected: 0,
+    communityId: 5, communityVisibility: 'private', communityHidden: 0
+  };
+  assert.equal(isPostVisibleTo(privatePost, {}), false);
+  assert.equal(isPostVisibleTo(privatePost, { isOwner: true }), false);
+  assert.equal(isPostVisibleTo(privatePost, { isCommunityMember: true }), true);
+  assert.equal(isPostVisibleTo(privatePost, { isAdmin: true }), true);
+  assert.equal(isPostVisibleTo(
+    { ...privatePost, communityVisibility: 'public' }, {}), true);
+  assert.equal(isPostVisibleTo(
+    { ...privatePost, communityVisibility: 'public', communityHidden: 1 },
+    { isCommunityMember: true }), false);
+  assert.equal(canRepostOrQuote({ communityId: 5 }), false);
+  assert.equal(canRepostOrQuote({ community_id: 5 }), false);
+  assert.equal(canRepostOrQuote({}), true);
+  assert.match(buildRobotsTxt(), /Disallow: \/messages/);
+});
+
+test('export includes direct messages and communities', () => {
+  const payload = buildAccountExport({
+    user: { id: 7, username: 'sara', display_name: 'سارة', created_at: new Date('2026-12-01T00:00:00Z') },
+    posts: [{
+      id: 9, type: 'text', content: 'داخل المجتمع',
+      community: { slug: 'tech', name: 'تقنية', visibility: 'private' },
+      createdAt: new Date('2026-12-02T00:00:00Z')
+    }],
+    social: {
+      directMessages: [{
+        id: 4, direction: 'sent', otherUsername: 'omar', content: 'سرّي',
+        mediaType: null, mediaUrl: null, readAt: null,
+        createdAt: new Date('2026-12-03T00:00:00Z')
+      }],
+      communities: [{
+        slug: 'tech', name: 'تقنية', visibility: 'private',
+        role: 'owner', status: 'approved',
+        createdAt: new Date('2026-12-01T00:00:00Z')
+      }]
+    },
+    exportedAt: new Date('2026-12-22T00:00:00Z')
+  });
+  assert.deepEqual(payload.posts[0].community,
+    { slug: 'tech', name: 'تقنية', visibility: 'private' });
+  assert.equal(payload.directMessages[0].content, 'سرّي');
+  assert.equal(payload.directMessages[0].otherUsername, 'omar');
+  assert.equal(payload.communities[0].role, 'owner');
 });
