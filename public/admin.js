@@ -452,6 +452,9 @@ const AUDIT_ACTION_LABELS = {
   'report.hide': 'حسم بلاغ بإخفاء المنشور',
   'report.resolve': 'حسم بلاغ',
   'report.dismiss': 'رفض بلاغ',
+  'account-report.ban': 'حسم بلاغ حساب بحظر الحساب',
+  'account-report.resolve': 'حسم بلاغ حساب',
+  'account-report.dismiss': 'رفض بلاغ حساب',
   'account.delete': 'حذف حساب ذاتي'
 };
 
@@ -509,6 +512,50 @@ function renderReport(report, body) {
   const card = make('article', 'admin-post admin-report');
   const content = make('div', 'admin-post-body');
   const meta = make('div', 'admin-post-meta');
+  if (report.kind === 'account') {
+    meta.append(make('span', 'post-kind', 'بلاغ حساب'));
+    const target = report.reportedUser || {};
+    const link = make('a', 'admin-post-author', `${target.displayName || target.username} (@${target.username})`);
+    link.href = `/u/${encodeURIComponent(target.username || '')}`;
+    meta.append(link);
+    if (target.isProtected) meta.append(make('span', 'admin-hidden-badge', 'حساب محمي'));
+    if (target.isBanned) meta.append(make('span', 'admin-hidden-badge', 'محظور إداريًا'));
+    meta.append(make('time', '', formatDate(report.createdAt)));
+    content.append(meta);
+    content.append(make('p', 'admin-report-reason',
+      `سبب البلاغ: ${report.reason || 'بدون سبب'}${report.reporterUsername ? ` · المُبلِّغ @${report.reporterUsername}` : ''}`));
+    const actions = make('div', 'admin-post-actions');
+    const decisions = [
+      ['ban', 'حظر الحساب وحسم البلاغ', 'button button-danger'],
+      ['resolve', 'حسم دون حظر', 'button button-outline'],
+      ['dismiss', 'رفض البلاغ', 'button button-outline']
+    ];
+    for (const [action, label, className] of decisions) {
+      const button = make('button', className, label);
+      button.type = 'button';
+      button.addEventListener('click', async () => {
+        if (action === 'ban' && !window.confirm('حظر هذا الحساب إداريًا وحسم البلاغ؟')) return;
+        button.disabled = true;
+        try {
+          await api(`/api/admin/account-reports/${encodeURIComponent(report.id)}`, {
+            method: 'PATCH',
+            body: JSON.stringify({ action })
+          });
+          showToast('تم حسم بلاغ الحساب.', 'success');
+          card.remove();
+          if (!body.children.length) body.append(make('p', 'empty-state', 'لا توجد بلاغات مفتوحة.'));
+          refreshAdminAudit();
+        } catch (error) {
+          button.disabled = false;
+          showToast(error.message, 'error');
+        }
+      });
+      actions.append(button);
+    }
+    content.append(actions);
+    card.append(content);
+    return card;
+  }
   meta.append(make('span', 'post-kind', TYPE_LABELS[report.post.type] || 'مشاركة'));
   meta.append(make('span', 'admin-post-author',
     report.post.author ? `${report.post.author.displayName} (@${report.post.author.username})` : 'مدونة 3bot'));

@@ -154,6 +154,14 @@
           <textarea id="postContent" name="content" maxlength="1000000" placeholder="اكتب فكرتك أو سؤالك هنا..." required></textarea>
           <div class="form-meta"><span id="charCount">0 حرف</span></div>
 
+          <label class="field-label" for="replyPolicy">من يمكنه الرد على هذا المنشور؟</label>
+          <select id="replyPolicy" name="replyPolicy">
+            <option value="everyone">الكل</option>
+            <option value="following">من أتابعهم</option>
+            <option value="followers">متابعوني المعتمدون</option>
+            <option value="none">لا أحد</option>
+          </select>
+
           <div id="mediaField" class="conditional-field" hidden>
             <label class="field-label" for="mediaFile" id="mediaLabel">اختر صورة</label>
             <input id="mediaFile" name="media" type="file" accept="image/jpeg,image/png,image/webp,image/gif" />

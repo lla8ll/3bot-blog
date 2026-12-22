@@ -1,6 +1,6 @@
 {
   "name": "3bot-blog",
-  "version": "2.11.0",
+  "version": "2.12.0",
   "private": true,
   "type": "module",
   "packageManager": "npm@10.9.9",

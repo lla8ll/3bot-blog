@@ -67,7 +67,12 @@ import {
   followStatusForTarget,
   followStateFor,
   canRepostOrQuote,
-  validateQuoteContent
+  validateQuoteContent,
+  validateReplyPolicy,
+  canReplyUnderPolicy,
+  replyPolicyLabel,
+  isContentHiddenByRelation,
+  validateBookmarkFolderName
 } from '../server.js';
 
 test('media ownership: only the pending owner may attach, with matching type', () => {
@@ -762,4 +767,76 @@ test('social export includes likes, reposts, follows and protection flag', () =>
   assert.equal(payload.reposts[0].postId, '5');
   assert.deepEqual(payload.following[0].status, 'pending');
   assert.equal(payload.followers[0].username, 'nora');
+});
+
+
+test('mute/block: relation hiding applies to viewer only, admin sees all', () => {
+  const post = { isHidden: 0, authorBanned: 0, authorProtected: 0 };
+  assert.equal(isPostVisibleTo(post, { isMuted: true }), false);
+  assert.equal(isPostVisibleTo(post, { isBlockedEither: true }), false);
+  assert.equal(isPostVisibleTo(post, { isMuted: true, isAdmin: true }), true);
+  assert.equal(isPostVisibleTo(post, { isBlockedEither: true, isAdmin: true }), true);
+  assert.equal(isPostVisibleTo(post, { isMuted: true, isOwner: true }), true);
+  assert.equal(isContentHiddenByRelation({ isMuted: true }), true);
+  assert.equal(isContentHiddenByRelation({ isBlockedEither: true, isAdmin: true }), false);
+  assert.equal(isContentHiddenByRelation({}), false);
+  // A muted/blocked ancestor hides the branch; ignoreMute (bookmarks and
+  // deliberate interactions) keeps mute from hiding but block still does.
+  const mutedAncestor = { ...post, authorMutedByViewer: 1 };
+  const blockedAncestor = { ...post, authorBlockedEither: 1 };
+  assert.equal(isPostChainVisibleTo([post, mutedAncestor]), false);
+  assert.equal(isPostChainVisibleTo([post, mutedAncestor], { ignoreMute: true }), true);
+  assert.equal(isPostChainVisibleTo([post, blockedAncestor], { ignoreMute: true }), false);
+  assert.equal(isPostChainVisibleTo([post, blockedAncestor], { isAdmin: true }), true);
+});
+
+test('reply control: policy validation and who may reply', () => {
+  assert.equal(validateReplyPolicy(undefined), 'everyone');
+  assert.equal(validateReplyPolicy(''), 'everyone');
+  assert.equal(validateReplyPolicy('following'), 'following');
+  assert.equal(validateReplyPolicy('followers'), 'followers');
+  assert.equal(validateReplyPolicy('none'), 'none');
+  assert.equal(validateReplyPolicy('friends'), null);
+  assert.equal(replyPolicyLabel('following'), 'من أتابعهم');
+  assert.equal(replyPolicyLabel('bogus'), 'الكل');
+
+  assert.equal(canReplyUnderPolicy('everyone', {}), true);
+  assert.equal(canReplyUnderPolicy('none', {}), false);
+  assert.equal(canReplyUnderPolicy('none', { isOwner: true }), true);
+  assert.equal(canReplyUnderPolicy('none', { isAdmin: true }), true);
+  // 'following' = people the author follows; 'followers' = approved
+  // followers of the author. The two directions are not interchangeable.
+  assert.equal(canReplyUnderPolicy('following', { authorFollowsReplier: true }), true);
+  assert.equal(canReplyUnderPolicy('following', { replierFollowsAuthor: true }), false);
+  assert.equal(canReplyUnderPolicy('followers', { replierFollowsAuthor: true }), true);
+  assert.equal(canReplyUnderPolicy('followers', { authorFollowsReplier: true }), false);
+});
+
+test('bookmarks: folder names and export shape', () => {
+  assert.equal(validateBookmarkFolderName('  قراءة   لاحقًا '), 'قراءة لاحقًا');
+  assert.equal(validateBookmarkFolderName(''), null);
+  assert.equal(validateBookmarkFolderName('   '), null);
+  assert.equal(validateBookmarkFolderName('x'.repeat(61)), null);
+  assert.equal(validateBookmarkFolderName('x'.repeat(60)), 'x'.repeat(60));
+
+  const payload = buildAccountExport({
+    user: { id: 7, username: 'sara', display_name: 'سارة', created_at: new Date('2026-12-01T00:00:00Z') },
+    posts: [{ id: 9, type: 'text', content: 'منشور', replyPolicy: 'followers', createdAt: new Date('2026-12-02T00:00:00Z') }],
+    social: {
+      muted: [{ username: 'omar', created_at: new Date('2026-12-03T00:00:00Z') }],
+      blocked: [{ username: 'nora', created_at: new Date('2026-12-04T00:00:00Z') }],
+      bookmarkFolders: [{ id: 2, name: 'قراءة', created_at: new Date('2026-12-05T00:00:00Z') }],
+      bookmarks: [
+        { post_id: 11, folder_id: 2, created_at: new Date('2026-12-06T00:00:00Z') },
+        { post_id: 12, folder_id: null, created_at: new Date('2026-12-07T00:00:00Z') }
+      ]
+    },
+    exportedAt: new Date('2026-12-22T00:00:00Z')
+  });
+  assert.equal(payload.posts[0].replyPolicy, 'followers');
+  assert.equal(payload.muted[0].username, 'omar');
+  assert.equal(payload.blocked[0].username, 'nora');
+  assert.deepEqual(payload.bookmarkFolders[0], { id: '2', name: 'قراءة', createdAt: '2026-12-05T00:00:00.000Z' });
+  assert.equal(payload.bookmarks[0].folderId, '2');
+  assert.equal(payload.bookmarks[1].folderId, null);
 });

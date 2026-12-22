@@ -223,6 +223,8 @@ async function init() {
     bioInput.value = currentUser.bio || '';
     if (isProtectedInput) isProtectedInput.checked = Boolean(currentUser.isProtected);
     loadFollowRequests();
+    loadRelationList('mutes', '#mutedList', '#mutedMessage', 'إلغاء الكتم', 'لا حسابات مكتومة.');
+    loadRelationList('blocks', '#blockedList', '#blockedMessage', 'إلغاء الحظر', 'لا حسابات محظورة.');
     updateBioCount();
     renderAvatar();
     profileForm.hidden = false;
@@ -290,6 +292,65 @@ async function loadFollowRequests() {
     const failed = document.createElement('p');
     failed.className = 'field-hint';
     failed.textContent = error.message || 'تعذر تحميل طلبات المتابعة.';
+    host.append(failed);
+  }
+}
+
+async function loadRelationList(kind, hostSelector, messageSelector, actionLabel, emptyText) {
+  const host = document.querySelector(hostSelector);
+  const message = document.querySelector(messageSelector);
+  if (!host) return;
+  try {
+    const response = await fetch(`/api/auth/${kind}`, {
+      headers: { Accept: 'application/json' }, credentials: 'same-origin'
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || 'تعذر تحميل القائمة.');
+    host.replaceChildren();
+    if (!(data.users || []).length) {
+      const empty = document.createElement('p');
+      empty.className = 'field-hint';
+      empty.textContent = emptyText;
+      host.append(empty);
+      return;
+    }
+    for (const user of data.users) {
+      const row = document.createElement('div');
+      row.className = 'follow-request-row';
+      const link = document.createElement('a');
+      link.href = `/u/${encodeURIComponent(user.username)}`;
+      link.textContent = `${user.displayName || user.username} (@${user.username})`;
+      const action = document.createElement('button');
+      action.type = 'button';
+      action.className = 'button button-small button-outline';
+      action.textContent = actionLabel;
+      action.addEventListener('click', async () => {
+        action.disabled = true;
+        try {
+          const endpoint = kind === 'mutes' ? 'mute' : 'block';
+          const body = kind === 'mutes' ? { muted: false } : { blocked: false };
+          const res = await fetch(`/api/users/${encodeURIComponent(user.username)}/${endpoint}`, {
+            method: 'POST', credentials: 'same-origin',
+            headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+            body: JSON.stringify(body)
+          });
+          const result = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(result.error || 'تعذر تنفيذ الإجراء.');
+          showMessage(message, kind === 'mutes' ? 'أُلغي الكتم.' : 'أُلغي الحظر.');
+          await loadRelationList(kind, hostSelector, messageSelector, actionLabel, emptyText);
+        } catch (error) {
+          action.disabled = false;
+          showMessage(message, error.message || 'تعذر تنفيذ الإجراء.', true);
+        }
+      });
+      row.append(link, action);
+      host.append(row);
+    }
+  } catch (error) {
+    host.replaceChildren();
+    const failed = document.createElement('p');
+    failed.className = 'field-hint';
+    failed.textContent = error.message || 'تعذر تحميل القائمة.';
     host.append(failed);
   }
 }
