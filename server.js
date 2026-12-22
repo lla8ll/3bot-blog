@@ -535,6 +535,104 @@ export function validatePostCreation(type, content, { isReply = false } = {}) {
   return null;
 }
 
+// --- Multi-media posts + image editor (pure, unit-tested) ---
+// A post/reply/quote may carry up to 8 images/videos. posts.post_type and
+// posts.media_url/media_public_id mirror the first item so legacy readers,
+// filters and deletion keep working; post_media holds the full ordered set.
+export const MAX_POST_MEDIA = 8;
+export const MAX_MEDIA_BYTES = maxMediaBytes;
+
+export function normalizePostMediaInput(body, legacyType = null) {
+  const raw = body?.media;
+  if (raw === undefined || raw === null) {
+    const url = String(body?.mediaUrl || '').trim();
+    const publicId = String(body?.mediaPublicId || '').trim();
+    if (!url && !publicId) return { items: [], error: null };
+    if (!['image', 'video'].includes(legacyType)) {
+      return { items: [], error: 'نوع الوسائط غير صالح.' };
+    }
+    if (!url || !publicId) return { items: [], error: 'اختر ملف الوسائط المطلوب.' };
+    return { items: [{ type: legacyType, url, publicId, position: 0 }], error: null };
+  }
+  if (!Array.isArray(raw)) return { items: [], error: 'قائمة الوسائط غير صالحة.' };
+  if (raw.length > MAX_POST_MEDIA) {
+    return { items: [], error: `يمكنك إرفاق ${MAX_POST_MEDIA} ملفات وسائط كحد أقصى في المنشور الواحد.` };
+  }
+  const items = [];
+  const seen = new Set();
+  for (const entry of raw) {
+    const type = String(entry?.type || '');
+    const url = String(entry?.url || entry?.mediaUrl || '').trim();
+    const publicId = String(entry?.publicId || entry?.mediaPublicId || '').trim();
+    if (!['image', 'video'].includes(type)) return { items: [], error: 'نوع أحد ملفات الوسائط غير صالح.' };
+    if (!url || url.length > 512 || !publicId || publicId.length > 255) {
+      return { items: [], error: 'بيانات أحد ملفات الوسائط غير صالحة. ارفع الملف مجددًا.' };
+    }
+    if (seen.has(publicId)) return { items: [], error: 'لا يمكن إرفاق الملف نفسه أكثر من مرة.' };
+    seen.add(publicId);
+    items.push({ type, url, publicId, position: items.length });
+  }
+  return { items, error: null };
+}
+
+// Reorder helper shared by the composer UI logic (move one item by delta).
+export function moveMediaItem(items, index, delta) {
+  const list = Array.isArray(items) ? [...items] : [];
+  const target = index + delta;
+  if (index < 0 || index >= list.length || target < 0 || target >= list.length) return list;
+  [list[index], list[target]] = [list[target], list[index]];
+  return list;
+}
+
+// Image-editor pure logic (mirrored by the browser editor): filter presets,
+// CSS/canvas filter strings, rotation dimensions and crop rectangles.
+// Crop rects are normalized {x,y,w,h} in 0..1 of the rotated image.
+export const IMAGE_FILTER_PRESETS = {
+  none: '',
+  bw: 'grayscale(1)',
+  warm: 'sepia(0.35) saturate(1.2) hue-rotate(-10deg)',
+  cold: 'hue-rotate(15deg) saturate(0.9) brightness(1.05)',
+  vintage: 'sepia(0.6) contrast(0.9) brightness(1.05)'
+};
+
+export function buildImageFilter({ preset = 'none', brightness = 100, contrast = 100, saturate = 100 } = {}) {
+  const clamp = (v) => Math.min(200, Math.max(0, Number.isFinite(Number(v)) ? Number(v) : 100));
+  const parts = [
+    `brightness(${clamp(brightness) / 100})`,
+    `contrast(${clamp(contrast) / 100})`,
+    `saturate(${clamp(saturate) / 100})`
+  ];
+  const presetFilter = IMAGE_FILTER_PRESETS[preset] || '';
+  if (presetFilter) parts.push(presetFilter);
+  return parts.join(' ');
+}
+
+export function rotatedDimensions(width, height, rotation = 0) {
+  const quarter = ((Math.round(Number(rotation) / 90) % 4) + 4) % 4;
+  return quarter % 2 === 1 ? { width: height, height: width } : { width, height };
+}
+
+export function clampCropRect(rect) {
+  const num = (v, fallback) => (Number.isFinite(Number(v)) ? Number(v) : fallback);
+  let w = Math.min(1, Math.max(0.05, num(rect?.w, 1)));
+  let h = Math.min(1, Math.max(0.05, num(rect?.h, 1)));
+  const x = Math.min(1 - w, Math.max(0, num(rect?.x, 0)));
+  const y = Math.min(1 - h, Math.max(0, num(rect?.y, 0)));
+  return { x, y, w, h };
+}
+
+// Largest centered crop of the given aspect ratio (w/h) inside the image.
+export function cropRectForRatio(imageWidth, imageHeight, ratio) {
+  if (!imageWidth || !imageHeight || !ratio || ratio <= 0) return { x: 0, y: 0, w: 1, h: 1 };
+  const imageRatio = imageWidth / imageHeight;
+  if (imageRatio > ratio) {
+    const w = ratio / imageRatio;
+    return { x: (1 - w) / 2, y: 0, w, h: 1 };
+  }
+  const h = imageRatio / ratio;
+  return { x: 0, y: (1 - h) / 2, w: 1, h };
+}
+
 export function postPageMeta(post, origin = SITE_ORIGIN) {
   const authorName = post?.author?.displayName || post?.author?.username || 'مدونة 3bot';
   const kind = { text: 'منشور', image: 'صورة', video: 'فيديو', poll: 'استطلاع رأي' }[post?.type] || 'منشور';
@@ -547,7 +645,8 @@ export function postPageMeta(post, origin = SITE_ORIGIN) {
     title: `${titleText} — مدونة 3bot`,
     description,
     url: `${origin}${postPath(post?.id) || '/'}`,
-    image: post?.type === 'image' && post?.mediaUrl ? post.mediaUrl : `${origin}/icons/icon-512.png`,
+    image: (Array.isArray(post?.media) ? post.media.find((item) => item?.type === 'image' && item?.url)?.url : null)
+      || (post?.type === 'image' && post?.mediaUrl ? post.mediaUrl : `${origin}/icons/icon-512.png`),
     type: post?.type === 'video' ? 'video.other' : 'article'
   };
 }
@@ -936,6 +1035,22 @@ async function initializeSchema(db) {
     attached_at TIMESTAMP NULL DEFAULT NULL,
     INDEX idx_media_uploads_owner_status (owner_key, status),
     INDEX idx_media_uploads_status_created (status, created_at)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
+  // Multi-media: ordered attachments per post. Additive; legacy posts keep
+  // only posts.media_url and are synthesized as a one-item list at read
+  // time. FK cascade removes rows with the post; remote assets are
+  // released by the delete paths under the shared-asset rule.
+  await db.query(`CREATE TABLE IF NOT EXISTS post_media (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    post_id BIGINT UNSIGNED NOT NULL,
+    position TINYINT UNSIGNED NOT NULL,
+    media_type ENUM('image','video') NOT NULL,
+    media_url VARCHAR(512) NOT NULL,
+    media_public_id VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE KEY uq_post_media_position (post_id, position),
+    INDEX idx_post_media_public_id (media_public_id),
+    CONSTRAINT fk_post_media_post FOREIGN KEY (post_id) REFERENCES posts(id) ON DELETE CASCADE
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
   await db.query(`CREATE TABLE IF NOT EXISTS rate_limits (
     rate_key VARCHAR(191) CHARACTER SET ascii COLLATE ascii_bin NOT NULL PRIMARY KEY,
@@ -1736,6 +1851,13 @@ export function buildAccountExport({ user, posts = [], votes = [], social = {}, 
     type: post.type ?? post.post_type,
     content: post.content,
     mediaUrl: post.mediaUrl ?? post.media_url ?? null,
+    media: Array.isArray(post.media) && post.media.length
+      ? post.media.map((item, index) => ({
+          type: item.type, url: item.url, position: Number(item.position ?? index)
+        }))
+      : ((post.mediaUrl ?? post.media_url)
+        ? [{ type: post.type ?? post.post_type, url: post.mediaUrl ?? post.media_url, position: 0 }]
+        : []),
     isHidden: Boolean(Number(post.isHidden ?? post.is_hidden ?? 0)),
     replyPolicy: validateReplyPolicy(post.replyPolicy ?? post.reply_policy) || 'everyone',
     community: post.community
@@ -2477,7 +2599,9 @@ const createReplyLimiter = dbRateLimit({
 const uploadSignLimiter = dbRateLimit({
   scope: 'upload-sign',
   windowMs: 15 * 60 * 1000,
-  limit: 20,
+  // Up to 8 files per post/reply/quote, so the per-file sign budget must
+  // cover several multi-media posts inside the window.
+  limit: 80,
   message: 'طلبات كثيرة لتجهيز رفع الملفات. حاول مجددًا بعد قليل.',
   keysFor: (req) => [`ip:${requestIp(req)}`, ownerKeyForPublisher(req.publisher) ? `owner:${ownerKeyForPublisher(req.publisher)}` : null]
 });
@@ -2655,6 +2779,23 @@ function mapPost(post, optionsByPost, { excerpt = true } = {}) {
     contentTruncated: truncated,
     hashtags: Array.isArray(post.hashtags) ? post.hashtags : [],
     mentions: Array.isArray(post.mentions) ? post.mentions : [],
+    media: (() => {
+      const rawItems = Array.isArray(post.mediaItems) && post.mediaItems.length
+        ? post.mediaItems
+        : (post.mediaUrl && (type === 'image' || type === 'video')
+          ? [{ type, url: post.mediaUrl, position: 0 }]
+          : []);
+      return rawItems.map((item, index) => ({
+        type: item.type,
+        url: item.url,
+        displayUrl: cloudinaryDisplayUrl(item.url, item.type === 'video' ? 'video' : 'image', item.type === 'video' ? 1280 : 1200),
+        posterUrl: item.type === 'video' ? cloudinaryPosterUrl(item.url) : null,
+        alt: item.type === 'image'
+          ? shortAltText(fullContent) + (rawItems.length > 1 ? ` (${index + 1}/${rawItems.length})` : '')
+          : null,
+        position: Number(item.position ?? index)
+      }));
+    })(),
     mediaUrl: post.mediaUrl || null,
     mediaDisplayUrl: post.mediaUrl
       ? cloudinaryDisplayUrl(post.mediaUrl, type === 'video' ? 'video' : 'image', type === 'video' ? 1280 : 1200)
@@ -2786,6 +2927,23 @@ async function enrichPosts(rows, viewer, { excerpt = true } = {}) {
       });
       visibleQuotedRows.push(row);
     }
+  }
+  // Ordered multi-media attachments for every row (quoted included).
+  // Visibility was already decided per post above, so media never leaks
+  // for protected/private/muted/blocked authors beyond their post itself.
+  const [mediaRows] = await pool.query(
+    `SELECT post_id AS postId, position, media_type AS type, media_url AS url
+     FROM post_media WHERE post_id IN (?) ORDER BY post_id, position`,
+    [ids]
+  );
+  const mediaByPost = new Map();
+  for (const row of mediaRows) {
+    const key = String(row.postId);
+    if (!mediaByPost.has(key)) mediaByPost.set(key, []);
+    mediaByPost.get(key).push({ type: row.type, url: row.url, position: Number(row.position) });
+  }
+  for (const post of [...rows, ...visibleQuotedRows]) {
+    post.mediaItems = mediaByPost.get(String(post.id)) || [];
   }
   // Hashtags come from the link table (creation-time extraction, capped);
   // mentions are re-derived from the text and kept only for existing,
@@ -3701,9 +3859,7 @@ app.post('/api/auth/delete-account', requireUser, accountDeleteLimiter, async (r
     // their media is collected for release too.
     const subtree = await collectPostSubtree(connection,
       [...ownPosts.map((row) => row.id), ...communityPostIds]);
-    const postMedia = subtree
-      .filter((row) => row.mediaPublicId)
-      .map((row) => ({ publicId: row.mediaPublicId, type: row.postType }));
+    const postMedia = subtree.flatMap((row) => row.mediaList || []);
     const [ownedMedia] = await connection.execute(
       'SELECT public_id AS publicId, resource_type AS resourceType FROM media_uploads WHERE owner_key = ?',
       [`user:${req.currentUser.id}`]
@@ -4864,9 +5020,7 @@ async function deleteCommunityCascade(communityId) {
       [String(communityId)]
     );
     const removed = await deletePostSubtree(connection, postRows.map((row) => row.id));
-    for (const row of removed) {
-      if (row.mediaPublicId) media.push({ publicId: row.mediaPublicId, type: row.postType });
-    }
+    for (const row of removed) media.push(...(row.mediaList || []));
     await connection.execute('DELETE FROM communities WHERE id = ?', [String(communityId)]);
     await connection.commit();
     connection.release();
@@ -5528,7 +5682,47 @@ async function collectPostSubtree(connection, rootIds) {
     );
     frontier = children.map((row) => String(row.id)).filter((id) => !collected.has(id));
   }
-  return [...collected.values()];
+  const rows = [...collected.values()];
+  // Every attachment of every collected post (legacy column + post_media),
+  // deduplicated per post, so delete paths release the full set.
+  for (const row of rows) {
+    row.mediaList = row.mediaPublicId
+      ? [{ publicId: row.mediaPublicId, type: row.postType }]
+      : [];
+  }
+  if (rows.length) {
+    const placeholders = rows.map(() => '?').join(',');
+    const [mediaRows] = await connection.query(
+      `SELECT post_id AS postId, media_type AS type, media_public_id AS publicId
+       FROM post_media WHERE post_id IN (${placeholders}) ORDER BY post_id, position`,
+      rows.map((row) => String(row.id))
+    );
+    const byId = new Map(rows.map((row) => [String(row.id), row]));
+    for (const media of mediaRows) {
+      const row = byId.get(String(media.postId));
+      if (row && !row.mediaList.some((item) => item.publicId === media.publicId)) {
+        row.mediaList.push({ publicId: media.publicId, type: media.type });
+      }
+    }
+  }
+  return rows;
+}
+
+// Release every attachment of deleted post rows, once per asset; the
+// shared-asset reference check inside releaseMediaAsset keeps assets
+// still referenced elsewhere alive.
+async function releasePostMediaRows(rows) {
+  const seen = new Set();
+  for (const row of rows || []) {
+    const items = row.mediaList?.length
+      ? row.mediaList
+      : (row.mediaPublicId ? [{ publicId: row.mediaPublicId, type: row.postType }] : []);
+    for (const item of items) {
+      if (!item.publicId || seen.has(item.publicId)) continue;
+      seen.add(item.publicId);
+      await releaseMediaAsset(item.publicId, item.type);
+    }
+  }
 }
 
 async function deletePostSubtree(connection, rootIds) {
@@ -5577,9 +5771,10 @@ async function countMediaReferences(publicId, connection = pool) {
   const [rows] = await connection.execute(
     `SELECT
        (SELECT COUNT(*) FROM posts WHERE media_public_id = ?) +
+       (SELECT COUNT(*) FROM post_media WHERE media_public_id = ?) +
        (SELECT COUNT(*) FROM users WHERE avatar_public_id = ?) +
        (SELECT COUNT(*) FROM direct_messages WHERE media_public_id = ?) AS refs`,
-    [publicId, publicId, publicId]
+    [publicId, publicId, publicId, publicId]
   );
   return Number(rows[0]?.refs || 0);
 }
@@ -5707,6 +5902,43 @@ async function claimMediaUpload(connection, publicId, ownerKey, expectedType) {
   return result.affectedRows === 1;
 }
 
+// Verify every attachment of a multi-media post before the transaction:
+// ownership row pending + owned asset URL + remote format/size check
+// (25MB per file), exactly as for a single attachment.
+async function preparePostMedia(items, ownerKey) {
+  if (!items.length) return { ok: true };
+  if (!mediaProvider()) {
+    return { ok: false, status: 503, error: 'رفع الوسائط غير متاح حاليًا لأن خدمة التخزين غير مُعدّة.' };
+  }
+  for (const item of items) {
+    if (!isOwnedMediaAsset(item.url, item.publicId, item.type)) {
+      return { ok: false, status: 400, error: 'رابط أحد ملفات الوسائط غير صالح أو لا ينتمي إلى حساب التخزين.' };
+    }
+    const prepared = await prepareSignedAttachment(item.publicId, ownerKey, item.type)
+      .catch(() => ({ ok: false, status: 500, error: 'تعذر التحقق من الوسائط الآن. حاول مجددًا.' }));
+    if (!prepared.ok) return prepared;
+  }
+  return { ok: true };
+}
+
+// Claim every upload atomically inside the caller's transaction; any
+// failure rolls the whole post back so no file is half-attached.
+async function claimPostMedia(connection, items, ownerKey) {
+  for (const item of items) {
+    if (!await claimMediaUpload(connection, item.publicId, ownerKey, item.type)) return false;
+  }
+  return true;
+}
+
+async function insertPostMedia(connection, postId, items) {
+  for (const item of items) {
+    await connection.execute(
+      'INSERT INTO post_media (post_id, position, media_type, media_url, media_public_id) VALUES (?, ?, ?, ?, ?)',
+      [postId, item.position, item.type, item.url, item.publicId]
+    );
+  }
+}
+
 app.post('/api/uploads/sign', requirePublisher, uploadSignLimiter, async (req, res) => {
   const requestedType = String(req.body?.resourceType || '');
   if (isR2Configured()) {
@@ -5799,10 +6031,22 @@ app.post('/api/uploads/sign', requirePublisher, uploadSignLimiter, async (req, r
 // publicly visible (the admin may reply under a hidden post for moderation
 // notes). Media ownership/verification is identical either way.
 async function createPost(req, res, parentId = null) {
-  const type = String(req.body?.type || '');
+  const requestedType = String(req.body?.type || '');
   const content = String(req.body?.content || '').trim();
+  const mediaInput = normalizePostMediaInput(req.body, requestedType);
+  if (mediaInput.error) return res.status(400).json({ error: mediaInput.error });
+  const mediaItems = mediaInput.items;
+  if (requestedType === 'poll' && mediaItems.length) {
+    return res.status(400).json({ error: 'لا يمكن إرفاق صور أو فيديوهات باستطلاع رأي.' });
+  }
+  // With attachments the stored type mirrors the first file (mixed
+  // image/video sets are allowed); without them the requested type rules.
+  const type = mediaItems.length ? mediaItems[0].type : requestedType;
   const validationError = validatePostCreation(type, content, { isReply: parentId != null });
   if (validationError) return res.status(400).json({ error: validationError });
+  if ((requestedType === 'image' || requestedType === 'video') && !mediaItems.length) {
+    return res.status(400).json({ error: 'اختر ملف الوسائط المطلوب.' });
+  }
   const replyPolicy = validateReplyPolicy(req.body?.replyPolicy);
   if (!replyPolicy) return res.status(400).json({ error: 'خيار من يمكنه الرد غير صالح.' });
   // Community target (top-level posts only; replies inherit the parent's
@@ -5842,25 +6086,12 @@ async function createPost(req, res, parentId = null) {
     }
   }
 
-  let mediaUrl = null;
-  let mediaPublicId = null;
-  let signedAttachment = false;
   const ownerKey = ownerKeyForPublisher(req.publisher);
-  if (type === 'image' || type === 'video') {
-    const providedUrl = String(req.body?.mediaUrl || '').trim();
-    const providedId = String(req.body?.mediaPublicId || '').trim();
-    if (!providedUrl || !providedId) return res.status(400).json({ error: 'اختر ملف الوسائط المطلوب.' });
-    if (!mediaProvider()) return res.status(503).json({ error: 'رفع الوسائط غير متاح حاليًا لأن خدمة التخزين غير مُعدّة.' });
-    if (!isOwnedMediaAsset(providedUrl, providedId, type)) {
-      return res.status(400).json({ error: 'رابط الوسائط غير صالح أو لا ينتمي إلى حساب التخزين.' });
-    }
-    const prepared = await prepareSignedAttachment(providedId, ownerKey, type)
-      .catch(() => ({ ok: false, status: 500, error: 'تعذر التحقق من الوسائط الآن. حاول مجددًا.' }));
-    if (!prepared.ok) return res.status(prepared.status).json({ error: prepared.error });
-    mediaUrl = providedUrl;
-    mediaPublicId = providedId;
-    signedAttachment = true;
-  }
+  const preparedMedia = await preparePostMedia(mediaItems, ownerKey);
+  if (!preparedMedia.ok) return res.status(preparedMedia.status).json({ error: preparedMedia.error });
+  // Legacy columns mirror the first attachment.
+  const mediaUrl = mediaItems[0]?.url || null;
+  const mediaPublicId = mediaItems[0]?.publicId || null;
 
   let connection;
   let notifyParentAuthorId = null;
@@ -5997,7 +6228,7 @@ async function createPost(req, res, parentId = null) {
         return res.status(403).json({ error: 'انضم إلى المجتمع أولًا لتتمكن من النشر فيه.' });
       }
     }
-    if (signedAttachment && !await claimMediaUpload(connection, mediaPublicId, ownerKey, type)) {
+    if (!await claimPostMedia(connection, mediaItems, ownerKey)) {
       await connection.rollback();
       return res.status(400).json({ error: 'هذه الوسائط لا تتبع حسابك أو سبق استخدامها. ارفع الملف مجددًا.' });
     }
@@ -6006,6 +6237,7 @@ async function createPost(req, res, parentId = null) {
       [req.publisher?.authorId || null, parentId, communityId, replyPolicy, type, content, mediaUrl, mediaPublicId]
     );
     const postId = result.insertId;
+    await insertPostMedia(connection, postId, mediaItems);
     if (type === 'poll') {
       for (const label of options) await connection.execute('INSERT INTO poll_options (post_id, option_label) VALUES (?, ?)', [postId, label]);
     }
@@ -6020,7 +6252,7 @@ async function createPost(req, res, parentId = null) {
       primaryRecipientId: parentId != null ? notifyParentAuthorId : null,
       primaryType: parentId != null ? 'reply' : null
     }).catch(() => {});
-    res.status(201).json({ id: String(postId), parentPostId: parentId, communityId: communityId != null ? String(communityId) : null, communitySlug, replyPolicy, hashtags });
+    res.status(201).json({ id: String(postId), parentPostId: parentId, communityId: communityId != null ? String(communityId) : null, communitySlug, replyPolicy, hashtags, mediaCount: mediaItems.length });
   } catch {
     if (connection) await connection.rollback().catch(() => {});
     res.status(500).json({ error: 'تعذر حفظ المشاركة الآن.' });
@@ -6197,6 +6429,12 @@ app.post('/api/posts/:id/quote', requireUser, quoteLimiter, async (req, res) => 
   if (validationError) return res.status(400).json({ error: validationError });
   const replyPolicy = validateReplyPolicy(req.body?.replyPolicy);
   if (!replyPolicy) return res.status(400).json({ error: 'خيار من يمكنه الرد غير صالح.' });
+  const mediaInput = normalizePostMediaInput(req.body, null);
+  if (mediaInput.error) return res.status(400).json({ error: mediaInput.error });
+  const mediaItems = mediaInput.items;
+  const ownerKey = ownerKeyForPublisher({ authorId: req.currentUser.id });
+  const preparedMedia = await preparePostMedia(mediaItems, ownerKey);
+  if (!preparedMedia.ok) return res.status(preparedMedia.status).json({ error: preparedMedia.error });
   let connection;
   try {
     const viewer = { user: req.currentUser, userId: req.currentUser.id, isAdmin: Boolean(readAdminSession(req)), ignoreMute: true };
@@ -6251,10 +6489,17 @@ app.post('/api/posts/:id/quote', requireUser, quoteLimiter, async (req, res) => 
         return res.status(403).json({ error: 'انضم إلى المجتمع أولًا لتتمكن من الاقتباس داخله.' });
       }
     }
+    if (!await claimPostMedia(connection, mediaItems, ownerKey)) {
+      await connection.rollback();
+      return res.status(400).json({ error: 'هذه الوسائط لا تتبع حسابك أو سبق استخدامها. ارفع الملف مجددًا.' });
+    }
+    const quoteType = mediaItems.length ? mediaItems[0].type : 'text';
     const [result] = await connection.execute(
-      "INSERT INTO posts (author_id, parent_post_id, quoted_post_id, community_id, reply_policy, post_type, content) VALUES (?, NULL, ?, ?, ?, 'text', ?)",
-      [req.currentUser.id, postId, quoteCommunityId, replyPolicy, content]
+      'INSERT INTO posts (author_id, parent_post_id, quoted_post_id, community_id, reply_policy, post_type, content, media_url, media_public_id) VALUES (?, NULL, ?, ?, ?, ?, ?, ?, ?)',
+      [req.currentUser.id, postId, quoteCommunityId, replyPolicy, quoteType, content,
+        mediaItems[0]?.url || null, mediaItems[0]?.publicId || null]
     );
+    await insertPostMedia(connection, result.insertId, mediaItems);
     const hashtags = await attachHashtags(connection, result.insertId, content);
     const [[countRow]] = await connection.execute(
       'SELECT COUNT(*) AS count FROM posts WHERE quoted_post_id = ? AND is_hidden = 0',
@@ -6685,9 +6930,7 @@ app.delete('/api/posts/:id', async (req, res) => {
     await connection.commit();
     connection.release();
     connection = null;
-    for (const row of removed) {
-      if (row.mediaPublicId) await releaseMediaAsset(row.mediaPublicId, row.postType);
-    }
+    await releasePostMediaRows(removed);
     res.json({ ok: true });
   } catch {
     if (connection) await connection.rollback().catch(() => {});
@@ -6817,9 +7060,7 @@ app.delete('/api/admin/posts/:id', requireAdmin, async (req, res) => {
     await connection.commit();
     connection.release();
     connection = null;
-    for (const row of removed) {
-      if (row.mediaPublicId) await releaseMediaAsset(row.mediaPublicId, row.postType);
-    }
+    await releasePostMediaRows(removed);
     res.json({ ok: true });
   } catch {
     if (connection) await connection.rollback().catch(() => {});

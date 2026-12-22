@@ -90,7 +90,16 @@ import {
   validateDirectMessage,
   canViewCommunity,
   canModerateCommunityMember,
-  communityRoleLabel
+  communityRoleLabel,
+  MAX_POST_MEDIA,
+  MAX_MEDIA_BYTES,
+  normalizePostMediaInput,
+  moveMediaItem,
+  buildImageFilter,
+  clampCropRect,
+  cropRectForRatio,
+  rotatedDimensions,
+  IMAGE_FILTER_PRESETS
 } from '../server.js';
 
 test('media ownership: only the pending owner may attach, with matching type', () => {
@@ -1052,4 +1061,107 @@ test('export includes direct messages and communities', () => {
   assert.equal(payload.directMessages[0].content, 'سرّي');
   assert.equal(payload.directMessages[0].otherUsername, 'omar');
   assert.equal(payload.communities[0].role, 'owner');
+});
+
+
+// --- Batch 5: multi-media + image editor ---
+
+test('multi-media input: up to 8 ordered items, legacy single still works', () => {
+  assert.equal(MAX_POST_MEDIA, 8);
+  assert.equal(MAX_MEDIA_BYTES, 25 * 1024 * 1024);
+  const mk = (n) => Array.from({ length: n }, (_, i) => ({
+    type: i % 2 ? 'video' : 'image',
+    url: `https://example.test/${i}`,
+    publicId: `id-${i}`
+  }));
+  const eight = normalizePostMediaInput({ media: mk(8) });
+  assert.equal(eight.error, null);
+  assert.deepEqual(eight.items.map((item) => item.position), [0, 1, 2, 3, 4, 5, 6, 7]);
+  assert.equal(eight.items[1].type, 'video');
+  assert.match(normalizePostMediaInput({ media: mk(9) }).error, /8 ملفات/);
+  assert.match(normalizePostMediaInput({ media: 'x' }).error, /غير صالحة/);
+  assert.match(normalizePostMediaInput({ media: [{ type: 'audio', url: 'u', publicId: 'p' }] }).error, /غير صالح/);
+  assert.match(normalizePostMediaInput({ media: [{ type: 'image', url: '', publicId: 'p' }] }).error, /غير صالحة/);
+  assert.match(normalizePostMediaInput({ media: [
+    { type: 'image', url: 'u1', publicId: 'same' },
+    { type: 'image', url: 'u2', publicId: 'same' }
+  ] }).error, /أكثر من مرة/);
+  assert.deepEqual(normalizePostMediaInput({ media: [] }), { items: [], error: null });
+  const legacy = normalizePostMediaInput({ mediaUrl: 'https://x/y.jpg', mediaPublicId: 'pid' }, 'image');
+  assert.deepEqual(legacy.items, [{ type: 'image', url: 'https://x/y.jpg', publicId: 'pid', position: 0 }]);
+  assert.deepEqual(normalizePostMediaInput({}, 'text'), { items: [], error: null });
+  assert.match(normalizePostMediaInput({ mediaUrl: 'u' }, 'image').error, /اختر ملف/);
+});
+
+test('media ordering: move swaps neighbours and clamps at the edges', () => {
+  assert.deepEqual(moveMediaItem(['a', 'b', 'c'], 0, 1), ['b', 'a', 'c']);
+  assert.deepEqual(moveMediaItem(['a', 'b', 'c'], 2, -1), ['a', 'c', 'b']);
+  assert.deepEqual(moveMediaItem(['a', 'b'], 0, -1), ['a', 'b']);
+  assert.deepEqual(moveMediaItem(['a', 'b'], 1, 1), ['a', 'b']);
+  assert.deepEqual(moveMediaItem([], 0, 1), []);
+});
+
+test('image editor pure logic: filters, rotation and crop geometry', () => {
+  assert.equal(buildImageFilter({}), 'brightness(1) contrast(1) saturate(1)');
+  assert.match(buildImageFilter({ preset: 'bw', brightness: 120 }), /grayscale\(1\)/);
+  assert.match(buildImageFilter({ preset: 'warm' }), /sepia/);
+  assert.match(buildImageFilter({ preset: 'cold' }), /hue-rotate\(15deg\)/);
+  assert.match(buildImageFilter({ preset: 'vintage' }), /sepia\(0\.6\)/);
+  assert.equal(buildImageFilter({ brightness: 999 }), 'brightness(2) contrast(1) saturate(1)');
+  assert.equal(buildImageFilter({ preset: 'bogus' }), 'brightness(1) contrast(1) saturate(1)');
+  assert.deepEqual(Object.keys(IMAGE_FILTER_PRESETS).sort(), ['bw', 'cold', 'none', 'vintage', 'warm']);
+  assert.deepEqual(rotatedDimensions(400, 300, 0), { width: 400, height: 300 });
+  assert.deepEqual(rotatedDimensions(400, 300, 90), { width: 300, height: 400 });
+  assert.deepEqual(rotatedDimensions(400, 300, 180), { width: 400, height: 300 });
+  assert.deepEqual(rotatedDimensions(400, 300, 270), { width: 300, height: 400 });
+  assert.deepEqual(clampCropRect({ x: -1, y: 2, w: 0.5, h: 0.5 }), { x: 0, y: 0.5, w: 0.5, h: 0.5 });
+  assert.deepEqual(clampCropRect(null), { x: 0, y: 0, w: 1, h: 1 });
+  const square = cropRectForRatio(1600, 900, 1);
+  assert.ok(Math.abs(square.w - 900 / 1600) < 1e-9 && square.h === 1);
+  const wide = cropRectForRatio(900, 1600, 16 / 9);
+  assert.ok(wide.w === 1 && Math.abs(wide.h - (900 / 1600) / (16 / 9)) < 1e-9);
+  assert.deepEqual(cropRectForRatio(0, 0, 1), { x: 0, y: 0, w: 1, h: 1 });
+});
+
+test('OG image is the first image of a multi-media post', () => {
+  const meta = postPageMeta({
+    id: 5, type: 'video', content: 'مختلط',
+    media: [
+      { type: 'video', url: 'https://cdn.test/v.mp4' },
+      { type: 'image', url: 'https://cdn.test/first.jpg' },
+      { type: 'image', url: 'https://cdn.test/second.jpg' }
+    ],
+    mediaUrl: 'https://cdn.test/v.mp4'
+  });
+  assert.equal(meta.image, 'https://cdn.test/first.jpg');
+  const legacy = postPageMeta({ id: 6, type: 'image', content: '', mediaUrl: 'https://cdn.test/old.jpg' });
+  assert.equal(legacy.image, 'https://cdn.test/old.jpg');
+});
+
+test('export includes every media URL in order, legacy included', () => {
+  const payload = buildAccountExport({
+    user: { id: 3, username: 'omar', display_name: 'عمر', created_at: new Date('2026-12-01T00:00:00Z') },
+    posts: [
+      {
+        id: 10, type: 'image', content: 'متعدد', mediaUrl: 'https://cdn.test/1.jpg',
+        media: [
+          { type: 'image', url: 'https://cdn.test/1.jpg', position: 0 },
+          { type: 'video', url: 'https://cdn.test/2.mp4', position: 1 }
+        ],
+        createdAt: new Date('2026-12-02T00:00:00Z')
+      },
+      {
+        id: 11, type: 'image', content: 'قديم', mediaUrl: 'https://cdn.test/old.jpg',
+        createdAt: new Date('2026-12-02T00:00:00Z')
+      }
+    ],
+    exportedAt: new Date('2026-12-22T00:00:00Z')
+  });
+  assert.deepEqual(payload.posts[0].media, [
+    { type: 'image', url: 'https://cdn.test/1.jpg', position: 0 },
+    { type: 'video', url: 'https://cdn.test/2.mp4', position: 1 }
+  ]);
+  assert.deepEqual(payload.posts[1].media, [
+    { type: 'image', url: 'https://cdn.test/old.jpg', position: 0 }
+  ]);
 });
