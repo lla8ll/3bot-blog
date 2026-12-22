@@ -42,6 +42,11 @@
       </svg>
       <span class="brand-text">مدونة <span>3bot</span></span>
     </a>
+    <form class="header-search" action="/search" method="get" role="search">
+      <label class="visually-hidden" for="headerSearchInput">بحث في المدونة</label>
+      <input id="headerSearchInput" name="q" type="search" maxlength="100" placeholder="ابحث عن منشور أو مستخدم أو #وسم" />
+      <button type="submit">بحث</button>
+    </form>
     <div class="topbar-actions">
       <button type="button" class="theme-toggle" id="themeToggle" aria-label="التبديل إلى الوضع الفاتح" aria-pressed="false">
         <svg class="icon-sun" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -152,7 +157,7 @@
 
           <label class="field-label" for="postContent" id="contentLabel">ماذا تود أن تشارك؟</label>
           <textarea id="postContent" name="content" maxlength="1000000" placeholder="اكتب فكرتك أو سؤالك هنا..." required></textarea>
-          <div class="form-meta"><span id="charCount">0 حرف</span></div>
+          <div class="form-meta"><span id="charCount">0 حرف</span><span class="field-hint">استخدم #وسم للموضوعات و@اسم_المستخدم لذكر شخص (حتى 10 وسوم)</span></div>
 
           <label class="field-label" for="replyPolicy">من يمكنه الرد على هذا المنشور؟</label>
           <select id="replyPolicy" name="replyPolicy">
@@ -184,6 +189,11 @@
       </div>
 
       <div class="feed-col">
+        <section class="trending" id="trendingSection" aria-labelledby="trendingTitle" hidden>
+          <h2 id="trendingTitle">🔥 الموضوعات الرائجة</h2>
+          <p class="trending-note">أكثر الوسوم استخدامًا في آخر 7 أيام</p>
+          <div class="trending-tags" id="trendingTags"></div>
+        </section>
         <div class="section-heading feed-heading">
           <div>
             <p class="eyebrow" id="feedEyebrow">آخر ما نُشر</p>

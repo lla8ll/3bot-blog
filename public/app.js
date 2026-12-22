@@ -17,8 +17,15 @@ const profileMatch = location.pathname.match(/^\/u\/([^/]+)\/?$/);
 const profileUsername = profileMatch ? decodeURIComponent(profileMatch[1]).toLowerCase() : null;
 const postMatch = location.pathname.match(/^\/p\/(\d{1,20})\/?$/);
 const singlePostId = postMatch ? postMatch[1] : null;
+const tagMatch = location.pathname.match(/^\/tag\/([^/]+)\/?$/);
+const tagName = tagMatch ? decodeURIComponent(tagMatch[1]) : null;
+const isSearchPage = location.pathname === '/search';
+const searchQuery = isSearchPage ? (new URLSearchParams(location.search).get('q') || '') : '';
+const isNotificationsPage = location.pathname === '/notifications';
+const isDiscoveryPage = Boolean(tagName || isSearchPage || isNotificationsPage);
 let currentUser = null;
 let isAdmin = false;
+let unreadNotificationCount = 0;
 let profileUser = null;
 let isProfileOwner = false;
 let nextCursor = null;
@@ -119,6 +126,65 @@ function make(tag, className, text) {
   return node;
 }
 
+// Mirror of the server hashtag normalization, so a token in the text
+// links only when the server actually linked that tag to the post.
+function normalizeHashtagClient(value) {
+  const normalized = String(value || '')
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f\u064b-\u065f\u0670\u0640]/g, '')
+    .replace(/[\u0622\u0623\u0625\u0671]/g, '\u0627')
+    .toLowerCase()
+    .replace(/^_+|_+$/g, '');
+  if (!normalized || [...normalized].length > 50) return null;
+  if (!/^[a-z0-9_\u0621-\u064a\u0660-\u0669\u066e-\u06d3]+$/.test(normalized)) return null;
+  if (!/[a-z\u0621-\u064a\u066e-\u06d3]/.test(normalized)) return null;
+  return normalized;
+}
+
+// Linkify #hashtags and @mentions by building DOM text nodes and
+// anchors only — post text is never injected as HTML, so markup in a
+// post stays inert. Only server-confirmed tags/mentions become links.
+function renderRichText(text, { hashtags = [], mentions = [] } = {}) {
+  const fragment = document.createDocumentFragment();
+  const source = String(text || '');
+  const tagSet = new Set(hashtags);
+  const mentionSet = new Set(mentions);
+  const pattern = /#([A-Za-z0-9_\u0621-\u064a\u0660-\u0669\u066e-\u06d3\u064b-\u065f\u0670\u0640]+)|@([A-Za-z0-9_]+)/g;
+  let lastIndex = 0;
+  for (const match of source.matchAll(pattern)) {
+    const before = match.index === 0 ? '' : source[match.index - 1];
+    if (before && /[\p{L}\p{N}_#@&]/u.test(before)) continue;
+    if (before === '/' && match.index >= 2 && /[\p{L}\p{N}.]/u.test(source[match.index - 2])) continue;
+    let href = null;
+    let className = '';
+    if (match[1] !== undefined) {
+      const tag = normalizeHashtagClient(match[1]);
+      if (tag && tagSet.has(tag)) {
+        href = `/tag/${encodeURIComponent(tag)}`;
+        className = 'hashtag-link';
+      }
+    } else {
+      const username = match[2].toLowerCase();
+      if (/^[a-z0-9_]{3,30}$/.test(username) && mentionSet.has(username)) {
+        href = `/u/${encodeURIComponent(username)}`;
+        className = 'mention-link';
+      }
+    }
+    if (!href) continue;
+    if (match.index > lastIndex) {
+      fragment.append(document.createTextNode(source.slice(lastIndex, match.index)));
+    }
+    const link = make('a', className, match[0]);
+    link.href = href;
+    fragment.append(link);
+    lastIndex = match.index + match[0].length;
+  }
+  if (lastIndex < source.length) {
+    fragment.append(document.createTextNode(source.slice(lastIndex)));
+  }
+  return fragment;
+}
+
 function showToast(message, type = 'success') {
   const stack = document.querySelector('#toastStack');
   if (!stack) return;
@@ -151,7 +217,8 @@ function showToast(message, type = 'success') {
 
 function renderPostContent(post, { full = false } = {}) {
   const text = String(post.content || '');
-  const paragraph = make('p', 'post-content', text);
+  const paragraph = make('p', 'post-content');
+  paragraph.append(renderRichText(text, post));
   const lineCount = text.split('\n').length;
   const needsToggle = !full && (post.contentTruncated || text.length > FEED_PREVIEW_CHARS || lineCount > FEED_PREVIEW_LINES);
   if (!needsToggle) return paragraph;
@@ -174,8 +241,10 @@ function renderPostContent(post, { full = false } = {}) {
         const data = await response.json().catch(() => ({}));
         if (!response.ok || !data.post) throw new Error(data.error || 'تعذر تحميل النص الكامل.');
         post.content = data.post.content;
+        post.hashtags = data.post.hashtags || post.hashtags;
+        post.mentions = data.post.mentions || post.mentions;
         post.contentTruncated = false;
-        paragraph.textContent = post.content;
+        paragraph.replaceChildren(renderRichText(post.content, post));
         fullLoaded = true;
       } catch (error) {
         showToast(error.message || 'تعذر تحميل النص الكامل.', 'error');
@@ -562,7 +631,11 @@ function renderQuotedPost(quoted) {
   }
   const box = make('section', 'quoted-post');
   box.append(renderAuthor(quoted));
-  if (quoted.content) box.append(make('p', 'quoted-post-content', quoted.content));
+  if (quoted.content) {
+    const quotedContent = make('p', 'quoted-post-content');
+    quotedContent.append(renderRichText(quoted.content, quoted));
+    box.append(quotedContent);
+  }
   if (quoted.type === 'image' && quoted.mediaUrl) {
     const image = document.createElement('img');
     image.className = 'quoted-post-image';
@@ -977,10 +1050,268 @@ function applyProfileHeader(data) {
 }
 
 function feedUrl(cursor) {
-  const base = profileUsername ? `/api/users/${encodeURIComponent(profileUsername)}` : '/api/posts';
   const params = new URLSearchParams({ limit: String(PAGE_LIMIT) });
   if (cursor) params.set('cursor', cursor);
+  if (tagName) return `/api/tags/${encodeURIComponent(tagName)}?${params}`;
+  if (isSearchPage) {
+    params.set('q', searchQuery);
+    return `/api/search?${params}`;
+  }
+  const base = profileUsername ? `/api/users/${encodeURIComponent(profileUsername)}` : '/api/posts';
   return `${base}?${params}`;
+}
+
+function setupDiscoveryShell(eyebrow, title) {
+  const hero = document.querySelector('.hero');
+  if (hero) hero.hidden = true;
+  const feedEyebrow = document.querySelector('#feedEyebrow');
+  if (feedEyebrow) feedEyebrow.textContent = eyebrow;
+  const feedTitle = document.querySelector('#feedTitle');
+  if (feedTitle) feedTitle.textContent = title;
+  document.title = `${title} — مدونة 3bot`;
+}
+
+async function loadTrending() {
+  const section = document.querySelector('#trendingSection');
+  const host = document.querySelector('#trendingTags');
+  if (!section || !host || profileUsername || singlePostId || isDiscoveryPage) return;
+  try {
+    const response = await fetch('/api/trending?limit=10', {
+      headers: { Accept: 'application/json' }, credentials: 'same-origin'
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok || !(data.tags || []).length) return;
+    host.replaceChildren();
+    for (const item of data.tags) {
+      const link = make('a', 'trending-tag', `#${item.tag} · ${item.count}`);
+      link.href = `/tag/${encodeURIComponent(item.tag)}`;
+      host.append(link);
+    }
+    section.hidden = false;
+  } catch {
+    // Trending is decorative; the feed still loads without it.
+  }
+}
+
+async function loadTagPage() {
+  setupDiscoveryShell('وسم', `#${tagName}`);
+  nextCursor = null;
+  feed.replaceChildren(make('p', 'loading-state', 'جارٍ تحميل منشورات الوسم...'));
+  try {
+    const response = await fetch(feedUrl(null), { headers: { Accept: 'application/json' }, credentials: 'same-origin' });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || 'تعذر تحميل صفحة الوسم.');
+    setupDiscoveryShell('وسم', `#${data.tag} (${data.postCount})`);
+    nextCursor = data.nextCursor || null;
+    feed.replaceChildren();
+    if (!(data.posts || []).length) {
+      feed.append(make('p', 'empty-state', 'لا منشورات ظاهرة بهذا الوسم بعد.'));
+      return;
+    }
+    for (const post of data.posts) feed.append(renderPost(post));
+    appendLoadMoreButton();
+  } catch (error) {
+    feed.replaceChildren(make('p', 'empty-state', error.message || 'تعذر تحميل صفحة الوسم.'));
+  }
+}
+
+function renderSearchUsers(users) {
+  if (!users.length) return null;
+  const section = make('section', 'search-section');
+  section.append(make('h3', 'search-section-title', 'المستخدمون'));
+  const list = make('ul', 'search-user-list');
+  for (const user of users) {
+    const item = make('li', 'search-user-item');
+    const link = make('a', 'search-user-link', `${user.displayName || user.username} (@${user.username})`);
+    link.href = `/u/${encodeURIComponent(user.username)}`;
+    item.append(link);
+    if (user.isProtected) item.append(make('span', 'protected-badge', '🔒 حساب محمي'));
+    list.append(item);
+  }
+  section.append(list);
+  return section;
+}
+
+function renderSearchHashtags(hashtags) {
+  if (!hashtags.length) return null;
+  const section = make('section', 'search-section');
+  section.append(make('h3', 'search-section-title', 'الهاشتاقات'));
+  const row = make('div', 'trending-tags');
+  for (const item of hashtags) {
+    const link = make('a', 'trending-tag', `#${item.tag} · ${item.count}`);
+    link.href = `/tag/${encodeURIComponent(item.tag)}`;
+    row.append(link);
+  }
+  section.append(row);
+  return section;
+}
+
+async function loadSearchPage() {
+  const input = document.querySelector('#headerSearchInput');
+  if (input) input.value = searchQuery;
+  setupDiscoveryShell('بحث', searchQuery ? `نتائج البحث عن «${searchQuery}»` : 'البحث');
+  nextCursor = null;
+  if (!searchQuery.trim()) {
+    feed.replaceChildren(make('p', 'empty-state', 'اكتب كلمة في خانة البحث بالأعلى، أو وسمًا مثل #تقنية.'));
+    return;
+  }
+  feed.replaceChildren(make('p', 'loading-state', 'جارٍ البحث...'));
+  try {
+    const response = await fetch(feedUrl(null), { headers: { Accept: 'application/json' }, credentials: 'same-origin' });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || 'تعذر تنفيذ البحث.');
+    nextCursor = data.nextCursor || null;
+    feed.replaceChildren();
+    const usersSection = renderSearchUsers(data.users || []);
+    if (usersSection) feed.append(usersSection);
+    const hashtagsSection = renderSearchHashtags(data.hashtags || []);
+    if (hashtagsSection) feed.append(hashtagsSection);
+    feed.append(make('h3', 'search-section-title', 'المنشورات'));
+    if (!(data.posts || []).length) {
+      feed.append(make('p', 'empty-state', 'لا منشورات مطابقة لبحثك.'));
+    }
+    for (const post of data.posts || []) feed.append(renderPost(post));
+    appendLoadMoreButton();
+  } catch (error) {
+    feed.replaceChildren(make('p', 'empty-state', error.message || 'تعذر تنفيذ البحث.'));
+  }
+}
+
+function notificationIcon(type) {
+  return {
+    like: '♥', reply: '↩', repost: '↻', quote: '❝', follow: '＋',
+    follow_request: '؟', follow_approved: '✓', mention: '@', direct_message: '✉'
+  }[type] || '🔔';
+}
+
+async function markNotificationRead(item, element) {
+  try {
+    const response = await fetch(`/api/notifications/${encodeURIComponent(item.id)}/read`, {
+      method: 'POST', credentials: 'same-origin', headers: { Accept: 'application/json' }
+    });
+    const data = await response.json().catch(() => ({}));
+    if (response.ok) {
+      unreadNotificationCount = Number(data.unreadCount || 0);
+      renderAccountActions();
+    }
+  } catch {
+    // Navigation still proceeds; the badge refreshes on next load.
+  }
+  if (element) element.classList.remove('is-unread');
+}
+
+function renderNotification(item) {
+  const card = make('article', `notification-item${item.readAt ? '' : ' is-unread'}`);
+  const icon = make('span', 'notification-icon', notificationIcon(item.type));
+  icon.setAttribute('aria-hidden', 'true');
+  const copy = make('div', 'notification-copy');
+  const link = make('a', 'notification-text', item.text);
+  link.href = item.targetPath || '/notifications';
+  link.addEventListener('click', (event) => {
+    event.preventDefault();
+    markNotificationRead(item, card).then(() => { location.href = link.href; });
+  });
+  copy.append(link);
+  const date = new Date(item.createdAt);
+  copy.append(make('time', 'notification-time',
+    Number.isNaN(date.valueOf()) ? '' : new Intl.DateTimeFormat('ar', { dateStyle: 'medium', timeStyle: 'short' }).format(date)));
+  card.append(icon, copy);
+  if (!item.readAt) {
+    const readButton = make('button', 'button button-small button-outline notification-read', 'تعليم كمقروء');
+    readButton.type = 'button';
+    readButton.addEventListener('click', async () => {
+      readButton.disabled = true;
+      await markNotificationRead(item, card);
+      readButton.remove();
+    });
+    card.append(readButton);
+  }
+  card.addEventListener('click', (event) => {
+    if (event.target.closest('a, button')) return;
+    markNotificationRead(item, card).then(() => { location.href = item.targetPath || '/notifications'; });
+  });
+  return card;
+}
+
+async function loadNotificationsPage() {
+  setupDiscoveryShell('إشعاراتك', 'الإشعارات');
+  nextCursor = null;
+  if (!currentUser) {
+    feed.replaceChildren();
+    const box = make('div', 'empty-state empty-cta');
+    box.append(make('p', '', 'سجّل الدخول أولًا لعرض إشعاراتك.'));
+    const login = make('a', 'button button-primary', 'تسجيل الدخول');
+    login.href = '/login';
+    const register = make('a', 'button button-outline', 'إنشاء حساب');
+    register.href = '/register';
+    box.append(login, register);
+    feed.append(box);
+    return;
+  }
+  feed.replaceChildren(make('p', 'loading-state', 'جارٍ تحميل الإشعارات...'));
+  let cursor = null;
+  const appendPage = async (first) => {
+    const params = new URLSearchParams({ limit: String(PAGE_LIMIT) });
+    if (cursor) params.set('cursor', cursor);
+    const response = await fetch(`/api/notifications?${params}`, {
+      headers: { Accept: 'application/json' }, credentials: 'same-origin'
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || 'تعذر تحميل الإشعارات.');
+    unreadNotificationCount = Number(data.unreadCount || 0);
+    renderAccountActions();
+    if (first) {
+      feed.replaceChildren();
+      const toolbar = make('div', 'notifications-toolbar');
+      const summary = make('p', 'notifications-summary',
+        unreadNotificationCount ? `لديك ${unreadNotificationCount} إشعار غير مقروء` : 'لا إشعارات غير مقروءة');
+      const readAll = make('button', 'button button-small button-outline', 'تعليم الكل كمقروء');
+      readAll.type = 'button';
+      readAll.disabled = unreadNotificationCount === 0;
+      readAll.addEventListener('click', async () => {
+        readAll.disabled = true;
+        try {
+          const readResponse = await fetch('/api/notifications/read-all', {
+            method: 'POST', credentials: 'same-origin', headers: { Accept: 'application/json' }
+          });
+          const readData = await readResponse.json().catch(() => ({}));
+          if (!readResponse.ok) throw new Error(readData.error || 'تعذر تعليم الإشعارات كمقروءة.');
+          showToast('عُلّمت كل الإشعارات كمقروءة.', 'success');
+          await loadNotificationsPage();
+        } catch (error) {
+          readAll.disabled = false;
+          showToast(error.message || 'تعذر تعليم الإشعارات كمقروءة.', 'error');
+        }
+      });
+      toolbar.append(summary, readAll);
+      feed.append(toolbar);
+      if (!(data.notifications || []).length) {
+        feed.append(make('p', 'empty-state', 'لا إشعارات بعد. ستظهر هنا الإعجابات والردود والمتابعات والمنشنات.'));
+      }
+    }
+    cursor = data.nextCursor || null;
+    for (const item of data.notifications || []) feed.append(renderNotification(item));
+    feed.querySelector('#loadMoreNotifications')?.remove();
+    if (cursor) {
+      const more = make('button', 'button button-secondary load-more', 'تحميل المزيد من الإشعارات');
+      more.type = 'button';
+      more.id = 'loadMoreNotifications';
+      more.addEventListener('click', async () => {
+        more.disabled = true;
+        try { await appendPage(false); }
+        catch (error) {
+          more.disabled = false;
+          showToast(error.message || 'تعذر تحميل المزيد من الإشعارات.', 'error');
+        }
+      });
+      feed.append(more);
+    }
+  };
+  try {
+    await appendPage(true);
+  } catch (error) {
+    feed.replaceChildren(make('p', 'empty-state', error.message || 'تعذر تحميل الإشعارات.'));
+  }
 }
 
 function appendLoadMoreButton() {
@@ -1040,7 +1371,11 @@ function renderParentContext(post) {
   const box = make('section', 'parent-context');
   const authorName = post.parent.author?.displayName || post.parent.author?.username || 'مدونة 3bot';
   box.append(make('p', 'parent-context-label', `رد على منشور ${authorName}`));
-  if (post.parent.content) box.append(make('p', 'parent-context-content', post.parent.content));
+  if (post.parent.content) {
+    const parentContent = make('p', 'parent-context-content');
+    parentContent.append(renderRichText(post.parent.content, post.parent));
+    box.append(parentContent);
+  }
   const link = make('a', 'parent-context-link', 'فتح المنشور الأب');
   link.href = `/p/${encodeURIComponent(post.parent.id)}`;
   box.append(link);
@@ -1231,6 +1566,9 @@ async function loadSinglePost() {
 
 async function loadPosts() {
   if (singlePostId) return loadSinglePost();
+  if (tagName) return loadTagPage();
+  if (isSearchPage) return loadSearchPage();
+  if (isNotificationsPage) return loadNotificationsPage();
   nextCursor = null;
   feed.replaceChildren(make('p', 'loading-state', 'جارٍ تحميل المشاركات...'));
   try {
@@ -1326,7 +1664,7 @@ form.addEventListener('submit', async (event) => {
 });
 
 function canPublishHere() {
-  if (singlePostId) return false;
+  if (singlePostId || isDiscoveryPage) return false;
   return profileUsername ? isProfileOwner : Boolean(currentUser || isAdmin);
 }
 
@@ -1347,6 +1685,14 @@ function renderAccountActions() {
   if (currentUser) {
     const mine = make('a', 'button button-small button-outline', 'صفحتي');
     mine.href = `/u/${encodeURIComponent(currentUser.username)}`;
+    const notifications = make('a', 'button button-small button-outline notifications-link', '🔔 الإشعارات');
+    notifications.href = '/notifications';
+    if (unreadNotificationCount > 0) {
+      const badge = make('span', 'notification-badge',
+        unreadNotificationCount > 99 ? '99+' : String(unreadNotificationCount));
+      badge.setAttribute('aria-label', `${unreadNotificationCount} إشعار غير مقروء`);
+      notifications.append(badge);
+    }
     const bookmarks = make('a', 'button button-small button-outline', 'المحفوظات');
     bookmarks.href = '/bookmarks';
     const settings = make('a', 'button button-small button-outline', 'تعديل صفحتي');
@@ -1361,7 +1707,7 @@ function renderAccountActions() {
         location.href = '/';
       }
     });
-    host.append(mine, bookmarks, settings, logout);
+    host.append(mine, notifications, bookmarks, settings, logout);
     return;
   }
   if (isAdmin) {
@@ -1386,12 +1732,14 @@ async function init() {
     const data = await response.json().catch(() => ({}));
     currentUser = data.user || null;
     isAdmin = Boolean(data.admin);
+    unreadNotificationCount = Number(data.unreadNotificationCount || 0);
   } catch {
     currentUser = null;
     isAdmin = false;
   }
   renderAccountActions();
   syncPublisherVisibility();
+  loadTrending();
   await loadPosts();
   syncPublisherVisibility();
   if (canPublishHere() && location.hash === '#composer') {

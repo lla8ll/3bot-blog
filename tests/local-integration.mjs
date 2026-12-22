@@ -42,17 +42,28 @@ try {
   const content = 'العربية 😀\n' + 'long text '.repeat(150) + 'نهاية';
   const post = await call('posts', 'POST', { type: 'text', content }, cookie, 201);
   const feed = await call('posts');
-  assert.equal(feed.posts[0].content, content);
+  // List responses carry a 1000-char excerpt; the full text is on /p/:id.
+  assert.equal(feed.posts[0].contentTruncated, true);
+  assert.ok(content.startsWith(feed.posts[0].content));
+  assert.equal((await call('posts/' + post.id)).post.content, content);
   assert.equal(feed.posts[0].author.username, account.username);
   assert.equal((await call('users/test_author')).posts[0].id, post.id);
   console.log('PASS author and multiline text without Cloudinary');
   const poll = await call('posts', 'POST', { type: 'poll', content: 'اختر', options: ['أ', 'ب'] }, cookie, 201);
-  const pick = { optionId: (await call('posts')).posts[0].options[0].id, voterId: randomUUID() };
+  const pollOptions = (await call('posts')).posts[0].options;
+  const pick = { optionId: pollOptions[0].id, voterId: randomUUID() };
   const route = 'posts/' + poll.id;
-  await call(route + '/vote', 'POST', pick);
-  await call(route + '/vote', 'POST', pick, '', 409);
+  const voted = await call(route + '/vote', 'POST', pick);
+  // Identity is the server-signed voter cookie; repeating the same vote
+  // with it is a no-op, and changing the choice moves the single vote.
+  await call(route + '/vote', 'POST', pick, voted.cookie);
   assert.equal(Number((await call('posts')).posts[0].options[0].votes), 1);
-  console.log('PASS poll vote and duplicate prevention');
+  const changedVote = await call(route + '/vote', 'POST', { optionId: pollOptions[1].id }, voted.cookie);
+  assert.equal(changedVote.changed, true);
+  const afterChange = (await call('posts')).posts[0].options;
+  assert.equal(Number(afterChange[0].votes), 0);
+  assert.equal(Number(afterChange[1].votes), 1);
+  console.log('PASS poll vote, duplicate prevention and vote change');
   const admin = await call('admin/login', 'POST', { password: adminPass });
   await call('admin/posts', 'GET', undefined, admin.cookie);
   await call('admin/' + route + '/visibility', 'PATCH', { hidden: true }, admin.cookie);

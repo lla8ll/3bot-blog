@@ -72,7 +72,17 @@ import {
   canReplyUnderPolicy,
   replyPolicyLabel,
   isContentHiddenByRelation,
-  validateBookmarkFolderName
+  validateBookmarkFolderName,
+  normalizeHashtag,
+  extractHashtags,
+  extractMentions,
+  shouldNotify,
+  notificationTargetPath,
+  notificationText,
+  parseSearchQuery,
+  escapeLikePattern,
+  NOTIFICATION_TYPES,
+  MAX_HASHTAGS_PER_POST
 } from '../server.js';
 
 test('media ownership: only the pending owner may attach, with matching type', () => {
@@ -839,4 +849,94 @@ test('bookmarks: folder names and export shape', () => {
   assert.deepEqual(payload.bookmarkFolders[0], { id: '2', name: 'قراءة', createdAt: '2026-12-05T00:00:00.000Z' });
   assert.equal(payload.bookmarks[0].folderId, '2');
   assert.equal(payload.bookmarks[1].folderId, null);
+});
+
+test('hashtags: Arabic/Latin extraction, normalization, dedupe, cap', () => {
+  assert.equal(normalizeHashtag('#Tech'), 'tech');
+  assert.equal(normalizeHashtag('الإسلام'), 'الاسلام');
+  assert.equal(normalizeHashtag('الاِسْلَام'), 'الاسلام');
+  assert.equal(normalizeHashtag('café'), 'cafe');
+  assert.equal(normalizeHashtag('#123'), null);
+  assert.equal(normalizeHashtag('#___'), null);
+  assert.equal(normalizeHashtag(''), null);
+  assert.equal(normalizeHashtag('x'.repeat(51)), null);
+  assert.equal(normalizeHashtag('وسم_2026'), 'وسم_2026');
+
+  assert.deepEqual(
+    extractHashtags('أحب #تقنية و #Tech و #تقنية مجددًا و #الاِسلام'),
+    ['تقنية', 'tech', 'الاسلام']
+  );
+  // Glued to a word, doubled, or inside a URL fragment: not tags.
+  assert.deepEqual(extractHashtags('a#b ##x https://example.com/#frag'), []);
+  assert.deepEqual(extractHashtags('#123 #_ #وسم!'), ['وسم']);
+  assert.deepEqual(extractHashtags('بلا وسوم'), []);
+  assert.deepEqual(extractHashtags(null), []);
+  const many = Array.from({ length: 15 }, (_, i) => `#tag${i}`).join(' ');
+  assert.equal(extractHashtags(many).length, MAX_HASHTAGS_PER_POST);
+});
+
+test('mentions: extraction, boundaries, no truncation into another user', () => {
+  assert.deepEqual(extractMentions('مرحبًا @Sara و @omar_1 و @sara'), ['sara', 'omar_1']);
+  assert.deepEqual(extractMentions('mail@example.com و a@b'), []);
+  assert.deepEqual(extractMentions('@ab قصير'), []);
+  assert.deepEqual(extractMentions(`@${'a'.repeat(31)} طويل`), []);
+  assert.deepEqual(extractMentions('@@sara'), []);
+  assert.deepEqual(extractMentions(null), []);
+  const many = Array.from({ length: 12 }, (_, i) => `@user${i}`).join(' ');
+  assert.equal(extractMentions(many).length, 10);
+});
+
+test('notifications: who is notified, targets, labels, future DM type', () => {
+  assert.equal(shouldNotify({ recipientId: 2, actorId: 1 }), true);
+  assert.equal(shouldNotify({ recipientId: 1, actorId: 1 }), false);
+  assert.equal(shouldNotify({ recipientId: 2, actorId: 1, recipientMutedActor: true }), false);
+  assert.equal(shouldNotify({ recipientId: 2, actorId: 1, blockedEither: true }), false);
+  assert.equal(shouldNotify({ recipientId: 2, actorId: 1, recipientBanned: true }), false);
+  assert.equal(shouldNotify({ recipientId: 2, actorId: 1, actorBanned: true }), false);
+  assert.equal(shouldNotify({ recipientId: 2, actorId: null }), true);
+  assert.equal(shouldNotify({ recipientId: null, actorId: 1 }), false);
+  assert.ok(NOTIFICATION_TYPES.includes('direct_message'));
+
+  assert.equal(notificationTargetPath({ type: 'like', postId: '42' }), '/p/42');
+  assert.equal(notificationTargetPath({ type: 'mention', postId: '7' }), '/p/7');
+  assert.equal(notificationTargetPath({ type: 'follow', actorUsername: 'sara' }), '/u/sara');
+  assert.equal(notificationTargetPath({ type: 'follow_request', actorUsername: 'sara' }), '/settings');
+  assert.equal(notificationTargetPath({ type: 'direct_message' }), '/messages');
+  assert.match(notificationText('reply', 'سارة'), /سارة/);
+  assert.match(notificationText('mention', null), /مدونة 3bot/);
+});
+
+test('search query parsing and LIKE escaping', () => {
+  assert.deepEqual(parseSearchQuery('#تقنية'), { kind: 'hashtag', query: '#تقنية', tag: 'تقنية' });
+  assert.deepEqual(parseSearchQuery('  #Tech  '), { kind: 'hashtag', query: '#Tech', tag: 'tech' });
+  assert.deepEqual(parseSearchQuery('كلمة بحث'), { kind: 'text', query: 'كلمة بحث', tag: null });
+  assert.equal(parseSearchQuery(''), null);
+  assert.equal(parseSearchQuery('x'), null);
+  assert.equal(parseSearchQuery('#123'), null);
+  assert.equal(parseSearchQuery('x'.repeat(101)), null);
+  assert.equal(escapeLikePattern('100%_\\'), '100\\%\\_\\\\');
+});
+
+test('export includes hashtags and notifications without content leak', () => {
+  const payload = buildAccountExport({
+    user: { id: 7, username: 'sara', display_name: 'سارة', created_at: new Date('2026-12-01T00:00:00Z') },
+    posts: [{
+      id: 9, type: 'text', content: 'منشور #تقنية', hashtags: ['تقنية'],
+      createdAt: new Date('2026-12-02T00:00:00Z')
+    }],
+    social: {
+      notifications: [{
+        id: 3, type: 'mention', actorUsername: 'omar', postId: 9,
+        readAt: null, createdAt: new Date('2026-12-03T00:00:00Z')
+      }]
+    },
+    exportedAt: new Date('2026-12-22T00:00:00Z')
+  });
+  assert.deepEqual(payload.posts[0].hashtags, ['تقنية']);
+  assert.deepEqual(payload.notifications[0], {
+    id: '3', type: 'mention', actorUsername: 'omar', postId: '9',
+    readAt: null, createdAt: '2026-12-03T00:00:00.000Z'
+  });
+  assert.match(buildRobotsTxt(), /Disallow: \/notifications/);
+  assert.match(buildRobotsTxt(), /Disallow: \/search/);
 });

@@ -16,6 +16,53 @@ function make(tag, className, text) {
   return node;
 }
 
+function normalizeHashtagClient(value) {
+  const normalized = String(value || '')
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f\u064b-\u065f\u0670\u0640]/g, '')
+    .replace(/[\u0622\u0623\u0625\u0671]/g, '\u0627')
+    .toLowerCase()
+    .replace(/^_+|_+$/g, '');
+  if (!normalized || [...normalized].length > 50) return null;
+  if (!/^[a-z0-9_\u0621-\u064a\u0660-\u0669\u066e-\u06d3]+$/.test(normalized)) return null;
+  if (!/[a-z\u0621-\u064a\u066e-\u06d3]/.test(normalized)) return null;
+  return normalized;
+}
+
+// DOM-node linkify (never innerHTML), only server-confirmed tags/mentions.
+function renderRichText(text, { hashtags = [], mentions = [] } = {}) {
+  const fragment = document.createDocumentFragment();
+  const source = String(text || '');
+  const tagSet = new Set(hashtags);
+  const mentionSet = new Set(mentions);
+  const pattern = /#([A-Za-z0-9_\u0621-\u064a\u0660-\u0669\u066e-\u06d3\u064b-\u065f\u0670\u0640]+)|@([A-Za-z0-9_]+)/g;
+  let lastIndex = 0;
+  for (const match of source.matchAll(pattern)) {
+    const before = match.index === 0 ? '' : source[match.index - 1];
+    if (before && /[\p{L}\p{N}_#@&]/u.test(before)) continue;
+    if (before === '/' && match.index >= 2 && /[\p{L}\p{N}.]/u.test(source[match.index - 2])) continue;
+    let href = null;
+    let className = '';
+    if (match[1] !== undefined) {
+      const tag = normalizeHashtagClient(match[1]);
+      if (tag && tagSet.has(tag)) { href = `/tag/${encodeURIComponent(tag)}`; className = 'hashtag-link'; }
+    } else {
+      const username = match[2].toLowerCase();
+      if (/^[a-z0-9_]{3,30}$/.test(username) && mentionSet.has(username)) {
+        href = `/u/${encodeURIComponent(username)}`; className = 'mention-link';
+      }
+    }
+    if (!href) continue;
+    if (match.index > lastIndex) fragment.append(document.createTextNode(source.slice(lastIndex, match.index)));
+    const link = make('a', className, match[0]);
+    link.href = href;
+    fragment.append(link);
+    lastIndex = match.index + match[0].length;
+  }
+  if (lastIndex < source.length) fragment.append(document.createTextNode(source.slice(lastIndex)));
+  return fragment;
+}
+
 function showMessage(text, isError = false) {
   message.textContent = text;
   message.className = `form-message ${isError ? 'error' : 'success'}`;
@@ -75,7 +122,11 @@ function renderItem(item) {
       ? `${post.author.displayName || post.author.username} (@${post.author.username})`
       : 'مدونة 3bot';
     card.append(make('p', 'bookmark-author', post.isReply ? `رد من ${author}` : author));
-    if (post.content) card.append(make('p', 'bookmark-content', post.content));
+    if (post.content) {
+      const content = make('p', 'bookmark-content');
+      content.append(renderRichText(post.content, post));
+      card.append(content);
+    }
     if (post.type === 'image' && post.mediaUrl) {
       const image = document.createElement('img');
       image.className = 'bookmark-image';
@@ -85,7 +136,9 @@ function renderItem(item) {
       card.append(image);
     }
     if (post.quotedPost && !post.quotedPost.unavailable && post.quotedPost.content) {
-      card.append(make('p', 'bookmark-quoted', `اقتباس: ${post.quotedPost.content}`));
+      const quoted = make('p', 'bookmark-quoted', 'اقتباس: ');
+      quoted.append(renderRichText(post.quotedPost.content, post.quotedPost));
+      card.append(quoted);
     } else if (post.quotedPost?.unavailable) {
       card.append(make('p', 'bookmark-quoted', 'المنشور المقتبس غير متاح حاليًا.'));
     }
@@ -231,6 +284,11 @@ async function init() {
       return;
     }
     intro.textContent = `محفوظات @${me.user.username} ومجلداتها، خاصة بك وحدك وتظهر من أي جهاز تسجّل منه الدخول.`;
+    const badge = document.querySelector('#notificationBadge');
+    if (badge && Number(me.unreadNotificationCount || 0) > 0) {
+      badge.textContent = Number(me.unreadNotificationCount) > 99 ? '99+' : String(me.unreadNotificationCount);
+      badge.hidden = false;
+    }
     await loadFolders(false);
     await loadBookmarks(true);
   } catch (error) {

@@ -31,6 +31,11 @@
       </svg>
       <span class="brand-text">مدونة <span>3bot</span></span>
     </a>
+    <form class="header-search" action="/search" method="get" role="search">
+      <label class="visually-hidden" for="headerSearchInput">بحث في المدونة</label>
+      <input id="headerSearchInput" name="q" type="search" maxlength="100" placeholder="ابحث عن منشور أو مستخدم أو #وسم" />
+      <button type="submit">بحث</button>
+    </form>
     <div class="topbar-actions">
       <button type="button" class="theme-toggle" id="themeToggle" aria-label="التبديل إلى الوضع الفاتح" aria-pressed="false">
         <svg class="icon-sun" viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">
@@ -41,6 +46,7 @@
           <path d="M21 14.3A8.5 8.5 0 1 1 9.7 3 7 7 0 0 0 21 14.3z"/>
         </svg>
       </button>
+      <a class="button button-small button-outline notifications-link" href="/notifications">🔔 الإشعارات <span class="notification-badge" id="notificationBadge" hidden></span></a>
       <a class="button button-small button-outline" href="/settings">تعديل صفحتي</a>
       <a class="button button-small button-outline" href="/">الرئيسية</a>
     </div>
