@@ -261,11 +261,18 @@ function renderPost(post) {
   card.append(mediaPreview(post));
   const body = make('div', 'admin-post-body');
   const meta = make('div', 'admin-post-meta');
-  const kind = make('span', 'post-kind', TYPE_LABELS[post.type] || 'مشاركة');
+  const kindLabel = TYPE_LABELS[post.type] || 'مشاركة';
+  const kind = make('span', 'post-kind', post.isReply ? `رد · ${kindLabel}` : kindLabel);
   meta.append(kind);
   meta.append(make('span', 'admin-post-author', post.author ? `${post.author.displayName} (@${post.author.username})` : 'مدونة 3bot'));
   if (hidden) meta.append(make('span', 'admin-hidden-badge', 'مخفي'));
   meta.append(make('time', '', formatDate(post.createdAt)));
+  if (Number(post.replyCount || 0) > 0) meta.append(make('span', 'admin-post-author', `${post.replyCount} رد`));
+  const openLink = make('a', 'admin-post-author', 'فتح');
+  openLink.href = `/p/${encodeURIComponent(post.id)}`;
+  openLink.target = '_blank';
+  openLink.rel = 'noopener';
+  meta.append(openLink);
   body.append(meta);
   body.append(make('p', 'admin-post-content', previewText(post.content)));
   if (post.type === 'poll') {
@@ -570,7 +577,7 @@ function renderAdminUser(user, body, query) {
   meta.append(make('time', '', formatDate(user.createdAt)));
   content.append(meta);
   content.append(make('p', 'admin-post-content',
-    `${user.postCount} منشور${user.isBanned && user.banReason ? ` · سبب الحظر: ${user.banReason}` : ''}`));
+    `${user.postCount} منشور · ${user.replyCount || 0} رد${user.isBanned && user.banReason ? ` · سبب الحظر: ${user.banReason}` : ''}`));
   const actions = make('div', 'admin-post-actions');
   const toggle = make('button', user.isBanned ? 'button button-outline' : 'button button-danger',
     user.isBanned ? 'إلغاء الحظر' : 'حظر المستخدم');

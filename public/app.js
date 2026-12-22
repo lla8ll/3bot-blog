@@ -242,7 +242,10 @@ async function reportPost(post, button) {
 }
 
 async function deleteOwnPost(post, button) {
-  if (!window.confirm('حذف هذا المنشور نهائيًا؟')) return;
+  const warning = Number(post.replyCount || 0) > 0
+    ? 'حذف هذا المنشور وكل الردود تحته نهائيًا؟'
+    : 'حذف هذا المنشور نهائيًا؟';
+  if (!window.confirm(warning)) return;
   button.disabled = true;
   try {
     const response = await fetch(`/api/posts/${encodeURIComponent(post.id)}`, {
@@ -254,7 +257,9 @@ async function deleteOwnPost(post, button) {
     if (!response.ok) throw new Error(data.error || 'تعذر حذف المنشور.');
     showToast('تم حذف المنشور.', 'success');
     if (singlePostId) {
-      location.href = post.author ? `/u/${encodeURIComponent(post.author.username)}` : '/';
+      location.href = post.parentPostId
+        ? `/p/${encodeURIComponent(post.parentPostId)}`
+        : (post.author ? `/u/${encodeURIComponent(post.author.username)}` : '/');
       return;
     }
     await loadPosts();
@@ -288,13 +293,23 @@ async function sharePost(post, button) {
   }
 }
 
+function replyCountLabel(count) {
+  const n = Number(count || 0);
+  if (n === 0) return 'لا ردود بعد';
+  if (n === 1) return 'رد واحد';
+  if (n === 2) return 'ردان';
+  if (n <= 10) return `${n} ردود`;
+  return `${n} ردًا`;
+}
+
 function renderPost(post, { single = false } = {}) {
   const card = make('article', 'post-card');
   card.id = `post-${post.id}`;
   card.dataset.type = post.type || '';
   card.append(renderAuthor(post));
   const meta = make('div', 'post-meta');
-  const kind = {text:'منشور نصي',image:'صورة',video:'فيديو',poll:'استطلاع رأي'}[post.type] || 'مشاركة';
+  const kindLabel = {text:'منشور نصي',image:'صورة',video:'فيديو',poll:'استطلاع رأي'}[post.type] || 'مشاركة';
+  const kind = post.isReply ? `رد · ${kindLabel}` : kindLabel;
   const metaStart = make('span', 'post-meta-start');
   metaStart.append(make('span', 'post-kind', kind));
   if (post.isHidden) metaStart.append(make('span', 'hidden-badge', 'مخفي عن الزوّار'));
@@ -350,6 +365,20 @@ function renderPost(post, { single = false } = {}) {
     card.append(video);
   }
   if (post.type === 'poll') renderPoll(card, post);
+  const actions = make('div', 'post-actions');
+  const replyLink = make('a', 'reply-link', 'رد');
+  replyLink.href = single ? '#replyComposer' : `/p/${encodeURIComponent(post.id)}#replyComposer`;
+  replyLink.setAttribute('aria-label', 'الرد على هذا المنشور');
+  if (single) {
+    replyLink.addEventListener('click', (event) => {
+      const composer = document.querySelector('#replyContent');
+      if (composer) { event.preventDefault(); composer.focus(); composer.scrollIntoView({ behavior: 'smooth', block: 'center' }); }
+    });
+  }
+  const countLink = make('a', 'reply-count', replyCountLabel(post.replyCount));
+  countLink.href = single ? '#replies' : `/p/${encodeURIComponent(post.id)}#replies`;
+  actions.append(replyLink, countLink);
+  card.append(actions);
   if (!single) {
     card.classList.add('is-clickable');
     card.addEventListener('click', (event) => {
@@ -537,12 +566,162 @@ function applyPostMeta(post) {
   canonical.href = url;
 }
 
+function renderParentContext(post) {
+  if (!post.parent) return null;
+  const box = make('section', 'parent-context');
+  const authorName = post.parent.author?.displayName || post.parent.author?.username || 'مدونة 3bot';
+  box.append(make('p', 'parent-context-label', `رد على منشور ${authorName}`));
+  if (post.parent.content) box.append(make('p', 'parent-context-content', post.parent.content));
+  const link = make('a', 'parent-context-link', 'فتح المنشور الأب');
+  link.href = `/p/${encodeURIComponent(post.parent.id)}`;
+  box.append(link);
+  return box;
+}
+
+function renderReplyComposer(post) {
+  const section = make('section', 'reply-composer');
+  section.id = 'replyComposer';
+  section.append(make('h3', 'reply-composer-title', 'اكتب ردًا'));
+  if (!currentUser && !isAdmin) {
+    const prompt = make('p', 'reply-login-prompt', 'سجّل الدخول لتتمكن من الرد على هذا المنشور.');
+    const login = make('a', 'button button-small button-primary', 'تسجيل الدخول');
+    login.href = '/login';
+    const register = make('a', 'button button-small button-outline', 'إنشاء حساب');
+    register.href = '/register';
+    const row = make('div', 'reply-login-actions');
+    row.append(login, register);
+    section.append(prompt, row);
+    return section;
+  }
+  if (post.isHidden) {
+    section.append(make('p', 'reply-login-prompt', 'هذا المنشور مخفي، فلا يمكن الرد عليه.'));
+    return section;
+  }
+  const formEl = make('form', 'reply-form');
+  const typeSelect = make('select', 'reply-type');
+  typeSelect.setAttribute('aria-label', 'نوع الرد');
+  for (const [value, label] of [['text', 'رد نصي'], ['image', 'صورة'], ['video', 'فيديو']]) {
+    const option = make('option', '', label);
+    option.value = value;
+    typeSelect.append(option);
+  }
+  const textarea = make('textarea', 'reply-content');
+  textarea.id = 'replyContent';
+  textarea.maxLength = MAX_CONTENT_LENGTH;
+  textarea.placeholder = 'اكتب ردك هنا...';
+  textarea.setAttribute('aria-label', 'نص الرد');
+  const fileInput = make('input', 'reply-file');
+  fileInput.type = 'file';
+  fileInput.hidden = true;
+  fileInput.setAttribute('aria-label', 'ملف الرد');
+  const message = make('p', 'form-message', '');
+  message.setAttribute('role', 'status');
+  message.setAttribute('aria-live', 'polite');
+  const submit = make('button', 'button button-primary', 'نشر الرد');
+  submit.type = 'submit';
+  const syncReplyForm = () => {
+    const type = typeSelect.value;
+    const isMedia = type === 'image' || type === 'video';
+    fileInput.hidden = !isMedia;
+    fileInput.accept = type === 'video' ? 'video/mp4,video/webm' : 'image/jpeg,image/png,image/webp,image/gif';
+    textarea.placeholder = isMedia ? 'أضف وصفًا اختياريًا لردك...' : 'اكتب ردك هنا...';
+  };
+  typeSelect.addEventListener('change', syncReplyForm);
+  syncReplyForm();
+  formEl.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const type = typeSelect.value;
+    const content = textarea.value.trim();
+    const file = fileInput.files[0];
+    const fail = (text) => { message.textContent = text; message.className = 'form-message error'; showToast(text, 'error'); };
+    if (type === 'text' && !content) return fail('اكتب نص الرد أولًا.');
+    if (content.length > MAX_CONTENT_LENGTH) return fail('النص أطول من الحد المسموح.');
+    if ((type === 'image' || type === 'video') && !file) return fail('اختر ملفًا قبل نشر الرد.');
+    if (file && file.size > MAX_MEDIA_BYTES) return fail('حجم الملف يتجاوز الحد الأقصى وهو 25 ميغابايت.');
+    submit.disabled = true;
+    submit.textContent = 'جارٍ نشر الرد...';
+    message.textContent = '';
+    try {
+      let body = { type, content };
+      if (type === 'image' || type === 'video') {
+        const uploaded = await uploadMediaToCloudinary(file, type);
+        body = { ...body, mediaUrl: uploaded.mediaUrl, mediaPublicId: uploaded.mediaPublicId };
+      }
+      const response = await fetch(`/api/posts/${encodeURIComponent(post.id)}/replies`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify(body)
+      });
+      const result = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(result.error || 'تعذر نشر الرد.');
+      showToast('تم نشر ردك بنجاح.', 'success');
+      await loadSinglePost();
+      document.querySelector('#replies')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+    } catch (error) {
+      fail(error.message || 'حدث خطأ أثناء نشر الرد.');
+    } finally {
+      submit.disabled = false;
+      submit.textContent = 'نشر الرد';
+    }
+  });
+  formEl.append(typeSelect, textarea, fileInput, submit, message);
+  section.append(formEl);
+  return section;
+}
+
+async function loadRepliesSection(post) {
+  const section = make('section', 'replies-section');
+  section.id = 'replies';
+  section.append(make('h3', 'replies-title', `الردود (${replyCountLabel(post.replyCount)})`));
+  const list = make('div', 'replies-list');
+  list.append(make('p', 'loading-state', 'جارٍ تحميل الردود...'));
+  section.append(list);
+  let cursor = null;
+  const appendReplies = async (first) => {
+    const params = new URLSearchParams({ limit: '20' });
+    if (cursor) params.set('cursor', cursor);
+    const response = await fetch(`/api/posts/${encodeURIComponent(post.id)}/replies?${params}`, {
+      headers: { Accept: 'application/json' }, credentials: 'same-origin'
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || 'تعذر تحميل الردود.');
+    if (first) list.replaceChildren();
+    cursor = data.nextCursor || null;
+    if (first && !(data.replies || []).length) {
+      list.append(make('p', 'empty-state', 'لا ردود على هذا المنشور بعد. كن أول من يرد.'));
+    }
+    for (const reply of data.replies || []) list.append(renderPost(reply));
+    section.querySelector('#loadMoreReplies')?.remove();
+    if (cursor) {
+      const more = make('button', 'button button-secondary load-more', 'تحميل المزيد من الردود');
+      more.type = 'button';
+      more.id = 'loadMoreReplies';
+      more.addEventListener('click', async () => {
+        more.disabled = true;
+        more.textContent = 'جارٍ التحميل...';
+        try { await appendReplies(false); }
+        catch (error) {
+          more.disabled = false;
+          more.textContent = 'تحميل المزيد من الردود';
+          showToast(error.message || 'تعذر تحميل المزيد من الردود.', 'error');
+        }
+      });
+      section.append(more);
+    }
+  };
+  appendReplies(true).catch((error) => {
+    list.replaceChildren(make('p', 'empty-state', error.message || 'تعذر تحميل الردود.'));
+  });
+  return section;
+}
+
 async function loadSinglePost() {
   feed.replaceChildren(make('p', 'loading-state', 'جارٍ تحميل المنشور...'));
   const hero = document.querySelector('.hero');
   if (hero) hero.hidden = true;
   const feedEyebrow = document.querySelector('#feedEyebrow');
-  if (feedEyebrow) feedEyebrow.textContent = 'منشور منفرد';
+  if (feedEyebrow) feedEyebrow.textContent = 'المنشور';
   const feedTitle = document.querySelector('#feedTitle');
   if (feedTitle) feedTitle.textContent = 'المنشور';
   try {
@@ -552,10 +731,20 @@ async function loadSinglePost() {
     const data = await response.json().catch(() => ({}));
     if (!response.ok || !data.post) throw new Error(data.error || 'المنشور غير موجود.');
     applyPostMeta(data.post);
-    feed.replaceChildren(renderPost(data.post, { single: true }));
+    feed.replaceChildren();
+    const parentContext = renderParentContext(data.post);
+    if (parentContext) feed.append(parentContext);
+    feed.append(renderPost(data.post, { single: true }));
+    feed.append(renderReplyComposer(data.post));
+    feed.append(await loadRepliesSection(data.post));
     const back = make('a', 'button button-outline back-to-feed', 'عودة إلى المشاركات');
     back.href = '/';
     feed.append(back);
+    if (location.hash === '#replyComposer') {
+      document.querySelector('#replyContent')?.focus();
+    } else if (location.hash === '#replies') {
+      document.querySelector('#replies')?.scrollIntoView({ block: 'start' });
+    }
   } catch (error) {
     document.title = 'المنشور غير موجود — مدونة 3bot';
     feed.replaceChildren(make('p', 'empty-state', error.message || 'المنشور غير موجود.'));
