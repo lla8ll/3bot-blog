@@ -150,8 +150,7 @@
           <label class="field-label" for="postType">نوع المشاركة</label>
           <select id="postType" name="type">
             <option value="text">منشور نصي</option>
-            <option value="image">صورة</option>
-            <option value="video">فيديو</option>
+            <option value="image">صور وفيديوهات (حتى 8)</option>
             <option value="poll">استطلاع رأي</option>
           </select>
 
@@ -180,9 +179,10 @@
           <p class="field-hint">منشورات المجتمعات حصرية داخل مجتمعها: لا تظهر في الرئيسية أو صفحتك العامة أو البحث لغير الأعضاء.</p>
 
           <div id="mediaField" class="conditional-field" hidden>
-            <label class="field-label" for="mediaFile" id="mediaLabel">اختر صورة</label>
-            <input id="mediaFile" name="media" type="file" accept="image/jpeg,image/png,image/webp,image/gif" />
-            <p class="field-hint">صور JPG أو PNG أو WEBP أو GIF، حتى 25 ميغابايت.</p>
+            <label class="field-label" for="mediaFile" id="mediaLabel">اختر حتى 8 صور أو فيديوهات</label>
+            <input id="mediaFile" name="media" type="file" multiple accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm" />
+            <div id="mediaPickerHost"></div>
+            <p class="field-hint">حتى 8 ملفات: صور JPG أو PNG أو WEBP أو GIF وفيديو MP4 أو WEBM، حتى 25 ميغابايت للملف. يمكنك ترتيبها وتحرير الصور (قص وتدوير وفلاتر) قبل الرفع.</p>
           </div>
 
           <fieldset id="pollField" class="conditional-field poll-fields" hidden>

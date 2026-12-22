@@ -92,6 +92,525 @@ async function uploadMediaToCloudinary(file, type) {
 }
 
 
+// --- Multi-media picker (up to 8 files) + canvas image editor ---
+const MAX_POST_MEDIA = 8;
+const MEDIA_ACCEPT = 'image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm';
+
+function mediaTypeOfFile(file) {
+  if (VIDEO_TYPES.has(file.type)) return 'video';
+  if (IMAGE_TYPES.has(file.type)) return 'image';
+  return null;
+}
+
+// Pure editor logic mirrored from the server helpers (unit-tested there).
+const IMAGE_FILTER_PRESETS = {
+  none: '', bw: 'grayscale(1)',
+  warm: 'sepia(0.35) saturate(1.2) hue-rotate(-10deg)',
+  cold: 'hue-rotate(15deg) saturate(0.9) brightness(1.05)',
+  vintage: 'sepia(0.6) contrast(0.9) brightness(1.05)'
+};
+function buildImageFilter({ preset = 'none', brightness = 100, contrast = 100, saturate = 100 } = {}) {
+  const clamp = (v) => Math.min(200, Math.max(0, Number.isFinite(Number(v)) ? Number(v) : 100));
+  const parts = [`brightness(${clamp(brightness) / 100})`, `contrast(${clamp(contrast) / 100})`, `saturate(${clamp(saturate) / 100})`];
+  if (IMAGE_FILTER_PRESETS[preset]) parts.push(IMAGE_FILTER_PRESETS[preset]);
+  return parts.join(' ');
+}
+function clampCropRect(rect) {
+  const num = (v, f) => (Number.isFinite(Number(v)) ? Number(v) : f);
+  const w = Math.min(1, Math.max(0.05, num(rect?.w, 1)));
+  const h = Math.min(1, Math.max(0.05, num(rect?.h, 1)));
+  return { x: Math.min(1 - w, Math.max(0, num(rect?.x, 0))), y: Math.min(1 - h, Math.max(0, num(rect?.y, 0))), w, h };
+}
+function cropRectForRatio(imageWidth, imageHeight, ratio) {
+  if (!imageWidth || !imageHeight || !ratio) return { x: 0, y: 0, w: 1, h: 1 };
+  const imageRatio = imageWidth / imageHeight;
+  if (imageRatio > ratio) { const w = ratio / imageRatio; return { x: (1 - w) / 2, y: 0, w, h: 1 }; }
+  const h = imageRatio / ratio;
+  return { x: 0, y: (1 - h) / 2, w: 1, h };
+}
+
+let mediaItemSeq = 0;
+function createMediaPicker({ onError = () => {}, showInput = true } = {}) {
+  const element = make('div', 'media-picker');
+  const items = [];
+  const list = make('div', 'media-picker-list');
+  const status = make('p', 'media-picker-status', '');
+  status.setAttribute('aria-live', 'polite');
+  let fileInput = null;
+  if (showInput) {
+    fileInput = make('input', 'media-picker-input');
+    fileInput.type = 'file';
+    fileInput.multiple = true;
+    fileInput.accept = MEDIA_ACCEPT;
+    fileInput.setAttribute('aria-label', 'اختر حتى 8 صور أو فيديوهات');
+    fileInput.addEventListener('change', () => {
+      addFiles([...fileInput.files]);
+      fileInput.value = '';
+    });
+    element.append(fileInput);
+  }
+  element.append(list, status);
+
+  function render() {
+    list.replaceChildren();
+    items.forEach((item, index) => {
+      const cell = make('figure', 'media-picker-item');
+      if (item.type === 'video') {
+        const video = document.createElement('video');
+        video.src = item.previewUrl;
+        video.muted = true;
+        video.playsInline = true;
+        video.preload = 'metadata';
+        cell.append(video);
+      } else {
+        const image = document.createElement('img');
+        image.src = item.previewUrl;
+        image.alt = `معاينة الملف ${index + 1}`;
+        cell.append(image);
+      }
+      cell.append(make('figcaption', 'media-picker-badge', `${index + 1} · ${item.type === 'video' ? 'فيديو' : 'صورة'}`));
+      const actions = make('div', 'media-picker-actions');
+      const mkBtn = (label, title, handler, disabled = false) => {
+        const button = make('button', 'media-picker-button', label);
+        button.type = 'button';
+        button.title = title;
+        button.setAttribute('aria-label', title);
+        button.disabled = disabled;
+        button.addEventListener('click', handler);
+        return button;
+      };
+      actions.append(
+        mkBtn('‹', 'تقديم في الترتيب', () => move(index, -1), index === 0),
+        mkBtn('›', 'تأخير في الترتيب', () => move(index, 1), index === items.length - 1)
+      );
+      if (item.type === 'image' && item.file.type !== 'image/gif') {
+        actions.append(mkBtn('تحرير', 'تحرير الصورة قبل الرفع', () => {
+          openImageEditor(item, (editedFile) => {
+            URL.revokeObjectURL(item.previewUrl);
+            item.file = editedFile;
+            item.previewUrl = URL.createObjectURL(editedFile);
+            item.uploaded = null;
+            item.state = 'ready';
+            item.error = '';
+            render();
+          });
+        }));
+      }
+      actions.append(mkBtn('حذف', 'حذف الملف قبل النشر', () => {
+        URL.revokeObjectURL(item.previewUrl);
+        items.splice(index, 1);
+        render();
+      }));
+      cell.append(actions);
+      const stateText = item.state === 'uploading' ? 'جارٍ الرفع…'
+        : item.state === 'done' ? 'تم الرفع ✓'
+        : item.state === 'error' ? (item.error || 'فشل الرفع — أعد المحاولة')
+        : '';
+      if (stateText) cell.append(make('p', `media-picker-state${item.state === 'error' ? ' error' : ''}`, stateText));
+      list.append(cell);
+    });
+    status.textContent = items.length
+      ? `${items.length} من ${MAX_POST_MEDIA} ملفات — رتّبها بأزرار التقديم والتأخير.`
+      : '';
+  }
+
+  function move(index, delta) {
+    const target = index + delta;
+    if (target < 0 || target >= items.length) return;
+    [items[index], items[target]] = [items[target], items[index]];
+    render();
+  }
+
+  function addFiles(files) {
+    const errors = [];
+    for (const file of files) {
+      if (items.length >= MAX_POST_MEDIA) {
+        errors.push(`يمكنك إرفاق ${MAX_POST_MEDIA} ملفات وسائط كحد أقصى في المنشور الواحد.`);
+        break;
+      }
+      const type = mediaTypeOfFile(file);
+      if (!type) { errors.push('صيغة أحد الملفات غير مدعومة. الصور JPG/PNG/WEBP/GIF والفيديو MP4/WEBM.'); continue; }
+      if (file.size > MAX_MEDIA_BYTES) { errors.push('حجم أحد الملفات يتجاوز الحد الأقصى وهو 25 ميغابايت.'); continue; }
+      mediaItemSeq += 1;
+      items.push({
+        id: mediaItemSeq, file, type,
+        previewUrl: URL.createObjectURL(file),
+        uploaded: null, state: 'ready', error: ''
+      });
+    }
+    render();
+    if (errors.length) onError([...new Set(errors)].join(' '));
+    return items.length;
+  }
+
+  // Bounded-parallel upload (2 at a time). Already-uploaded items are kept,
+  // so retrying after a failure re-uploads only what failed and the text
+  // and selection survive.
+  async function uploadAll(onProgress = () => {}) {
+    const pending = items.filter((item) => !item.uploaded);
+    let done = items.length - pending.length;
+    onProgress(done, items.length);
+    let cursor = 0;
+    const worker = async () => {
+      while (cursor < pending.length) {
+        const item = pending[cursor];
+        cursor += 1;
+        item.state = 'uploading';
+        item.error = '';
+        render();
+        try {
+          item.uploaded = await uploadMediaToCloudinary(item.file, item.type);
+          item.state = 'done';
+        } catch (error) {
+          item.state = 'error';
+          item.error = error.message || 'فشل رفع الملف.';
+          render();
+          throw error;
+        }
+        done += 1;
+        render();
+        onProgress(done, items.length);
+      }
+    };
+    await Promise.all([worker(), worker()]);
+    return items.map((item) => ({
+      type: item.type,
+      url: item.uploaded.mediaUrl,
+      publicId: item.uploaded.mediaPublicId
+    }));
+  }
+
+  function clear() {
+    for (const item of items) URL.revokeObjectURL(item.previewUrl);
+    items.length = 0;
+    render();
+  }
+
+  render();
+  return {
+    element, addFiles, uploadAll, clear,
+    get count() { return items.length; },
+    get firstType() { return items[0]?.type || null; }
+  };
+}
+
+// Canvas image editor: crop (free / square / 16:9 / 4:3), rotate 90°,
+// filter presets and brightness/contrast/saturation sliders. The edited
+// result is saved as a new File that uploads instead of the original.
+// Blob URLs are used for previews (CSP already allows blob: in img-src
+// and media-src; see README).
+function openImageEditor(item, onSave) {
+  const overlay = make('div', 'media-editor-overlay');
+  overlay.setAttribute('role', 'dialog');
+  overlay.setAttribute('aria-modal', 'true');
+  overlay.setAttribute('aria-label', 'محرر الصور');
+  const panel = make('div', 'media-editor');
+  panel.append(make('h3', 'media-editor-title', 'تحرير الصورة قبل الرفع'));
+  const stage = make('div', 'media-editor-stage');
+  const canvas = document.createElement('canvas');
+  canvas.className = 'media-editor-canvas';
+  const cropBox = make('div', 'media-editor-crop');
+  const cropHandle = make('span', 'media-editor-crop-handle');
+  cropBox.append(cropHandle);
+  stage.append(canvas, cropBox);
+  const message = make('p', 'media-editor-message', 'جارٍ تحميل الصورة…');
+  message.setAttribute('aria-live', 'polite');
+
+  const state = {
+    rotation: 0, preset: 'none', brightness: 100, contrast: 100, saturate: 100,
+    ratio: null, crop: { x: 0, y: 0, w: 1, h: 1 }
+  };
+  let source = null; // ImageBitmap or HTMLImageElement
+  let rotated = null; // offscreen canvas with rotation applied
+
+  const controls = make('div', 'media-editor-controls');
+  const row = (labelText) => {
+    const wrap = make('div', 'media-editor-row');
+    if (labelText) wrap.append(make('span', 'media-editor-label', labelText));
+    controls.append(wrap);
+    return wrap;
+  };
+  const mkBtn = (parent, label, handler) => {
+    const button = make('button', 'button button-outline button-small media-editor-button', label);
+    button.type = 'button';
+    button.addEventListener('click', handler);
+    parent.append(button);
+    return button;
+  };
+
+  const ratioRow = row('القص:');
+  for (const [label, ratio] of [['حر', null], ['مربع', 1], ['16:9', 16 / 9], ['4:3', 4 / 3]]) {
+    mkBtn(ratioRow, label, () => {
+      state.ratio = ratio;
+      if (rotated) {
+        state.crop = ratio ? cropRectForRatio(rotated.width, rotated.height, ratio) : { x: 0, y: 0, w: 1, h: 1 };
+      }
+      syncCropBox();
+    });
+  }
+  mkBtn(ratioRow, 'تدوير 90°', () => {
+    state.rotation = (state.rotation + 90) % 360;
+    buildRotated();
+    state.crop = state.ratio && rotated
+      ? cropRectForRatio(rotated.width, rotated.height, state.ratio)
+      : { x: 0, y: 0, w: 1, h: 1 };
+    draw();
+  });
+
+  const presetRow = row('فلتر:');
+  for (const [label, preset] of [['بلا', 'none'], ['أبيض وأسود', 'bw'], ['دافئ', 'warm'], ['بارد', 'cold'], ['عتيق', 'vintage']]) {
+    mkBtn(presetRow, label, () => { state.preset = preset; draw(); });
+  }
+
+  const sliders = {};
+  for (const [key, label] of [['brightness', 'السطوع'], ['contrast', 'التباين'], ['saturate', 'التشبع']]) {
+    const sliderRow = row(`${label}:`);
+    const slider = make('input', 'media-editor-slider');
+    slider.type = 'range';
+    slider.min = '0';
+    slider.max = '200';
+    slider.value = '100';
+    slider.setAttribute('aria-label', label);
+    slider.addEventListener('input', () => { state[key] = Number(slider.value); draw(); });
+    sliders[key] = slider;
+    sliderRow.append(slider);
+  }
+
+  const actions = make('div', 'media-editor-actions');
+  const resetButton = mkBtn(actions, 'إعادة تعيين', () => {
+    Object.assign(state, { rotation: 0, preset: 'none', brightness: 100, contrast: 100, saturate: 100, ratio: null, crop: { x: 0, y: 0, w: 1, h: 1 } });
+    for (const slider of Object.values(sliders)) slider.value = '100';
+    buildRotated();
+    draw();
+  });
+  resetButton.classList.remove('button-outline');
+  const cancelButton = mkBtn(actions, 'إلغاء', close);
+  cancelButton.classList.remove('button-outline');
+  const saveButton = mkBtn(actions, 'حفظ التحرير', save);
+  saveButton.classList.add('button-primary');
+  saveButton.classList.remove('button-outline');
+
+  panel.append(stage, message, controls, actions);
+  overlay.append(panel);
+  document.body.append(overlay);
+
+  function close() {
+    overlay.remove();
+    document.removeEventListener('keydown', onKey);
+  }
+  function onKey(event) { if (event.key === 'Escape') close(); }
+  document.addEventListener('keydown', onKey);
+  overlay.addEventListener('click', (event) => { if (event.target === overlay) close(); });
+
+  function buildRotated() {
+    if (!source) return;
+    const sw = source.width;
+    const sh = source.height;
+    const quarter = state.rotation % 180 !== 0;
+    rotated = document.createElement('canvas');
+    rotated.width = quarter ? sh : sw;
+    rotated.height = quarter ? sw : sh;
+    const ctx = rotated.getContext('2d');
+    ctx.translate(rotated.width / 2, rotated.height / 2);
+    ctx.rotate((state.rotation * Math.PI) / 180);
+    ctx.drawImage(source, -sw / 2, -sh / 2);
+  }
+
+  function draw() {
+    if (!rotated) return;
+    canvas.width = rotated.width;
+    canvas.height = rotated.height;
+    const ctx = canvas.getContext('2d');
+    ctx.filter = buildImageFilter(state);
+    ctx.drawImage(rotated, 0, 0);
+    syncCropBox();
+  }
+
+  function syncCropBox() {
+    const crop = clampCropRect(state.crop);
+    state.crop = crop;
+    cropBox.style.left = `${crop.x * 100}%`;
+    cropBox.style.top = `${crop.y * 100}%`;
+    cropBox.style.width = `${crop.w * 100}%`;
+    cropBox.style.height = `${crop.h * 100}%`;
+  }
+
+  // Drag to move the crop box; drag its corner handle to resize (pointer
+  // events cover mouse and touch; touch-action:none in CSS).
+  let drag = null;
+  const pointerPos = (event) => {
+    const rect = stage.getBoundingClientRect();
+    return {
+      x: Math.min(1, Math.max(0, (event.clientX - rect.left) / rect.width)),
+      y: Math.min(1, Math.max(0, (event.clientY - rect.top) / rect.height))
+    };
+  };
+  cropBox.addEventListener('pointerdown', (event) => {
+    event.preventDefault();
+    cropBox.setPointerCapture(event.pointerId);
+    drag = {
+      mode: event.target === cropHandle ? 'resize' : 'move',
+      start: pointerPos(event),
+      crop: { ...state.crop }
+    };
+  });
+  cropBox.addEventListener('pointermove', (event) => {
+    if (!drag) return;
+    const pos = pointerPos(event);
+    const dx = pos.x - drag.start.x;
+    const dy = pos.y - drag.start.y;
+    if (drag.mode === 'move') {
+      state.crop = clampCropRect({ ...drag.crop, x: drag.crop.x + dx, y: drag.crop.y + dy });
+    } else {
+      let w = drag.crop.w + dx;
+      let h = drag.crop.h + dy;
+      if (state.ratio && rotated) {
+        // Keep the chosen aspect: derive height from width.
+        h = (w * rotated.width) / state.ratio / rotated.height;
+      }
+      state.crop = clampCropRect({ ...drag.crop, w, h });
+    }
+    syncCropBox();
+  });
+  const endDrag = () => { drag = null; };
+  cropBox.addEventListener('pointerup', endDrag);
+  cropBox.addEventListener('pointercancel', endDrag);
+
+  function save() {
+    if (!rotated) return;
+    const crop = clampCropRect(state.crop);
+    const sx = Math.round(crop.x * rotated.width);
+    const sy = Math.round(crop.y * rotated.height);
+    const sw = Math.max(1, Math.round(crop.w * rotated.width));
+    const sh = Math.max(1, Math.round(crop.h * rotated.height));
+    const out = document.createElement('canvas');
+    out.width = sw;
+    out.height = sh;
+    const ctx = out.getContext('2d');
+    ctx.filter = buildImageFilter(state);
+    ctx.drawImage(rotated, sx, sy, sw, sh, 0, 0, sw, sh);
+    const keepType = ['image/png', 'image/webp'].includes(item.file.type) ? item.file.type : 'image/jpeg';
+    const ext = keepType === 'image/png' ? 'png' : keepType === 'image/webp' ? 'webp' : 'jpg';
+    out.toBlob((blob) => {
+      if (!blob) { message.textContent = 'تعذر حفظ التحرير. حاول مجددًا.'; return; }
+      if (blob.size > MAX_MEDIA_BYTES) { message.textContent = 'الصورة المحررة تتجاوز 25 ميغابايت.'; return; }
+      const base = item.file.name.replace(/\.[^.]+$/, '') || 'image';
+      onSave(new File([blob], `${base}-edited.${ext}`, { type: keepType }));
+      close();
+    }, keepType, 0.92);
+  }
+
+  (async () => {
+    try {
+      if (window.createImageBitmap) {
+        source = await createImageBitmap(item.file, { imageOrientation: 'from-image' }).catch(() => createImageBitmap(item.file));
+      } else {
+        source = await new Promise((resolve, reject) => {
+          const image = new Image();
+          image.onload = () => resolve(image);
+          image.onerror = reject;
+          image.src = item.previewUrl;
+        });
+      }
+      buildRotated();
+      draw();
+      message.textContent = 'اسحب إطار القص لتحريكه، واسحب زاويته لتغيير حجمه.';
+    } catch {
+      message.textContent = 'تعذر فتح الصورة في المحرر. يمكنك رفعها كما هي.';
+    }
+  })();
+}
+
+// --- Media grid display + lightbox ---
+function postMediaItems(post) {
+  if (Array.isArray(post.media) && post.media.length) return post.media;
+  if (post.mediaUrl && (post.type === 'image' || post.type === 'video')) {
+    return [{ type: post.type, url: post.mediaUrl, displayUrl: post.mediaDisplayUrl, posterUrl: post.mediaPosterUrl, alt: post.mediaAlt }];
+  }
+  return [];
+}
+
+function openMediaLightbox(images, startIndex) {
+  let index = startIndex;
+  const overlay = make('div', 'media-lightbox');
+  overlay.setAttribute('role', 'dialog');
+  overlay.setAttribute('aria-modal', 'true');
+  overlay.setAttribute('aria-label', 'عارض الصور');
+  const image = document.createElement('img');
+  image.className = 'media-lightbox-image';
+  const caption = make('p', 'media-lightbox-caption', '');
+  const closeButton = make('button', 'media-lightbox-button media-lightbox-close', '×');
+  closeButton.type = 'button';
+  closeButton.setAttribute('aria-label', 'إغلاق العارض');
+  const prevButton = make('button', 'media-lightbox-button', '‹');
+  prevButton.type = 'button';
+  prevButton.setAttribute('aria-label', 'الصورة السابقة');
+  const nextButton = make('button', 'media-lightbox-button', '›');
+  nextButton.type = 'button';
+  nextButton.setAttribute('aria-label', 'الصورة التالية');
+  const sync = () => {
+    image.src = images[index].displayUrl || images[index].url;
+    image.alt = images[index].alt || 'صورة منشورة';
+    caption.textContent = images.length > 1 ? `${index + 1} / ${images.length}` : '';
+    prevButton.hidden = images.length < 2;
+    nextButton.hidden = images.length < 2;
+  };
+  const close = () => { overlay.remove(); document.removeEventListener('keydown', onKey); };
+  const step = (delta) => { index = (index + delta + images.length) % images.length; sync(); };
+  function onKey(event) {
+    if (event.key === 'Escape') close();
+    if (event.key === 'ArrowLeft') step(1);
+    if (event.key === 'ArrowRight') step(-1);
+  }
+  closeButton.addEventListener('click', close);
+  prevButton.addEventListener('click', () => step(-1));
+  nextButton.addEventListener('click', () => step(1));
+  overlay.addEventListener('click', (event) => { if (event.target === overlay) close(); });
+  document.addEventListener('keydown', onKey);
+  overlay.append(closeButton, prevButton, image, nextButton, caption);
+  document.body.append(overlay);
+  sync();
+  closeButton.focus();
+}
+
+function renderMediaGrid(post, { quoted = false } = {}) {
+  const items = postMediaItems(post);
+  if (!items.length) return null;
+  const grid = make('div', `media-grid media-grid--${Math.min(items.length, 4)}${quoted ? ' media-grid--quoted' : ''}`);
+  const images = items.filter((item) => item.type === 'image');
+  for (const item of items) {
+    const cell = make('figure', 'media-grid-item');
+    if (item.type === 'video') {
+      const video = document.createElement('video');
+      video.className = 'post-video media-grid-video';
+      video.src = item.displayUrl || item.url;
+      if (item.posterUrl) video.poster = item.posterUrl;
+      video.width = 1280;
+      video.height = 720;
+      video.controls = true;
+      video.preload = 'metadata';
+      video.playsInline = true;
+      cell.append(video);
+    } else {
+      const button = make('button', 'media-grid-image-button');
+      button.type = 'button';
+      button.setAttribute('aria-label', 'تكبير الصورة');
+      const image = document.createElement('img');
+      image.className = 'post-image media-grid-image';
+      image.src = item.displayUrl || item.url;
+      image.alt = item.alt || post.mediaAlt || 'صورة منشورة';
+      image.width = 1200;
+      image.height = 900;
+      image.loading = 'lazy';
+      image.decoding = 'async';
+      button.append(image);
+      button.addEventListener('click', () => openMediaLightbox(images, images.indexOf(item)));
+      cell.append(button);
+    }
+    grid.append(cell);
+  }
+  return grid;
+}
 
 function addOption(value = '') {
   if (optionsHost.children.length >= MAX_OPTIONS) return;
@@ -106,13 +625,24 @@ function addOption(value = '') {
   document.querySelector('#addOption').disabled = optionsHost.children.length >= MAX_OPTIONS;
 }
 
+const mainMediaPicker = createMediaPicker({
+  showInput: false,
+  onError: (text) => showMessage(text, true)
+});
+document.querySelector('#mediaPickerHost')?.append(mainMediaPicker.element);
+mediaInput.multiple = true;
+mediaInput.accept = MEDIA_ACCEPT;
+mediaInput.addEventListener('change', () => {
+  mainMediaPicker.addFiles([...mediaInput.files]);
+  mediaInput.value = '';
+});
+
 function syncComposer() {
   const type = typeField.value;
   const isMedia = type === 'image' || type === 'video';
   mediaField.hidden = !isMedia;
   pollField.hidden = type !== 'poll';
-  mediaInput.accept = type === 'video' ? 'video/mp4,video/webm' : 'image/jpeg,image/png,image/webp,image/gif';
-  document.querySelector('#mediaLabel').textContent = type === 'video' ? 'اختر فيديو (MP4 أو WEBM)' : 'اختر صورة';
+  document.querySelector('#mediaLabel').textContent = 'اختر حتى 8 صور أو فيديوهات';
   contentField.placeholder = type === 'poll' ? 'اكتب سؤال الاستطلاع...' : (isMedia ? 'أضف وصفًا اختياريًا...' : 'اكتب فكرتك هنا...');
   contentField.required = type === 'text' || type === 'poll';
   if (type === 'poll' && optionsHost.children.length === 0) { addOption(); addOption(); }
@@ -600,9 +1130,10 @@ function toggleQuoteForm(post, card, button) {
   });
   const policySelect = makeReplyPolicySelect('quote-reply-policy');
   const communitySelect = makeCommunitySelect('quote-community-select');
+  const quotePicker = createMediaPicker({ onError: (text) => showToast(text, 'error') });
   const row = make('div', 'quote-form-actions');
   row.append(submit, cancel);
-  formEl.append(textarea, policySelect, communitySelect, row);
+  formEl.append(textarea, quotePicker.element, policySelect, communitySelect, row);
   formEl.addEventListener('submit', async (event) => {
     event.preventDefault();
     const content = textarea.value.trim();
@@ -614,11 +1145,15 @@ function toggleQuoteForm(post, card, button) {
     submit.disabled = true;
     submit.textContent = 'جارٍ النشر...';
     try {
+      const media = quotePicker.count
+        ? await quotePicker.uploadAll((done, total) => { submit.textContent = `جارٍ رفع الوسائط ${done}/${total}…`; })
+        : undefined;
+      submit.textContent = 'جارٍ النشر...';
       const response = await fetch(`/api/posts/${encodeURIComponent(post.id)}/quote`, {
         method: 'POST',
         credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-        body: JSON.stringify({ content, replyPolicy: policySelect.value, communitySlug: communitySelect.value || undefined })
+        body: JSON.stringify({ content, replyPolicy: policySelect.value, communitySlug: communitySelect.value || undefined, media })
       });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.error || 'تعذر نشر الاقتباس.');
@@ -647,23 +1182,8 @@ function renderQuotedPost(quoted) {
     quotedContent.append(renderRichText(quoted.content, quoted));
     box.append(quotedContent);
   }
-  if (quoted.type === 'image' && quoted.mediaUrl) {
-    const image = document.createElement('img');
-    image.className = 'quoted-post-image';
-    image.src = quoted.mediaDisplayUrl || quoted.mediaUrl;
-    image.alt = quoted.mediaAlt || 'صورة منشورة';
-    image.loading = 'lazy';
-    box.append(image);
-  }
-  if (quoted.type === 'video' && quoted.mediaUrl) {
-    const video = document.createElement('video');
-    video.className = 'quoted-post-video';
-    video.src = quoted.mediaDisplayUrl || quoted.mediaUrl;
-    if (quoted.mediaPosterUrl) video.poster = quoted.mediaPosterUrl;
-    video.controls = true;
-    video.preload = 'metadata';
-    box.append(video);
-  }
+  const quotedGrid = renderMediaGrid(quoted, { quoted: true });
+  if (quotedGrid) box.append(quotedGrid);
   if (quoted.type === 'poll' && (quoted.options || []).length) {
     const list = make('ul', 'quoted-poll-options');
     for (const option of quoted.options) {
@@ -690,7 +1210,10 @@ function renderPost(post, { single = false } = {}) {
   }
   card.append(renderAuthor(post));
   const meta = make('div', 'post-meta');
-  const kindLabel = {text:'منشور نصي',image:'صورة',video:'فيديو',poll:'استطلاع رأي'}[post.type] || 'مشاركة';
+  const mediaCount = postMediaItems(post).length;
+  const kindLabel = mediaCount > 1
+    ? `وسائط (${mediaCount})`
+    : ({text:'منشور نصي',image:'صورة',video:'فيديو',poll:'استطلاع رأي'}[post.type] || 'مشاركة');
   const kind = post.isReply ? `رد · ${kindLabel}` : kindLabel;
   const metaStart = make('span', 'post-meta-start');
   metaStart.append(make('span', 'post-kind', kind));
@@ -760,28 +1283,8 @@ function renderPost(post, { single = false } = {}) {
   meta.append(metaEnd);
   card.append(meta);
   if (post.content) card.append(renderPostContent(post, { full: single }));
-  if (post.type === 'image' && post.mediaUrl) {
-    const image = document.createElement('img');
-    image.className = 'post-image';
-    image.src = post.mediaDisplayUrl || post.mediaUrl;
-    image.alt = post.mediaAlt || 'صورة منشورة';
-    image.width = 1200;
-    image.height = 900;
-    image.loading = 'lazy';
-    image.decoding = 'async';
-    card.append(image);
-  }
-  if (post.type === 'video' && post.mediaUrl) {
-    const video = document.createElement('video');
-    video.className = 'post-video';
-    video.src = post.mediaDisplayUrl || post.mediaUrl;
-    if (post.mediaPosterUrl) video.poster = post.mediaPosterUrl;
-    video.width = 1280;
-    video.height = 720;
-    video.controls = true;
-    video.preload = 'metadata';
-    card.append(video);
-  }
+  const mediaGrid = renderMediaGrid(post);
+  if (mediaGrid) card.append(mediaGrid);
   if (post.type === 'poll') renderPoll(card, post);
   const quotedBox = renderQuotedPost(post.quotedPost);
   if (quotedBox) card.append(quotedBox);
@@ -2065,9 +2568,10 @@ function applyPostMeta(post) {
   setMeta('meta[property="og:title"]', 'content', title);
   setMeta('meta[property="og:description"]', 'content', description);
   setMeta('meta[property="og:url"]', 'content', url);
-  if (post.type === 'image' && post.mediaUrl) {
-    setMeta('meta[property="og:image"]', 'content', post.mediaUrl);
-    setMeta('meta[name="twitter:image"]', 'content', post.mediaUrl);
+  const firstImage = postMediaItems(post).find((item) => item.type === 'image');
+  if (firstImage) {
+    setMeta('meta[property="og:image"]', 'content', firstImage.url);
+    setMeta('meta[name="twitter:image"]', 'content', firstImage.url);
   }
   setMeta('meta[name="twitter:title"]', 'content', title);
   setMeta('meta[name="twitter:description"]', 'content', description);
@@ -2123,7 +2627,7 @@ function renderReplyComposer(post) {
   const formEl = make('form', 'reply-form');
   const typeSelect = make('select', 'reply-type');
   typeSelect.setAttribute('aria-label', 'نوع الرد');
-  for (const [value, label] of [['text', 'رد نصي'], ['image', 'صورة'], ['video', 'فيديو']]) {
+  for (const [value, label] of [['text', 'رد نصي'], ['image', 'صور وفيديوهات (حتى 8)']]) {
     const option = make('option', '', label);
     option.value = value;
     typeSelect.append(option);
@@ -2133,10 +2637,10 @@ function renderReplyComposer(post) {
   textarea.maxLength = MAX_CONTENT_LENGTH;
   textarea.placeholder = 'اكتب ردك هنا...';
   textarea.setAttribute('aria-label', 'نص الرد');
-  const fileInput = make('input', 'reply-file');
-  fileInput.type = 'file';
-  fileInput.hidden = true;
-  fileInput.setAttribute('aria-label', 'ملف الرد');
+  const replyPicker = createMediaPicker({
+    onError: (text) => { message.textContent = text; message.className = 'form-message error'; showToast(text, 'error'); }
+  });
+  replyPicker.element.hidden = true;
   const policySelect = makeReplyPolicySelect('reply-reply-policy');
   const message = make('p', 'form-message', '');
   message.setAttribute('role', 'status');
@@ -2144,32 +2648,33 @@ function renderReplyComposer(post) {
   const submit = make('button', 'button button-primary', 'نشر الرد');
   submit.type = 'submit';
   const syncReplyForm = () => {
-    const type = typeSelect.value;
-    const isMedia = type === 'image' || type === 'video';
-    fileInput.hidden = !isMedia;
-    fileInput.accept = type === 'video' ? 'video/mp4,video/webm' : 'image/jpeg,image/png,image/webp,image/gif';
+    const isMedia = typeSelect.value === 'image';
+    replyPicker.element.hidden = !isMedia;
     textarea.placeholder = isMedia ? 'أضف وصفًا اختياريًا لردك...' : 'اكتب ردك هنا...';
   };
   typeSelect.addEventListener('change', syncReplyForm);
   syncReplyForm();
   formEl.addEventListener('submit', async (event) => {
     event.preventDefault();
-    const type = typeSelect.value;
     const content = textarea.value.trim();
-    const file = fileInput.files[0];
     const fail = (text) => { message.textContent = text; message.className = 'form-message error'; showToast(text, 'error'); };
-    if (type === 'text' && !content) return fail('اكتب نص الرد أولًا.');
+    const hasMedia = typeSelect.value === 'image' && replyPicker.count > 0;
+    if (!hasMedia && !content) return fail('اكتب نص الرد أولًا.');
     if (content.length > MAX_CONTENT_LENGTH) return fail('النص أطول من الحد المسموح.');
-    if ((type === 'image' || type === 'video') && !file) return fail('اختر ملفًا قبل نشر الرد.');
-    if (file && file.size > MAX_MEDIA_BYTES) return fail('حجم الملف يتجاوز الحد الأقصى وهو 25 ميغابايت.');
+    if (typeSelect.value === 'image' && !replyPicker.count) return fail('اختر ملفًا واحدًا على الأقل قبل نشر الرد.');
     submit.disabled = true;
     submit.textContent = 'جارٍ نشر الرد...';
     message.textContent = '';
     try {
-      let body = { type, content, replyPolicy: policySelect.value };
-      if (type === 'image' || type === 'video') {
-        const uploaded = await uploadMediaToCloudinary(file, type);
-        body = { ...body, mediaUrl: uploaded.mediaUrl, mediaPublicId: uploaded.mediaPublicId };
+      let body = { type: hasMedia ? replyPicker.firstType : 'text', content, replyPolicy: policySelect.value };
+      if (hasMedia) {
+        const media = await replyPicker.uploadAll((done, total) => {
+          submit.textContent = `جارٍ رفع الوسائط ${done}/${total}…`;
+          message.textContent = `رُفع ${done} من ${total} ملفات…`;
+          message.className = 'form-message';
+        });
+        body = { ...body, media };
+        submit.textContent = 'جارٍ نشر الرد...';
       }
       const response = await fetch(`/api/posts/${encodeURIComponent(post.id)}/replies`, {
         method: 'POST',
@@ -2189,7 +2694,7 @@ function renderReplyComposer(post) {
       submit.textContent = 'نشر الرد';
     }
   });
-  formEl.append(typeSelect, textarea, fileInput, policySelect, submit, message);
+  formEl.append(typeSelect, textarea, replyPicker.element, policySelect, submit, message);
   section.append(formEl);
   return section;
 }
@@ -2350,27 +2855,31 @@ form.addEventListener('submit', async (event) => {
   if (type === 'poll' && (options.length < 2 || options.length > MAX_OPTIONS)) return showMessage('أضف خيارين على الأقل للاستطلاع.', true);
   const replyPolicy = document.querySelector('#replyPolicy')?.value || 'everyone';
   const selectedCommunity = document.querySelector('#communitySelect')?.value || '';
-  const file = mediaInput.files[0];
-  if ((type === 'image' || type === 'video') && !file) return showMessage('اختر ملفًا قبل النشر.', true);
-  if (file && file.size > MAX_MEDIA_BYTES) return showMessage('حجم الملف يتجاوز الحد الأقصى وهو 25 ميغابايت.', true);
+  const isMediaType = type === 'image' || type === 'video';
+  if (isMediaType && !mainMediaPicker.count) return showMessage('اختر ملفًا واحدًا على الأقل قبل النشر.', true);
 
   submitButton.disabled = true; submitButton.textContent = 'جارٍ النشر...'; formMessage.textContent = '';
   try {
     let response;
-    if (type === 'image' || type === 'video') {
-      const uploaded = await uploadMediaToCloudinary(file, type);
+    if (isMediaType) {
+      const media = await mainMediaPicker.uploadAll((done, total) => {
+        submitButton.textContent = `جارٍ رفع الوسائط ${done}/${total}…`;
+        formMessage.textContent = `رُفع ${done} من ${total} ملفات…`;
+        formMessage.className = 'form-message';
+      });
+      submitButton.textContent = 'جارٍ النشر...';
       response = await fetch('/api/posts', {
         method: 'POST',
         credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ type, content, replyPolicy, communitySlug: selectedCommunity || undefined, mediaUrl: uploaded.mediaUrl, mediaPublicId: uploaded.mediaPublicId })
+        body: JSON.stringify({ type: mainMediaPicker.firstType, content, replyPolicy, communitySlug: selectedCommunity || undefined, media })
       });
     } else {
       response = await fetch('/api/posts', {method:'POST', credentials:'same-origin', headers:{'Content-Type':'application/json'}, body:JSON.stringify({type, content, options, replyPolicy, communitySlug: selectedCommunity || undefined})});
     }
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || 'تعذر نشر المشاركة.');
-    form.reset(); optionsHost.replaceChildren(); syncComposer();
+    form.reset(); optionsHost.replaceChildren(); mainMediaPicker.clear(); syncComposer();
     const communitySelectEl = document.querySelector('#communitySelect');
     if (communitySelectEl) communitySelectEl.value = communitySlug || selectedCommunity || '';
     updateCharCount();

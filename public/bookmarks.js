@@ -127,13 +127,41 @@ function renderItem(item) {
       content.append(renderRichText(post.content, post));
       card.append(content);
     }
-    if (post.type === 'image' && post.mediaUrl) {
-      const image = document.createElement('img');
-      image.className = 'bookmark-image';
-      image.src = post.mediaDisplayUrl || post.mediaUrl;
-      image.alt = post.mediaAlt || 'صورة محفوظة';
-      image.loading = 'lazy';
-      card.append(image);
+    const mediaItems = Array.isArray(post.media) && post.media.length
+      ? post.media
+      : (post.mediaUrl && (post.type === 'image' || post.type === 'video')
+        ? [{ type: post.type, url: post.mediaUrl, displayUrl: post.mediaDisplayUrl, posterUrl: post.mediaPosterUrl, alt: post.mediaAlt }]
+        : []);
+    if (mediaItems.length) {
+      const grid = make('div', `media-grid media-grid--${Math.min(mediaItems.length, 4)}`);
+      const images = mediaItems.filter((item) => item.type === 'image');
+      for (const item of mediaItems) {
+        const cell = make('figure', 'media-grid-item');
+        if (item.type === 'video') {
+          const video = document.createElement('video');
+          video.className = 'post-video media-grid-video';
+          video.src = item.displayUrl || item.url;
+          if (item.posterUrl) video.poster = item.posterUrl;
+          video.width = 1280; video.height = 720;
+          video.controls = true; video.preload = 'metadata'; video.playsInline = true;
+          cell.append(video);
+        } else {
+          const button = make('button', 'media-grid-image-button');
+          button.type = 'button';
+          button.setAttribute('aria-label', 'تكبير الصورة');
+          const image = document.createElement('img');
+          image.className = 'post-image media-grid-image bookmark-image';
+          image.src = item.displayUrl || item.url;
+          image.alt = item.alt || post.mediaAlt || 'صورة محفوظة';
+          image.width = 1200; image.height = 900;
+          image.loading = 'lazy'; image.decoding = 'async';
+          button.append(image);
+          button.addEventListener('click', () => openBookmarkLightbox(images, images.indexOf(item)));
+          cell.append(button);
+        }
+        grid.append(cell);
+      }
+      card.append(grid);
     }
     if (post.quotedPost && !post.quotedPost.unavailable && post.quotedPost.content) {
       const quoted = make('p', 'bookmark-quoted', 'اقتباس: ');
@@ -297,3 +325,47 @@ async function init() {
 }
 
 init();
+
+
+function openBookmarkLightbox(images, startIndex) {
+  let index = startIndex;
+  const overlay = make('div', 'media-lightbox');
+  overlay.setAttribute('role', 'dialog');
+  overlay.setAttribute('aria-modal', 'true');
+  overlay.setAttribute('aria-label', 'عارض الصور');
+  const image = document.createElement('img');
+  image.className = 'media-lightbox-image';
+  const caption = make('p', 'media-lightbox-caption', '');
+  const closeButton = make('button', 'media-lightbox-button media-lightbox-close', '×');
+  closeButton.type = 'button';
+  closeButton.setAttribute('aria-label', 'إغلاق العارض');
+  const prevButton = make('button', 'media-lightbox-button', '‹');
+  prevButton.type = 'button';
+  prevButton.setAttribute('aria-label', 'الصورة السابقة');
+  const nextButton = make('button', 'media-lightbox-button', '›');
+  nextButton.type = 'button';
+  nextButton.setAttribute('aria-label', 'الصورة التالية');
+  const sync = () => {
+    image.src = images[index].displayUrl || images[index].url;
+    image.alt = images[index].alt || 'صورة محفوظة';
+    caption.textContent = images.length > 1 ? `${index + 1} / ${images.length}` : '';
+    prevButton.hidden = images.length < 2;
+    nextButton.hidden = images.length < 2;
+  };
+  const close = () => { overlay.remove(); document.removeEventListener('keydown', onKey); };
+  const step = (delta) => { index = (index + delta + images.length) % images.length; sync(); };
+  function onKey(event) {
+    if (event.key === 'Escape') close();
+    if (event.key === 'ArrowLeft') step(1);
+    if (event.key === 'ArrowRight') step(-1);
+  }
+  closeButton.addEventListener('click', close);
+  prevButton.addEventListener('click', () => step(-1));
+  nextButton.addEventListener('click', () => step(1));
+  overlay.addEventListener('click', (event) => { if (event.target === overlay) close(); });
+  document.addEventListener('keydown', onKey);
+  overlay.append(closeButton, prevButton, image, nextButton, caption);
+  document.body.append(overlay);
+  sync();
+  closeButton.focus();
+}

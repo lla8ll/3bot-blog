@@ -163,29 +163,40 @@ async function onLogin(event) {
 
 function mediaPreview(post) {
   const box = make('div', 'admin-media');
-  if (post.type === 'image' && post.mediaUrl) {
-    const image = document.createElement('img');
-    image.src = post.mediaDisplayUrl || post.mediaUrl;
-    image.alt = post.mediaAlt || 'صورة منشورة';
-    image.width = 640;
-    image.height = 480;
-    image.loading = 'lazy';
-    image.addEventListener('error', () => { box.replaceChildren(); box.textContent = TYPE_LABELS.image; });
-    box.append(image);
+  const items = Array.isArray(post.media) && post.media.length
+    ? post.media
+    : (post.mediaUrl && (post.type === 'image' || post.type === 'video')
+      ? [{ type: post.type, url: post.mediaUrl, displayUrl: post.mediaDisplayUrl, posterUrl: post.mediaPosterUrl, alt: post.mediaAlt }]
+      : []);
+  if (!items.length) {
+    box.textContent = TYPE_LABELS[post.type] || 'مشاركة';
     return box;
   }
-  if (post.type === 'video' && post.mediaUrl) {
-    const video = document.createElement('video');
-    video.src = post.mediaDisplayUrl || post.mediaUrl;
-    if (post.mediaPosterUrl) video.poster = post.mediaPosterUrl;
-    video.preload = 'metadata';
-    video.muted = true;
-    video.setAttribute('aria-label', 'مقطع فيديو');
-    video.addEventListener('error', () => { box.replaceChildren(); box.textContent = TYPE_LABELS.video; });
-    box.append(video);
-    return box;
+  const grid = make('div', `media-grid media-grid--${Math.min(items.length, 4)}`);
+  for (const item of items) {
+    const cell = make('figure', 'media-grid-item');
+    if (item.type === 'video') {
+      const video = document.createElement('video');
+      video.src = item.displayUrl || item.url;
+      if (item.posterUrl) video.poster = item.posterUrl;
+      video.preload = 'metadata';
+      video.muted = true;
+      video.controls = true;
+      video.setAttribute('aria-label', 'مقطع فيديو');
+      cell.append(video);
+    } else {
+      const image = document.createElement('img');
+      image.src = item.displayUrl || item.url;
+      image.alt = item.alt || post.mediaAlt || 'صورة منشورة';
+      image.width = 640;
+      image.height = 480;
+      image.loading = 'lazy';
+      cell.append(image);
+    }
+    grid.append(cell);
   }
-  box.textContent = TYPE_LABELS[post.type] || 'مشاركة';
+  box.append(grid);
+  if (items.length > 1) box.append(make('p', 'admin-media-count', `${items.length} ملفات وسائط`));
   return box;
 }
 
