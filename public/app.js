@@ -242,6 +242,111 @@ async function reportPost(post, button) {
   }
 }
 
+const REPLY_POLICY_OPTIONS = [
+  ['everyone', 'الردود: الكل'],
+  ['following', 'الردود: من أتابعهم'],
+  ['followers', 'الردود: متابعوني المعتمدون'],
+  ['none', 'الردود: لا أحد']
+];
+
+function makeReplyPolicySelect(className = 'reply-policy-select') {
+  const select = make('select', className);
+  select.setAttribute('aria-label', 'من يمكنه الرد على هذا المنشور');
+  for (const [value, label] of REPLY_POLICY_OPTIONS) {
+    const option = make('option', '', label);
+    option.value = value;
+    select.append(option);
+  }
+  return select;
+}
+
+async function reportAccount(username, button) {
+  if (!requireLoginForSocial()) return;
+  const reason = window.prompt('سبب بلاغ الحساب (اختياري). سيصل إلى إدارة المدونة لمراجعته:', '');
+  if (reason === null) return;
+  button.disabled = true;
+  try {
+    const response = await fetch(`/api/users/${encodeURIComponent(username)}/report`, {
+      method: 'POST', credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ reason: reason.trim() })
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || 'تعذر إرسال البلاغ.');
+    showToast('وصل بلاغك عن الحساب إلى إدارة المدونة. شكرًا لك.', 'success');
+    button.textContent = 'تم الإبلاغ عن الحساب';
+  } catch (error) {
+    button.disabled = false;
+    showToast(error.message || 'تعذر إرسال البلاغ.', 'error');
+  }
+}
+
+async function toggleMuteUser(username, currentlyMuted, button) {
+  if (!requireLoginForSocial()) return;
+  button.disabled = true;
+  try {
+    const response = await fetch(`/api/users/${encodeURIComponent(username)}/mute`, {
+      method: 'POST', credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ muted: !currentlyMuted })
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || 'تعذر تحديث الكتم.');
+    showToast(data.muted
+      ? 'كتمت هذا الحساب. لن تظهر منشوراته وردوده لك، ولن يُعلم بالكتم.'
+      : 'ألغيت كتم هذا الحساب.', 'success');
+    await loadPosts();
+  } catch (error) {
+    button.disabled = false;
+    showToast(error.message || 'تعذر تحديث الكتم.', 'error');
+  }
+}
+
+async function toggleBlockUser(username, currentlyBlocked, button) {
+  if (!requireLoginForSocial()) return;
+  if (!currentlyBlocked && !window.confirm(
+    'حظر هذا الحساب؟ لن يرى أيٌّ منكما محتوى الآخر أو ملفه، وستُلغى المتابعة بينكما، ولن يستطيع الرد أو الإعجاب أو إعادة النشر أو اقتباس منشوراتك.'
+  )) return;
+  button.disabled = true;
+  try {
+    const response = await fetch(`/api/users/${encodeURIComponent(username)}/block`, {
+      method: 'POST', credentials: 'same-origin',
+      headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+      body: JSON.stringify({ blocked: !currentlyBlocked })
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || 'تعذر تحديث الحظر.');
+    showToast(data.blocked ? 'حظرت هذا الحساب.' : 'ألغيت حظر هذا الحساب.', 'success');
+    await loadPosts();
+  } catch (error) {
+    button.disabled = false;
+    showToast(error.message || 'تعذر تحديث الحظر.', 'error');
+  }
+}
+
+function authorRelationMenu(post) {
+  if (!currentUser || !post.author || String(post.author.id) === String(currentUser.id)) return null;
+  const details = make('details', 'author-menu');
+  const summary = make('summary', 'author-menu-summary', '⋯');
+  summary.setAttribute('aria-label', `خيارات حساب ${post.author.displayName || post.author.username}`);
+  details.append(summary);
+  const menu = make('div', 'author-menu-items');
+  const muteButton = make('button', 'author-menu-item',
+    post.author.isMutedByViewer ? 'إلغاء كتم الحساب' : 'كتم الحساب');
+  muteButton.type = 'button';
+  muteButton.addEventListener('click', () => toggleMuteUser(post.author.username, Boolean(post.author.isMutedByViewer), muteButton));
+  const blockButton = make('button', 'author-menu-item',
+    post.author.isBlockedByViewer ? 'إلغاء حظر الحساب' : 'حظر الحساب');
+  blockButton.type = 'button';
+  blockButton.addEventListener('click', () => toggleBlockUser(post.author.username, Boolean(post.author.isBlockedByViewer), blockButton));
+  const reportButton = make('button', 'author-menu-item', 'بلاغ عن الحساب');
+  reportButton.type = 'button';
+  reportButton.addEventListener('click', () => reportAccount(post.author.username, reportButton));
+  menu.append(muteButton, blockButton, reportButton);
+  details.append(menu);
+  return details;
+}
+
 async function deleteOwnPost(post, button) {
   const warning = Number(post.replyCount || 0) > 0
     ? 'حذف هذا المنشور وكل الردود تحته نهائيًا؟'
@@ -367,6 +472,32 @@ function syncRepostButton(post, button) {
   button.setAttribute('aria-pressed', String(Boolean(post.repostedByViewer)));
 }
 
+function syncBookmarkButton(post, button) {
+  button.textContent = post.bookmarkedByViewer ? '🔖 محفوظ' : '🔖 حفظ';
+  button.classList.toggle('is-active', Boolean(post.bookmarkedByViewer));
+  button.setAttribute('aria-pressed', String(Boolean(post.bookmarkedByViewer)));
+  button.setAttribute('aria-label', post.bookmarkedByViewer ? 'محفوظ — إزالة من المحفوظات' : 'حفظ في المحفوظات');
+}
+
+async function toggleBookmark(post, button) {
+  if (!requireLoginForSocial()) return;
+  button.disabled = true;
+  try {
+    const response = await fetch(`/api/posts/${encodeURIComponent(post.id)}/bookmark`, {
+      method: 'POST', credentials: 'same-origin', headers: { Accept: 'application/json' }
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || 'تعذر تحديث الحفظ.');
+    post.bookmarkedByViewer = Boolean(data.bookmarked);
+    syncBookmarkButton(post, button);
+    showToast(data.bookmarked ? 'حُفظ في محفوظاتك.' : 'أُزيل من محفوظاتك.', 'success');
+  } catch (error) {
+    showToast(error.message || 'تعذر تحديث الحفظ.', 'error');
+  } finally {
+    button.disabled = false;
+  }
+}
+
 function toggleQuoteForm(post, card, button) {
   const existing = card.querySelector('.quote-form');
   if (existing) {
@@ -388,9 +519,10 @@ function toggleQuoteForm(post, card, button) {
     formEl.remove();
     button.setAttribute('aria-expanded', 'false');
   });
+  const policySelect = makeReplyPolicySelect('quote-reply-policy');
   const row = make('div', 'quote-form-actions');
   row.append(submit, cancel);
-  formEl.append(textarea, row);
+  formEl.append(textarea, policySelect, row);
   formEl.addEventListener('submit', async (event) => {
     event.preventDefault();
     const content = textarea.value.trim();
@@ -406,7 +538,7 @@ function toggleQuoteForm(post, card, button) {
         method: 'POST',
         credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
-        body: JSON.stringify({ content })
+        body: JSON.stringify({ content, replyPolicy: policySelect.value })
       });
       const data = await response.json().catch(() => ({}));
       if (!response.ok) throw new Error(data.error || 'تعذر نشر الاقتباس.');
@@ -479,6 +611,9 @@ function renderPost(post, { single = false } = {}) {
   const metaStart = make('span', 'post-meta-start');
   metaStart.append(make('span', 'post-kind', kind));
   if (post.isHidden) metaStart.append(make('span', 'hidden-badge', 'مخفي عن الزوّار'));
+  if (post.replyPolicy && post.replyPolicy !== 'everyone') {
+    metaStart.append(make('span', 'reply-policy-badge', `الردود: ${post.replyPolicyLabel || post.replyPolicy}`));
+  }
   meta.append(metaStart);
   const date = new Date(post.createdAt);
   const metaEnd = make('span', 'post-meta-end');
@@ -505,6 +640,8 @@ function renderPost(post, { single = false } = {}) {
     openLink.href = `/p/${encodeURIComponent(post.id)}`;
     metaEnd.append(openLink);
   }
+  const relationMenu = authorRelationMenu(post);
+  if (relationMenu) metaEnd.append(relationMenu);
   meta.append(metaEnd);
   card.append(meta);
   if (post.content) card.append(renderPostContent(post, { full: single }));
@@ -549,7 +686,11 @@ function renderPost(post, { single = false } = {}) {
   likeButton.type = 'button';
   syncLikeButton(post, likeButton);
   likeButton.addEventListener('click', () => toggleLike(post, likeButton));
-  actions.append(replyLink, countLink, likeButton);
+  const bookmarkButton = make('button', 'social-button bookmark-button');
+  bookmarkButton.type = 'button';
+  syncBookmarkButton(post, bookmarkButton);
+  bookmarkButton.addEventListener('click', () => toggleBookmark(post, bookmarkButton));
+  actions.append(replyLink, countLink, likeButton, bookmarkButton);
   if (!post.isReply) {
     const authorProtected = Boolean(post.author?.isProtected);
     const repostButton = make('button', 'social-button repost-button');
@@ -576,7 +717,7 @@ function renderPost(post, { single = false } = {}) {
   if (!single) {
     card.classList.add('is-clickable');
     card.addEventListener('click', (event) => {
-      if (event.target.closest('a, button, video, input, select, textarea, label')) return;
+      if (event.target.closest('a, button, video, input, select, textarea, label, summary, details')) return;
       location.href = `/p/${encodeURIComponent(post.id)}`;
     });
   }
@@ -716,6 +857,14 @@ function renderProfileSocial(data) {
     following.addEventListener('click', () => toggleFollowList('following', following));
     host.append(followers, following);
   }
+  if (data.isBlocked) {
+    host.append(make('p', 'protected-note', 'أنت حاظر هذا الحساب، فلا يظهر محتواه ولا ملفه التفصيلي لك، ولا يظهر محتواك له.'));
+    const unblockButton = make('button', 'button button-small button-outline', 'إلغاء الحظر');
+    unblockButton.type = 'button';
+    unblockButton.addEventListener('click', () => toggleBlockUser(profileUser.username, true, unblockButton));
+    host.append(unblockButton);
+    return;
+  }
   if (!isProfileOwner) {
     const labels = {
       following: 'تتابع ✓ · إلغاء المتابعة',
@@ -726,6 +875,22 @@ function renderProfileSocial(data) {
     followButton.type = 'button';
     followButton.addEventListener('click', () => toggleFollow(followButton));
     host.append(followButton);
+    if (currentUser) {
+      const muteButton = make('button', 'button button-small button-outline',
+        data.isMuted ? 'إلغاء الكتم' : 'كتم');
+      muteButton.type = 'button';
+      muteButton.addEventListener('click', () => toggleMuteUser(profileUser.username, Boolean(data.isMuted), muteButton));
+      const blockButton = make('button', 'button button-small button-outline', 'حظر');
+      blockButton.type = 'button';
+      blockButton.addEventListener('click', () => toggleBlockUser(profileUser.username, false, blockButton));
+      const reportButton = make('button', 'button button-small button-outline', 'بلاغ عن الحساب');
+      reportButton.type = 'button';
+      reportButton.addEventListener('click', () => reportAccount(profileUser.username, reportButton));
+      host.append(muteButton, blockButton, reportButton);
+      if (data.isMuted) {
+        host.append(make('p', 'protected-note', 'هذا الحساب مكتوم لديك: لا تظهر منشوراته في الرئيسية وصفحة المنشور والردود، وتراها هنا فقط لأنك زرت صفحته.'));
+      }
+    }
   }
   if (!data.canViewContent) {
     host.append(make('p', 'protected-note',
@@ -793,15 +958,17 @@ function applyProfileHeader(data) {
     : '';
   const intro = document.querySelector('#heroIntro');
   if (intro) {
-    intro.textContent = data.canViewContent
-      ? `@${profileUser.username} · ${data.postCount} منشور${joinedText}`
-      : `@${profileUser.username} · حساب محمي`;
+    intro.textContent = data.isBlocked
+      ? `@${profileUser.username} · حساب محظور لديك`
+      : data.canViewContent
+        ? `@${profileUser.username} · ${data.postCount} منشور${joinedText}`
+        : `@${profileUser.username} · حساب محمي`;
   }
   renderProfileSocial(data);
   const features = document.querySelector('#features');
   if (features) features.hidden = true;
   const feedEyebrow = document.querySelector('#feedEyebrow');
-  if (feedEyebrow) feedEyebrow.textContent = data.canViewContent ? 'المنشورات وإعادة النشر' : 'حساب محمي';
+  if (feedEyebrow) feedEyebrow.textContent = data.isBlocked ? 'حساب محظور' : (data.canViewContent ? 'المنشورات وإعادة النشر' : 'حساب محمي');
   const feedTitle = document.querySelector('#feedTitle');
   if (feedTitle) feedTitle.textContent = isProfileOwner ? 'منشوراتك' : `منشورات ${profileUser.displayName}`;
   const composerTitle = document.querySelector('#composerTitle');
@@ -899,6 +1066,11 @@ function renderReplyComposer(post) {
     section.append(make('p', 'reply-login-prompt', 'هذا المنشور مخفي، فلا يمكن الرد عليه.'));
     return section;
   }
+  if (!post.canViewerReply) {
+    section.append(make('p', 'reply-login-prompt',
+      `صاحب المنشور حدّد الردود لـ«${post.replyPolicyLabel || 'لا أحد'}» فقط، فلا يمكنك الرد على هذا المنشور.`));
+    return section;
+  }
   const formEl = make('form', 'reply-form');
   const typeSelect = make('select', 'reply-type');
   typeSelect.setAttribute('aria-label', 'نوع الرد');
@@ -916,6 +1088,7 @@ function renderReplyComposer(post) {
   fileInput.type = 'file';
   fileInput.hidden = true;
   fileInput.setAttribute('aria-label', 'ملف الرد');
+  const policySelect = makeReplyPolicySelect('reply-reply-policy');
   const message = make('p', 'form-message', '');
   message.setAttribute('role', 'status');
   message.setAttribute('aria-live', 'polite');
@@ -944,7 +1117,7 @@ function renderReplyComposer(post) {
     submit.textContent = 'جارٍ نشر الرد...';
     message.textContent = '';
     try {
-      let body = { type, content };
+      let body = { type, content, replyPolicy: policySelect.value };
       if (type === 'image' || type === 'video') {
         const uploaded = await uploadMediaToCloudinary(file, type);
         body = { ...body, mediaUrl: uploaded.mediaUrl, mediaPublicId: uploaded.mediaPublicId };
@@ -967,7 +1140,7 @@ function renderReplyComposer(post) {
       submit.textContent = 'نشر الرد';
     }
   });
-  formEl.append(typeSelect, textarea, fileInput, submit, message);
+  formEl.append(typeSelect, textarea, fileInput, policySelect, submit, message);
   section.append(formEl);
   return section;
 }
@@ -1080,8 +1253,10 @@ async function loadPosts() {
     feed.replaceChildren();
     if (!data.posts.length) {
       if (profileUsername) {
-        const emptyText = data.canViewContent === false
-          ? '🔒 هذا حساب محمي، فلا تظهر منشوراته إلا للمتابعين المعتمدين.'
+        const emptyText = data.isBlocked
+          ? 'حظرت هذا الحساب، فلا تظهر منشوراته لك. يمكنك إلغاء الحظر من الأعلى.'
+          : data.canViewContent === false
+            ? '🔒 هذا حساب محمي، فلا تظهر منشوراته إلا للمتابعين المعتمدين.'
           : isProfileOwner
             ? 'لا توجد منشورات في صفحتك بعد. اكتب أول منشور لك.'
             : 'لا توجد منشورات في هذه الصفحة بعد.';
@@ -1117,6 +1292,7 @@ form.addEventListener('submit', async (event) => {
   if (content.length > MAX_CONTENT_LENGTH) return showMessage('النص أطول من الحد المسموح. اختصر المنشور ثم حاول مجددًا.', true);
   const options = [...optionsHost.querySelectorAll('input')].map((input) => input.value.trim()).filter(Boolean);
   if (type === 'poll' && (options.length < 2 || options.length > MAX_OPTIONS)) return showMessage('أضف خيارين على الأقل للاستطلاع.', true);
+  const replyPolicy = document.querySelector('#replyPolicy')?.value || 'everyone';
   const file = mediaInput.files[0];
   if ((type === 'image' || type === 'video') && !file) return showMessage('اختر ملفًا قبل النشر.', true);
   if (file && file.size > MAX_MEDIA_BYTES) return showMessage('حجم الملف يتجاوز الحد الأقصى وهو 25 ميغابايت.', true);
@@ -1130,10 +1306,10 @@ form.addEventListener('submit', async (event) => {
         method: 'POST',
         credentials: 'same-origin',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ type, content, mediaUrl: uploaded.mediaUrl, mediaPublicId: uploaded.mediaPublicId })
+        body: JSON.stringify({ type, content, replyPolicy, mediaUrl: uploaded.mediaUrl, mediaPublicId: uploaded.mediaPublicId })
       });
     } else {
-      response = await fetch('/api/posts', {method:'POST', credentials:'same-origin', headers:{'Content-Type':'application/json'}, body:JSON.stringify({type, content, options})});
+      response = await fetch('/api/posts', {method:'POST', credentials:'same-origin', headers:{'Content-Type':'application/json'}, body:JSON.stringify({type, content, options, replyPolicy})});
     }
     const result = await response.json();
     if (!response.ok) throw new Error(result.error || 'تعذر نشر المشاركة.');
@@ -1171,6 +1347,8 @@ function renderAccountActions() {
   if (currentUser) {
     const mine = make('a', 'button button-small button-outline', 'صفحتي');
     mine.href = `/u/${encodeURIComponent(currentUser.username)}`;
+    const bookmarks = make('a', 'button button-small button-outline', 'المحفوظات');
+    bookmarks.href = '/bookmarks';
     const settings = make('a', 'button button-small button-outline', 'تعديل صفحتي');
     settings.href = '/settings';
     const logout = make('button', 'button button-small button-outline', 'تسجيل الخروج');
@@ -1183,7 +1361,7 @@ function renderAccountActions() {
         location.href = '/';
       }
     });
-    host.append(mine, settings, logout);
+    host.append(mine, bookmarks, settings, logout);
     return;
   }
   if (isAdmin) {

@@ -1374,3 +1374,50 @@ footer a { color: inherit; text-decoration: underline; }
 }
 .follow-request-row a { color: inherit; font-weight: 700; text-decoration: none; margin-inline-end: auto; }
 .follow-request-row a:hover { color: var(--accent); }
+
+/* Mute/block, reply control, bookmarks */
+.reply-policy-badge {
+  border: 1px solid var(--line); border-radius: 999px; padding: 1px 9px;
+  font-size: 0.78rem; color: var(--muted); margin-inline-start: 8px; white-space: nowrap;
+}
+.author-menu { position: relative; display: inline-block; }
+.author-menu-summary {
+  list-style: none; cursor: pointer; border: 1px solid var(--line); border-radius: 999px;
+  width: 30px; height: 30px; display: inline-flex; align-items: center; justify-content: center;
+  color: var(--muted); font-weight: 700;
+}
+.author-menu-summary::-webkit-details-marker { display: none; }
+.author-menu-items {
+  position: absolute; inset-inline-end: 0; top: calc(100% + 6px); z-index: 20;
+  display: flex; flex-direction: column; min-width: 190px; padding: 6px;
+  background: var(--surface-2, var(--surface)); border: 1px solid var(--line); border-radius: 12px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.28);
+}
+.author-menu-item {
+  border: none; background: transparent; color: inherit; font-family: inherit;
+  text-align: start; padding: 9px 10px; border-radius: 8px; cursor: pointer;
+}
+.author-menu-item:hover:not(:disabled) { background: var(--surface); color: var(--accent); }
+.reply-policy-select, .quote-reply-policy, .reply-reply-policy { font-family: inherit; }
+.bookmark-toolbar {
+  display: flex; align-items: end; gap: 10px; flex-wrap: wrap; margin: 18px 0 6px;
+}
+.bookmark-toolbar .field-label { margin: 0; }
+.bookmark-new-folder { margin: 12px 0 4px; }
+.bookmark-new-folder-row { display: flex; gap: 10px; align-items: center; }
+.bookmark-new-folder-row .auth-input { flex: 1; }
+.bookmarks-list { display: flex; flex-direction: column; gap: 12px; margin-top: 16px; }
+.bookmark-item {
+  border: 1px solid var(--line); border-radius: 14px; padding: 14px 16px; background: var(--surface-2);
+}
+.bookmark-author { margin: 0 0 6px; font-weight: 700; }
+.bookmark-content { margin: 0 0 8px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.bookmark-quoted { margin: 0 0 8px; color: var(--muted); white-space: pre-wrap; }
+.bookmark-image { max-width: 100%; border-radius: 12px; margin-bottom: 8px; }
+.bookmark-unavailable { margin: 0 0 8px; color: var(--muted); }
+.bookmark-open { color: var(--accent); font-weight: 700; text-decoration: none; }
+.bookmark-actions {
+  display: flex; gap: 10px; flex-wrap: wrap; align-items: center;
+  margin-top: 12px; padding-top: 10px; border-top: 1px solid var(--line);
+}
+.bookmark-move { font-family: inherit; }
