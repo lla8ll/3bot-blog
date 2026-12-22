@@ -218,6 +218,11 @@ async function init() {
     }
     currentUser = data.user;
     document.querySelector('#myPageLink').href = `/u/${encodeURIComponent(currentUser.username)}`;
+    const badge = document.querySelector('#notificationBadge');
+    if (badge && Number(data.unreadNotificationCount || 0) > 0) {
+      badge.textContent = Number(data.unreadNotificationCount) > 99 ? '99+' : String(data.unreadNotificationCount);
+      badge.hidden = false;
+    }
     intro.textContent = `هذه صفحة @${currentUser.username}. عدّل صورتك ونبذتك واسمك الظاهر، وستظهر على صفحتك ومنشوراتك.`;
     displayNameInput.value = currentUser.displayName || '';
     bioInput.value = currentUser.bio || '';

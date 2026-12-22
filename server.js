@@ -26,7 +26,8 @@ const USERNAME_PATTERN = /^[a-z0-9_]{3,30}$/;
 const RESERVED_USERNAMES = new Set([
   'admin', 'administrator', 'api', 'auth', 'login', 'register', 'logout',
   'u', 'user', 'users', 'profile', 'account', 'settings', '3bot', 'blog',
-  'support', 'help', 'about', 'privacy', 'terms', 'health', 'root', 'system', 'bookmarks'
+  'support', 'help', 'about', 'privacy', 'terms', 'health', 'root', 'system', 'bookmarks',
+  'search', 'tag', 'tags', 'trending', 'explore', 'notifications', 'messages'
 ]);
 export const MAX_CONTENT_LENGTH = 1000000;
 // 1M UTF-16 code units of Arabic/emoji text are ~2MB of UTF-8 (more when
@@ -126,6 +127,8 @@ export function buildRobotsTxt(origin = SITE_ORIGIN) {
     'Disallow: /api/',
     'Disallow: /settings',
     'Disallow: /bookmarks',
+    'Disallow: /notifications',
+    'Disallow: /search',
     '',
     `Sitemap: ${origin}/sitemap.xml`,
     ''
@@ -233,6 +236,154 @@ export function validateBookmarkFolderName(value) {
   const name = String(value ?? '').trim().replace(/\s+/g, ' ');
   if (!name || [...name].length > 60) return null;
   return name;
+}
+
+// --- Hashtags / mentions / search / notifications (pure, unit-tested) ---
+
+export const MAX_HASHTAGS_PER_POST = 10;
+export const MAX_HASHTAG_LENGTH = 50;
+export const MAX_MENTIONS_PER_POST = 10;
+export const TRENDING_WINDOW_DAYS = 7;
+
+// Hashtag normalization: Latin case folds, Arabic diacritics (harakat),
+// tatweel and Latin combining accents are stripped, and alef variants
+// unify to plain alef, so #الإسلام and #الاسلام are the same tag.
+// A tag must contain at least one letter; digits/underscore alone
+// (#123, #___) are not tags.
+const HASHTAG_BODY_PATTERN = /^[a-z0-9_\u0621-\u064a\u0660-\u0669\u066e-\u06d3]+$/;
+const HASHTAG_LETTER_PATTERN = /[a-z\u0621-\u064a\u066e-\u06d3]/;
+
+export function normalizeHashtag(value) {
+  const raw = String(value ?? '').trim().replace(/^#+/, '');
+  const normalized = raw
+    .normalize('NFKD')
+    .replace(/[\u0300-\u036f\u064b-\u065f\u0670\u0640]/g, '')
+    .replace(/[\u0622\u0623\u0625\u0671]/g, '\u0627')
+    .toLowerCase()
+    .replace(/^_+|_+$/g, '');
+  if (!normalized || [...normalized].length > MAX_HASHTAG_LENGTH) return null;
+  if (!HASHTAG_BODY_PATTERN.test(normalized)) return null;
+  if (!HASHTAG_LETTER_PATTERN.test(normalized)) return null;
+  return normalized;
+}
+
+const HASHTAG_TOKEN_PATTERN = /#([A-Za-z0-9_\u0621-\u064a\u0660-\u0669\u066e-\u06d3\u064b-\u065f\u0670\u0640]+)/g;
+const MENTION_TOKEN_PATTERN = /@([A-Za-z0-9_]+)/g;
+
+// A # or @ glued to a word character, another #/@, or & (HTML entity /
+// URL fragment) is not a tag/mention: "a#b", "##x", "mail@host" stay plain.
+function isTokenBoundary(text, index) {
+  if (index === 0) return true;
+  const before = text[index - 1];
+  if (/[\p{L}\p{N}_#@&]/u.test(before)) return false;
+  // URL fragment (example.com/#frag) is not a hashtag/mention.
+  if (before === '/' && index >= 2 && /[\p{L}\p{N}.]/u.test(text[index - 2])) return false;
+  return true;
+}
+
+// Normalized, de-duplicated hashtags in first-appearance order, capped
+// at MAX_HASHTAGS_PER_POST so one post cannot flood tag pages/trending.
+export function extractHashtags(content, limit = MAX_HASHTAGS_PER_POST) {
+  const text = String(content ?? '');
+  const tags = [];
+  const seen = new Set();
+  for (const match of text.matchAll(HASHTAG_TOKEN_PATTERN)) {
+    if (tags.length >= limit) break;
+    if (!isTokenBoundary(text, match.index)) continue;
+    const tag = normalizeHashtag(match[1]);
+    if (!tag || seen.has(tag)) continue;
+    seen.add(tag);
+    tags.push(tag);
+  }
+  return tags;
+}
+
+// Mentioned usernames (lowercase, de-duplicated, capped). A mention
+// longer than the 30-char username limit is not truncated into a
+// different user; it simply does not count.
+export function extractMentions(content, limit = MAX_MENTIONS_PER_POST) {
+  const text = String(content ?? '');
+  const usernames = [];
+  const seen = new Set();
+  for (const match of text.matchAll(MENTION_TOKEN_PATTERN)) {
+    if (usernames.length >= limit) break;
+    if (!isTokenBoundary(text, match.index)) continue;
+    const username = match[1].toLowerCase();
+    if (!USERNAME_PATTERN.test(username) || seen.has(username)) continue;
+    seen.add(username);
+    usernames.push(username);
+  }
+  return usernames;
+}
+
+export const NOTIFICATION_TYPES = [
+  'like', 'reply', 'repost', 'quote', 'follow', 'follow_request',
+  'follow_approved', 'mention', 'direct_message'
+];
+
+// Who gets notified: never oneself, never someone who muted or blocked
+// the actor (either block direction), never a banned recipient/actor.
+// A null actor is the blog itself (admin post/reply/mention).
+export function shouldNotify({
+  recipientId, actorId = null,
+  recipientMutedActor = false, blockedEither = false,
+  recipientBanned = false, actorBanned = false
+} = {}) {
+  if (!recipientId || recipientBanned || actorBanned) return false;
+  if (actorId != null && String(recipientId) === String(actorId)) return false;
+  if (actorId != null && (recipientMutedActor || blockedEither)) return false;
+  return true;
+}
+
+export function notificationTargetPath(notification) {
+  if (!notification) return '/notifications';
+  const { type, postId, actorUsername } = notification;
+  if (['like', 'reply', 'repost', 'quote', 'mention'].includes(type) && /^\d{1,20}$/.test(String(postId || ''))) {
+    return `/p/${postId}`;
+  }
+  if (type === 'follow_request') return '/settings';
+  if (['follow', 'follow_approved'].includes(type) && actorUsername) {
+    return `/u/${encodeURIComponent(actorUsername)}`;
+  }
+  if (type === 'direct_message') return '/messages';
+  return '/notifications';
+}
+
+export function notificationText(type, actorName) {
+  const name = actorName || 'مدونة 3bot';
+  return {
+    like: `أعجب ${name} بمنشورك`,
+    reply: `ردّ ${name} على منشورك`,
+    repost: `أعاد ${name} نشر منشورك`,
+    quote: `اقتبس ${name} منشورك`,
+    follow: `بدأ ${name} متابعتك`,
+    follow_request: `طلب ${name} متابعتك`,
+    follow_approved: `وافق ${name} على طلب متابعتك`,
+    mention: `ذكرك ${name} في منشور`,
+    direct_message: `أرسل لك ${name} رسالة خاصة`
+  }[type] || `لديك إشعار جديد من ${name}`;
+}
+
+// Escape LIKE wildcards so a search for "100%" or "a_b" stays literal.
+export function escapeLikePattern(value) {
+  return String(value ?? '').replace(/[%_\\]/g, '\\$&');
+}
+
+export const MAX_SEARCH_QUERY_LENGTH = 100;
+
+// A query starting with # is a hashtag search (normalized, one tag);
+// anything else is free text over post content and user name/username.
+// Returns null for empty/overlong/invalid queries.
+export function parseSearchQuery(value) {
+  const query = String(value ?? '').trim().replace(/\s+/g, ' ');
+  if (!query || [...query].length > MAX_SEARCH_QUERY_LENGTH) return null;
+  if (query.startsWith('#')) {
+    const tag = normalizeHashtag(query.slice(1).split(' ')[0]);
+    if (!tag) return null;
+    return { kind: 'hashtag', query, tag };
+  }
+  if ([...query].length < 2) return null;
+  return { kind: 'text', query, tag: null };
 }
 
 // Repost/quote decision: a protected author's post can never be reposted
@@ -809,6 +960,41 @@ async function initializeSchema(db) {
     CONSTRAINT fk_post_bookmarks_post FOREIGN KEY (post_id) REFERENCES posts(id) ON DELETE CASCADE,
     CONSTRAINT fk_post_bookmarks_folder FOREIGN KEY (folder_id) REFERENCES bookmark_folders(id) ON DELETE SET NULL
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
+  // Hashtags/search/notifications. Additive only; tags are extracted at
+  // creation time (no retroactive backfill of older posts) and
+  // notifications only ever record actions after this batch. Foreign
+  // keys cascade, so deleting a post or an account cleans its tag links
+  // and notifications. actor_id is nullable for blog (admin) actions.
+  await db.query(`CREATE TABLE IF NOT EXISTS hashtags (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    tag VARCHAR(50) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE KEY uq_hashtags_tag (tag)
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
+  await db.query(`CREATE TABLE IF NOT EXISTS post_hashtags (
+    post_id BIGINT UNSIGNED NOT NULL,
+    hashtag_id BIGINT UNSIGNED NOT NULL,
+    PRIMARY KEY (post_id, hashtag_id),
+    INDEX idx_post_hashtags_tag_post (hashtag_id, post_id),
+    CONSTRAINT fk_post_hashtags_post FOREIGN KEY (post_id) REFERENCES posts(id) ON DELETE CASCADE,
+    CONSTRAINT fk_post_hashtags_tag FOREIGN KEY (hashtag_id) REFERENCES hashtags(id) ON DELETE CASCADE
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
+  await db.query(`CREATE TABLE IF NOT EXISTS notifications (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    recipient_id BIGINT UNSIGNED NOT NULL,
+    actor_id BIGINT UNSIGNED NULL,
+    type ENUM('like','reply','repost','quote','follow','follow_request','follow_approved','mention','direct_message') NOT NULL,
+    post_id BIGINT UNSIGNED NULL,
+    read_at TIMESTAMP NULL DEFAULT NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    INDEX idx_notifications_recipient_created (recipient_id, created_at, id),
+    INDEX idx_notifications_recipient_unread (recipient_id, read_at),
+    INDEX idx_notifications_actor (actor_id),
+    INDEX idx_notifications_post (post_id),
+    CONSTRAINT fk_notifications_recipient FOREIGN KEY (recipient_id) REFERENCES users(id) ON DELETE CASCADE,
+    CONSTRAINT fk_notifications_actor FOREIGN KEY (actor_id) REFERENCES users(id) ON DELETE CASCADE,
+    CONSTRAINT fk_notifications_post FOREIGN KEY (post_id) REFERENCES posts(id) ON DELETE CASCADE
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
   await ensureReplyPolicyColumn(db);
   await ensureMediaPublicIdColumn(db);
   await ensureIsHiddenColumn(db);
@@ -1379,6 +1565,7 @@ export function buildAccountExport({ user, posts = [], votes = [], social = {}, 
     mediaUrl: post.mediaUrl ?? post.media_url ?? null,
     isHidden: Boolean(Number(post.isHidden ?? post.is_hidden ?? 0)),
     replyPolicy: validateReplyPolicy(post.replyPolicy ?? post.reply_policy) || 'everyone',
+    hashtags: Array.isArray(post.hashtags) ? post.hashtags : [],
     createdAt: isoOrNull(post.createdAt ?? post.created_at),
     options: (post.options || []).map((option) => ({
       id: String(option.id),
@@ -1438,6 +1625,14 @@ export function buildAccountExport({ user, posts = [], votes = [], social = {}, 
     bookmarks: (social.bookmarks || []).map((row) => ({
       postId: String(row.postId ?? row.post_id),
       folderId: (row.folderId ?? row.folder_id) != null ? String(row.folderId ?? row.folder_id) : null,
+      createdAt: isoOrNull(row.createdAt ?? row.created_at)
+    })),
+    notifications: (social.notifications || []).map((row) => ({
+      id: String(row.id),
+      type: row.type,
+      actorUsername: row.actorUsername ?? row.actor_username ?? null,
+      postId: (row.postId ?? row.post_id) != null ? String(row.postId ?? row.post_id) : null,
+      readAt: isoOrNull(row.readAt ?? row.read_at),
       createdAt: isoOrNull(row.createdAt ?? row.created_at)
     }))
   };
@@ -1691,6 +1886,171 @@ async function approvedFollowerOf(viewerId, authorId) {
     [String(viewerId), String(authorId)]
   );
   return rows.length > 0;
+}
+
+// Insert one notification, enforcing shouldNotify in SQL so a mute,
+// block, ban, or self-action that lands concurrently still wins.
+// Returns true when a row was created. Callers that must also guarantee
+// the recipient can view the target post (reply/quote/mention of
+// protected content) check visibility before calling.
+async function insertNotification(executor, { recipientId, actorId = null, type, postId = null }) {
+  if (!recipientId || !NOTIFICATION_TYPES.includes(type)) return false;
+  if (actorId != null && String(recipientId) === String(actorId)) return false;
+  if (actorId == null) {
+    const [result] = await executor.execute(
+      `INSERT INTO notifications (recipient_id, actor_id, type, post_id)
+       SELECT id, NULL, ?, ? FROM users WHERE id = ? AND is_banned = 0`,
+      [type, postId, String(recipientId)]
+    );
+    return result.affectedRows === 1;
+  }
+  const [result] = await executor.execute(
+    `INSERT INTO notifications (recipient_id, actor_id, type, post_id)
+     SELECT r.id, a.id, ?, ?
+     FROM users r JOIN users a ON a.id = ?
+     WHERE r.id = ? AND r.is_banned = 0 AND a.is_banned = 0 AND r.id <> a.id
+       AND NOT EXISTS (SELECT 1 FROM user_mutes m WHERE m.muter_id = r.id AND m.muted_id = a.id)
+       AND NOT EXISTS (SELECT 1 FROM user_blocks b
+         WHERE (b.blocker_id = r.id AND b.blocked_id = a.id)
+            OR (b.blocker_id = a.id AND b.blocked_id = r.id))`,
+    [type, postId, String(actorId), String(recipientId)]
+  );
+  return result.affectedRows === 1;
+}
+
+// Read-time visibility for notifications (aliases: n, actor a, post p,
+// post author pu). A notification disappears while its actor is banned,
+// muted, or blocked by the recipient, or while its post (or any ancestor
+// of a reply) is hidden, banned-authored, or protected from the
+// recipient — so later protection/hiding never leaks through the list
+// or the unread badge. Unhiding/unmuting restores it.
+function notificationVisibleSql(recipientId) {
+  const ancestorFilter = ancestorVisibleSql({ userId: recipientId, isAdmin: false }, {
+    sql: `SELECT sp.id, sp.parent_post_id, 1 FROM posts sp
+          JOIN notifications sn ON sn.post_id = sp.id
+          WHERE sn.recipient_id = ? AND sp.parent_post_id IS NOT NULL`,
+    params: [String(recipientId)]
+  });
+  const sql = `(
+      (a.id IS NULL OR COALESCE(a.is_banned, 0) = 0)
+      AND NOT EXISTS (SELECT 1 FROM user_mutes nm WHERE nm.muter_id = ? AND nm.muted_id = a.id)
+      AND NOT EXISTS (SELECT 1 FROM user_blocks nb
+        WHERE (nb.blocker_id = ? AND nb.blocked_id = a.id)
+           OR (nb.blocker_id = a.id AND nb.blocked_id = ?))
+      AND (n.post_id IS NULL OR (
+        p.id IS NOT NULL AND p.is_hidden = 0
+        AND (p.author_id IS NULL OR COALESCE(pu.is_banned, 0) = 0 OR p.author_id = ?)
+        AND (p.author_id IS NULL OR COALESCE(pu.is_protected, 0) = 0 OR p.author_id = ?
+             OR EXISTS (SELECT 1 FROM follows nf
+               WHERE nf.follower_id = ? AND nf.following_id = p.author_id AND nf.status = 'approved'))
+        AND NOT EXISTS (SELECT 1 FROM user_mutes npm WHERE npm.muter_id = ? AND npm.muted_id = p.author_id)
+        AND NOT EXISTS (SELECT 1 FROM user_blocks npb
+          WHERE (npb.blocker_id = ? AND npb.blocked_id = p.author_id)
+             OR (npb.blocker_id = p.author_id AND npb.blocked_id = ?))
+        ${ancestorFilter ? `AND ${ancestorFilter.condition}` : ''}
+      ))
+    )`;
+  const params = [
+    recipientId, recipientId, recipientId,
+    recipientId, recipientId, recipientId,
+    recipientId, recipientId, recipientId,
+    ...(ancestorFilter ? ancestorFilter.params : [])
+  ];
+  return { cte: ancestorFilter?.cte || null, cteParams: ancestorFilter?.cteParams || [], sql, params };
+}
+
+async function unreadNotificationCountFor(recipientId) {
+  const visible = notificationVisibleSql(String(recipientId));
+  const [[row]] = await pool.query(
+    `${visible.cte ? `${visible.cte} ` : ''}SELECT COUNT(*) AS count
+     FROM notifications n
+     LEFT JOIN users a ON a.id = n.actor_id
+     LEFT JOIN posts p ON p.id = n.post_id
+     LEFT JOIN users pu ON pu.id = p.author_id
+     WHERE n.recipient_id = ? AND n.read_at IS NULL AND ${visible.sql}`,
+    [...visible.cteParams, String(recipientId), ...visible.params]
+  );
+  return Number(row?.count || 0);
+}
+
+// Notifications are secondary to the action that caused them: a failure
+// after that action committed is logged (code only) and never turns a
+// successful post/follow into an error response.
+async function notifyBestEffort(entry) {
+  try {
+    return await insertNotification(pool, entry);
+  } catch (error) {
+    console.error('Notification insert failed:', error?.code || 'unknown');
+    return false;
+  }
+}
+
+// Reply/quote/mention notifications after a post commits. Each
+// recipient must actually be able to open the new post (protected
+// author, hidden/protected ancestors, mute, and block all answer no),
+// so a notification never reveals content its recipient cannot see.
+// The primary recipient (parent/original author) is notified once,
+// even when also mentioned.
+async function notifyPostCreated(req, { postId, content, actorId = null, primaryRecipientId = null, primaryType = null }) {
+  const notified = new Set();
+  const tryNotify = async (recipientId, type) => {
+    if (!recipientId || notified.has(String(recipientId))) return;
+    notified.add(String(recipientId));
+    if (actorId && String(recipientId) === String(actorId)) return;
+    const loaded = await loadSinglePost(req, String(postId), {
+      user: null, userId: String(recipientId), isAdmin: false
+    }).catch(() => null);
+    if (!loaded) return;
+    if (loaded.post.isHidden && String(loaded.post.author?.id || '') !== String(recipientId)) return;
+    await notifyBestEffort({ recipientId, actorId, type, postId: String(postId) });
+  };
+  if (primaryRecipientId && primaryType) await tryNotify(primaryRecipientId, primaryType);
+  const mentioned = await resolveMentionUsers(content).catch(() => []);
+  for (const user of mentioned) await tryNotify(user.id, 'mention');
+}
+
+// Undoing an action (unlike, unrepost, unfollow, rejected request)
+// removes its notification, matching the visible state.
+async function deleteNotification(executor, { recipientId, actorId, type, postId = null }) {
+  if (!recipientId || !actorId) return;
+  await executor.execute(
+    `DELETE FROM notifications
+     WHERE recipient_id = ? AND actor_id = ? AND type = ?
+       AND ((post_id IS NULL AND ? IS NULL) OR post_id = ?)`,
+    [String(recipientId), String(actorId), type, postId, postId]
+  );
+}
+
+// Link a new post/reply/quote to its hashtags inside the creation
+// transaction, so a post never exists without its tags (or vice versa).
+async function attachHashtags(connection, postId, content) {
+  const tags = extractHashtags(content);
+  for (const tag of tags) {
+    await connection.execute('INSERT IGNORE INTO hashtags (tag) VALUES (?)', [tag]);
+    // FOR UPDATE is a current read: a tag another transaction just
+    // committed is visible even inside this transaction's snapshot.
+    const [[row]] = await connection.execute('SELECT id FROM hashtags WHERE tag = ? FOR UPDATE', [tag]);
+    if (row) {
+      await connection.execute(
+        'INSERT IGNORE INTO post_hashtags (post_id, hashtag_id) VALUES (?, ?)',
+        [String(postId), String(row.id)]
+      );
+    }
+  }
+  return tags;
+}
+
+// Existing, non-banned users named by @mentions in a text. Used both to
+// notify and to decide which mentions render as profile links.
+async function resolveMentionUsers(content) {
+  const usernames = extractMentions(content);
+  if (!usernames.length) return [];
+  const [rows] = await pool.query(
+    'SELECT id, username FROM users WHERE username IN (?) AND is_banned = 0',
+    [usernames]
+  );
+  const byUsername = new Map(rows.map((row) => [row.username, row]));
+  return usernames.map((username) => byUsername.get(username)).filter(Boolean);
 }
 
 async function insertAudit(executor, entry) {
@@ -2000,6 +2360,15 @@ const quoteLimiter = dbRateLimit({
   message: 'وصلت إلى حد الاقتباس المؤقت. حاول مجددًا بعد قليل.',
   keysFor: (req) => [`ip:${requestIp(req)}`, req.currentUser ? `user:${req.currentUser.id}` : null]
 });
+// Search/tag/trending scan post text, so they get their own ceiling on
+// top of the general API limiter.
+const searchLimiter = dbRateLimit({
+  scope: 'search',
+  windowMs: 15 * 60 * 1000,
+  limit: 60,
+  message: 'عمليات بحث كثيرة خلال فترة قصيرة. حاول مجددًا بعد قليل.',
+  keysFor: (req) => [`ip:${requestIp(req)}`]
+});
 app.use('/api/', apiLimiter);
 
 // Media uploads go straight from the browser to Cloudinary with a signed
@@ -2043,6 +2412,8 @@ function mapPost(post, optionsByPost, { excerpt = true } = {}) {
     type,
     content: text,
     contentTruncated: truncated,
+    hashtags: Array.isArray(post.hashtags) ? post.hashtags : [],
+    mentions: Array.isArray(post.mentions) ? post.mentions : [],
     mediaUrl: post.mediaUrl || null,
     mediaDisplayUrl: post.mediaUrl
       ? cloudinaryDisplayUrl(post.mediaUrl, type === 'video' ? 'video' : 'image', type === 'video' ? 1280 : 1200)
@@ -2128,7 +2499,8 @@ function postSelectSql(viewer, { countAllReplies = false } = {}) {
 // has since protected the account and the viewer is not approved).
 async function enrichPosts(rows, viewer, { excerpt = true } = {}) {
   if (!rows.length) return [];
-  const ids = [...new Set(rows.map((post) => String(post.id)))];
+  const quotedIds = [...new Set(rows.map((post) => post.quotedPostId).filter((id) => id != null).map(String))];
+  const ids = [...new Set([...rows.map((post) => String(post.id)), ...quotedIds])];
   const [options] = await pool.query(
     `SELECT id, post_id AS postId, option_label AS label, votes_count AS votes
      FROM poll_options WHERE post_id IN (?) ORDER BY id`,
@@ -2140,8 +2512,8 @@ async function enrichPosts(rows, viewer, { excerpt = true } = {}) {
     if (!optionsByPost.has(key)) optionsByPost.set(key, []);
     optionsByPost.get(key).push({ id: String(option.id), label: option.label, votes: Number(option.votes) });
   }
-  const quotedIds = [...new Set(rows.map((post) => post.quotedPostId).filter((id) => id != null).map(String))];
   const quotedById = new Map();
+  const visibleQuotedRows = [];
   if (quotedIds.length) {
     const select = postSelectSql(viewer);
     const [quotedRows] = await pool.query(
@@ -2163,10 +2535,43 @@ async function enrichPosts(rows, viewer, { excerpt = true } = {}) {
         authorFollowsReplier: Boolean(Number(row.authorFollowsViewer || 0)),
         replierFollowsAuthor: Boolean(Number(row.viewerFollowsAuthor || 0))
       });
-      const embedded = mapPost(row, optionsByPost, { excerpt: true });
-      embedded.quotedPost = null;
-      quotedById.set(String(row.id), embedded);
+      visibleQuotedRows.push(row);
     }
+  }
+  // Hashtags come from the link table (creation-time extraction, capped);
+  // mentions are re-derived from the text and kept only for existing,
+  // non-banned users, so the client links exactly those.
+  const allRows = [...rows, ...visibleQuotedRows];
+  const allIds = [...new Set(allRows.map((post) => String(post.id)))];
+  const [tagRows] = await pool.query(
+    `SELECT ph.post_id AS postId, h.tag
+     FROM post_hashtags ph JOIN hashtags h ON h.id = ph.hashtag_id
+     WHERE ph.post_id IN (?) ORDER BY ph.post_id, h.id`,
+    [allIds]
+  );
+  const tagsByPost = new Map();
+  for (const row of tagRows) {
+    const key = String(row.postId);
+    if (!tagsByPost.has(key)) tagsByPost.set(key, []);
+    tagsByPost.get(key).push(row.tag);
+  }
+  const mentionedUsernames = [...new Set(allRows.flatMap((post) => extractMentions(post.content)))];
+  let existingMentions = new Set();
+  if (mentionedUsernames.length) {
+    const [mentionRows] = await pool.query(
+      'SELECT username FROM users WHERE username IN (?) AND is_banned = 0',
+      [mentionedUsernames]
+    );
+    existingMentions = new Set(mentionRows.map((row) => row.username));
+  }
+  for (const post of allRows) {
+    post.hashtags = tagsByPost.get(String(post.id)) || [];
+    post.mentions = extractMentions(post.content).filter((username) => existingMentions.has(username));
+  }
+  for (const row of visibleQuotedRows) {
+    const embedded = mapPost(row, optionsByPost, { excerpt: true });
+    embedded.quotedPost = null;
+    quotedById.set(String(row.id), embedded);
   }
   return rows.map((post) => {
     post.canViewerReply = canReplyUnderPolicy(post.replyPolicy, {
@@ -2188,6 +2593,49 @@ async function enrichPosts(rows, viewer, { excerpt = true } = {}) {
 // parentId lists one post's direct replies (oldest first); includeReplies
 // is for the admin list and the account export. Protected authors' posts
 // are filtered for viewers who are not the owner/admin/approved follower.
+// Discovery lists (search/tag/trending) include replies, and a reply is
+// only as visible as its whole ancestor chain. This recursive CTE walks
+// every candidate's ancestors and the condition rejects a post when any
+// ancestor is hidden, banned-authored, protected without approval, or
+// muted/blocked for the viewer (the ancestor's own author excepted).
+// The condition references the candidate as `p`. Null for the admin.
+function ancestorVisibleSql(viewer, seed = null) {
+  if (viewer?.isAdmin) return null;
+  const viewerId = viewer?.userId || null;
+  // Callers pass a seed restricting recursion to candidate replies
+  // (tagged/search-matching/notified posts); default walks every reply.
+  const seedSql = seed?.sql || 'SELECT id, parent_post_id, 1 FROM posts WHERE parent_post_id IS NOT NULL';
+  const cte = `WITH RECURSIVE ancestors(root_id, ancestor_id, depth) AS (
+      ${seedSql}
+      UNION ALL
+      SELECT a.root_id, p2.parent_post_id, a.depth + 1
+      FROM ancestors a JOIN posts p2 ON p2.id = a.ancestor_id
+      WHERE p2.parent_post_id IS NOT NULL AND a.depth < 100
+    )`;
+  const condition = `NOT EXISTS (
+      SELECT 1 FROM ancestors anc
+      JOIN posts ap ON ap.id = anc.ancestor_id
+      LEFT JOIN users au ON au.id = ap.author_id
+      WHERE anc.root_id = p.id AND (
+        (ap.is_hidden = 1 AND COALESCE(ap.author_id = ?, 0) = 0)
+        OR (COALESCE(au.is_banned, 0) = 1 AND COALESCE(ap.author_id = ?, 0) = 0)
+        OR (COALESCE(au.is_protected, 0) = 1 AND COALESCE(ap.author_id = ?, 0) = 0
+            AND NOT EXISTS (SELECT 1 FROM follows af
+              WHERE af.follower_id = ? AND af.following_id = ap.author_id AND af.status = 'approved'))
+        OR EXISTS (SELECT 1 FROM user_mutes am WHERE am.muter_id = ? AND am.muted_id = ap.author_id)
+        OR EXISTS (SELECT 1 FROM user_blocks ab
+          WHERE (ab.blocker_id = ? AND ab.blocked_id = ap.author_id)
+             OR (ab.blocker_id = ap.author_id AND ab.blocked_id = ?))
+      )
+    )`;
+  return {
+    cte,
+    cteParams: seed?.params || [],
+    condition,
+    params: [viewerId, viewerId, viewerId, viewerId, viewerId, viewerId, viewerId]
+  };
+}
+
 async function loadPostsWithOptions(limit, {
   includeHidden = false,
   authorId = null,
@@ -2198,6 +2646,9 @@ async function loadPostsWithOptions(limit, {
   ascending = false,
   countAllReplies = false,
   filterRelations = true,
+  hashtagTag = null,
+  searchText = null,
+  discovery = false,
   viewer = { userId: null, isAdmin: false }
 } = {}) {
   const conditions = [];
@@ -2230,12 +2681,40 @@ async function loadPostsWithOptions(limit, {
   if (parentId != null) {
     conditions.push('p.parent_post_id = ?');
     params.push(String(parentId));
-  } else if (!includeReplies) {
+  } else if (!includeReplies && !discovery) {
     conditions.push('p.parent_post_id IS NULL');
   }
   if (authorId != null) {
     conditions.push('p.author_id = ?');
     params.push(String(authorId));
+  }
+  if (hashtagTag != null) {
+    conditions.push('h.tag = ?');
+    params.push(hashtagTag);
+  }
+  if (searchText != null) {
+    conditions.push("p.content LIKE ? ESCAPE '\\\\'");
+    params.push(`%${escapeLikePattern(searchText)}%`);
+  }
+  const discoverySeed = hashtagTag != null
+    ? {
+      sql: `SELECT sp.id, sp.parent_post_id, 1 FROM posts sp
+            JOIN post_hashtags sph ON sph.post_id = sp.id
+            JOIN hashtags sh ON sh.id = sph.hashtag_id
+            WHERE sp.parent_post_id IS NOT NULL AND sh.tag = ?`,
+      params: [hashtagTag]
+    }
+    : searchText != null
+      ? {
+        sql: `SELECT sp.id, sp.parent_post_id, 1 FROM posts sp
+              WHERE sp.parent_post_id IS NOT NULL AND sp.content LIKE ? ESCAPE '\\\\'`,
+        params: [`%${escapeLikePattern(searchText)}%`]
+      }
+      : null;
+  const ancestorFilter = discovery ? ancestorVisibleSql(viewer, discoverySeed) : null;
+  if (ancestorFilter) {
+    conditions.push(ancestorFilter.condition);
+    params.push(...ancestorFilter.params);
   }
   if (cursor) {
     const op = ascending ? '>' : '<';
@@ -2246,13 +2725,17 @@ async function loadPostsWithOptions(limit, {
   const whereSql = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
   const direction = ascending ? 'ASC' : 'DESC';
   const select = postSelectSql(viewer, { countAllReplies });
+  const hashtagJoin = hashtagTag != null
+    ? 'JOIN post_hashtags ph ON ph.post_id = p.id JOIN hashtags h ON h.id = ph.hashtag_id'
+    : '';
   const [rows] = await pool.query(
-    `SELECT ${select.sql}
+    `${ancestorFilter ? `${ancestorFilter.cte} ` : ''}SELECT ${select.sql}
      FROM posts p
      LEFT JOIN users u ON u.id = p.author_id
+     ${hashtagJoin}
      ${whereSql}
      ORDER BY p.created_at ${direction}, p.id ${direction} LIMIT ?`,
-    [...select.params, ...params, limit + 1]
+    [...(ancestorFilter?.cteParams || []), ...select.params, ...params, limit + 1]
   );
   const hasMore = rows.length > limit;
   const posts = hasMore ? rows.slice(0, limit) : rows;
@@ -2397,6 +2880,72 @@ async function loadFeedWithReposts(limit, { cursor = null, authorId = null, view
   return { posts, nextCursor };
 }
 
+// Visible-post counts per hashtag for one viewer: hidden, banned,
+// protected-without-approval, muted/blocked, and reply-under-invisible-
+// ancestor content never counts, so counts cannot leak protected tags.
+// Exactly one of tag / tagLike / sinceDays narrows the set.
+async function visibleHashtagCounts(viewer, { tag = null, tagLike = null, sinceDays = null, limit = 10 } = {}) {
+  const conditions = ['p.is_hidden = 0', '(p.author_id IS NULL OR COALESCE(u.is_banned, 0) = 0)'];
+  const params = [];
+  const protectedFilter = protectedVisibleSql('u', viewer);
+  if (protectedFilter) {
+    conditions.push(`(p.author_id IS NULL OR ${protectedFilter.sql})`);
+    params.push(...protectedFilter.params);
+  }
+  const relation = relationHiddenSql('p.author_id', viewer);
+  if (relation) {
+    conditions.push(relation.sql);
+    params.push(...relation.params);
+  }
+  const seedConditions = ['sp.parent_post_id IS NOT NULL'];
+  const seedParams = [];
+  if (tag != null) { seedConditions.push('sh.tag = ?'); seedParams.push(tag); }
+  if (tagLike != null) {
+    seedConditions.push("sh.tag LIKE ? ESCAPE '\\\\'");
+    seedParams.push(`%${escapeLikePattern(tagLike)}%`);
+  }
+  if (sinceDays != null) {
+    seedConditions.push('sp.created_at >= NOW() - INTERVAL ? DAY');
+    seedParams.push(sinceDays);
+  }
+  const ancestorFilter = ancestorVisibleSql(viewer, {
+    sql: `SELECT sp.id, sp.parent_post_id, 1 FROM posts sp
+          JOIN post_hashtags sph ON sph.post_id = sp.id
+          JOIN hashtags sh ON sh.id = sph.hashtag_id
+          WHERE ${seedConditions.join(' AND ')}`,
+    params: seedParams
+  });
+  if (ancestorFilter) {
+    conditions.push(ancestorFilter.condition);
+    params.push(...ancestorFilter.params);
+  }
+  if (tag != null) {
+    conditions.push('h.tag = ?');
+    params.push(tag);
+  }
+  if (tagLike != null) {
+    conditions.push("h.tag LIKE ? ESCAPE '\\\\'");
+    params.push(`%${escapeLikePattern(tagLike)}%`);
+  }
+  if (sinceDays != null) {
+    conditions.push('p.created_at >= NOW() - INTERVAL ? DAY');
+    params.push(sinceDays);
+  }
+  const [rows] = await pool.query(
+    `${ancestorFilter ? `${ancestorFilter.cte} ` : ''}SELECT h.tag, COUNT(DISTINCT p.id) AS count
+     FROM hashtags h
+     JOIN post_hashtags ph ON ph.hashtag_id = h.id
+     JOIN posts p ON p.id = ph.post_id
+     LEFT JOIN users u ON u.id = p.author_id
+     WHERE ${conditions.join(' AND ')}
+     GROUP BY h.tag
+     ORDER BY count DESC, h.tag ASC
+     LIMIT ?`,
+    [...(ancestorFilter?.cteParams || []), ...params, limit]
+  );
+  return rows.map((row) => ({ tag: row.tag, count: Number(row.count || 0) }));
+}
+
 // Shared ?limit=&cursor= parsing for post lists. Defaults keep the previous
 // first-page sizes, so existing callers without parameters see the same
 // first page plus a nextCursor field.
@@ -2523,7 +3072,8 @@ app.post('/api/auth/logout', (req, res) => {
 app.get('/api/auth/me', async (req, res) => {
   try {
     const user = isUserAuthEnabled() ? await loadCurrentUser(req) : null;
-    res.json({ user, admin: Boolean(readAdminSession(req)), accountsEnabled: isUserAuthEnabled(), turnstileSiteKey: evaluateTurnstileConfig().siteKey });
+    const unreadNotificationCount = user ? await unreadNotificationCountFor(user.id) : 0;
+    res.json({ user, admin: Boolean(readAdminSession(req)), accountsEnabled: isUserAuthEnabled(), turnstileSiteKey: evaluateTurnstileConfig().siteKey, unreadNotificationCount });
   } catch {
     res.status(500).json({ error: 'تعذر التحقق من تسجيل الدخول الآن.' });
   }
@@ -2660,6 +3210,7 @@ app.patch('/api/auth/profile', requireUser, async (req, res) => {
     }
   }
   let connection;
+  let approvedFollowerIds = [];
   try {
     connection = await pool.getConnection();
     await connection.beginTransaction();
@@ -2687,6 +3238,11 @@ app.patch('/api/auth/profile', requireUser, async (req, res) => {
     if (!isProtected) {
       // Turning protection off approves every pending follow request;
       // turning it on leaves existing approved followers untouched.
+      const [pending] = await connection.execute(
+        "SELECT follower_id AS followerId FROM follows WHERE following_id = ? AND status = 'pending'",
+        [req.currentUser.id]
+      );
+      approvedFollowerIds = pending.map((row) => String(row.followerId));
       await connection.execute(
         "UPDATE follows SET status = 'approved' WHERE following_id = ? AND status = 'pending'",
         [req.currentUser.id]
@@ -2695,6 +3251,11 @@ app.patch('/api/auth/profile', requireUser, async (req, res) => {
     await connection.commit();
     connection.release();
     connection = null;
+    for (const followerId of approvedFollowerIds) {
+      await notifyBestEffort({
+        recipientId: followerId, actorId: req.currentUser.id, type: 'follow_approved'
+      });
+    }
     if (hasAvatarField && previous.avatarPublicId && previous.avatarPublicId !== avatarPublicId) {
       await releaseMediaAsset(previous.avatarPublicId, 'image');
     }
@@ -2767,9 +3328,16 @@ app.get('/api/auth/export', requireUser, accountExportLimiter, async (req, res) 
       'SELECT post_id AS postId, folder_id AS folderId, created_at AS createdAt FROM post_bookmarks WHERE user_id = ? ORDER BY created_at DESC LIMIT 1000',
       [req.currentUser.id]
     );
+    const [notifications] = await pool.execute(
+      `SELECT n.id, n.type, n.post_id AS postId, n.read_at AS readAt, n.created_at AS createdAt,
+              a.username AS actorUsername
+       FROM notifications n LEFT JOIN users a ON a.id = n.actor_id
+       WHERE n.recipient_id = ? ORDER BY n.created_at DESC, n.id DESC LIMIT 1000`,
+      [req.currentUser.id]
+    );
     const payload = buildAccountExport({
       user: userRows[0], posts, votes,
-      social: { likes, reposts, following, followers, muted, blocked, bookmarkFolders, bookmarks }
+      social: { likes, reposts, following, followers, muted, blocked, bookmarkFolders, bookmarks, notifications }
     });
     res.setHeader('Content-Disposition', `attachment; filename="3bot-blog-${req.currentUser.username}-export.json"`);
     res.type('application/json').send(JSON.stringify(payload, null, 2));
@@ -3026,8 +3594,16 @@ app.post('/api/users/:username/follow', requireUser, socialActionLimiter, async 
         'DELETE FROM follows WHERE follower_id = ? AND following_id = ?',
         [req.currentUser.id, String(target.id)]
       );
+      // Unfollowing/cancelling withdraws its notification too.
+      await deleteNotification(pool, {
+        recipientId: target.id, actorId: req.currentUser.id, type: 'follow'
+      }).catch(() => {});
+      await deleteNotification(pool, {
+        recipientId: target.id, actorId: req.currentUser.id, type: 'follow_request'
+      }).catch(() => {});
     } else {
       status = followStatusForTarget(Boolean(Number(target.isProtected)));
+      let created = true;
       try {
         await pool.execute(
           'INSERT INTO follows (follower_id, following_id, status) VALUES (?, ?, ?)',
@@ -3035,11 +3611,19 @@ app.post('/api/users/:username/follow', requireUser, socialActionLimiter, async 
         );
       } catch (error) {
         if (error?.code !== 'ER_DUP_ENTRY') throw error;
+        created = false;
         const [rows] = await pool.execute(
           'SELECT status FROM follows WHERE follower_id = ? AND following_id = ?',
           [req.currentUser.id, String(target.id)]
         );
         status = rows[0]?.status || status;
+      }
+      if (created) {
+        await notifyBestEffort({
+          recipientId: target.id,
+          actorId: req.currentUser.id,
+          type: status === 'pending' ? 'follow_request' : 'follow'
+        });
       }
     }
     const counts = await followCounts(target.id);
@@ -3302,10 +3886,13 @@ app.post('/api/auth/follow-requests/:userId/approve', requireUser, socialActionL
       return res.status(403).json({ error: 'لا يمكن قبول طلب متابعة مع وجود حظر بين الحسابين.' });
     }
     const [updated] = await pool.execute(
-      "UPDATE follows SET status = 'approved' WHERE follower_id = ? AND following_id = ? AND status = 'pending'", 
+      "UPDATE follows SET status = 'approved' WHERE follower_id = ? AND following_id = ? AND status = 'pending'",
       [followerId, req.currentUser.id]
     );
     if (!updated.affectedRows) return res.status(404).json({ error: 'طلب المتابعة غير موجود.' });
+    await notifyBestEffort({
+      recipientId: followerId, actorId: req.currentUser.id, type: 'follow_approved'
+    });
     res.json({ ok: true });
   } catch {
     res.status(500).json({ error: 'تعذر قبول طلب المتابعة الآن.' });
@@ -3321,6 +3908,9 @@ app.post('/api/auth/follow-requests/:userId/reject', requireUser, socialActionLi
       [followerId, req.currentUser.id]
     );
     if (!deleted.affectedRows) return res.status(404).json({ error: 'طلب المتابعة غير موجود.' });
+    await deleteNotification(pool, {
+      recipientId: req.currentUser.id, actorId: followerId, type: 'follow_request'
+    }).catch(() => {});
     res.json({ ok: true });
   } catch {
     res.status(500).json({ error: 'تعذر رفض طلب المتابعة الآن.' });
@@ -3336,6 +3926,200 @@ app.get('/api/posts', async (req, res) => {
     res.json({ posts, nextCursor });
   } catch {
     res.status(500).json({ error: 'تعذر تحميل المشاركات الآن.' });
+  }
+});
+
+// Unified search: posts (text, or exact hashtag for #tag queries),
+// users (display name / username), and hashtags with visible counts.
+// Every section applies the viewer's protection/mute/block/ban/hidden
+// filters, so nothing protected leaks through search. Posts paginate
+// by cursor; users/hashtags return on the first page only.
+app.get('/api/search', searchLimiter, async (req, res) => {
+  const parsed = parseSearchQuery(req.query?.q);
+  if (!parsed) {
+    return res.status(400).json({ error: 'اكتب كلمة بحث من حرفين على الأقل، أو وسمًا مثل #تقنية.' });
+  }
+  const page = parsePostPageParams(req, 20, 50);
+  if (!page) return res.status(400).json({ error: 'معاملات الترقيم غير صالحة.' });
+  try {
+    const viewer = await loadViewer(req);
+    const { posts, nextCursor } = await loadPostsWithOptions(page.limit, {
+      cursor: page.cursor,
+      discovery: true,
+      hashtagTag: parsed.kind === 'hashtag' ? parsed.tag : null,
+      searchText: parsed.kind === 'text' ? parsed.query : null,
+      viewer
+    });
+    let users = [];
+    let hashtags = [];
+    if (!page.cursor) {
+      const like = `%${escapeLikePattern(parsed.kind === 'hashtag' ? parsed.tag : parsed.query.replace(/^@/, ''))}%`;
+      const viewerId = viewer.userId || null;
+      const [userRows] = await pool.query(
+        `SELECT u.id, u.username, u.display_name AS displayName, u.avatar_url AS avatarUrl,
+                u.is_protected AS isProtected
+         FROM users u
+         WHERE u.is_banned = 0
+           AND (u.username LIKE ? ESCAPE '\\\\' OR u.display_name LIKE ? ESCAPE '\\\\')
+           AND NOT EXISTS (SELECT 1 FROM user_mutes sm WHERE sm.muter_id = ? AND sm.muted_id = u.id)
+           AND NOT EXISTS (SELECT 1 FROM user_blocks sb
+             WHERE (sb.blocker_id = ? AND sb.blocked_id = u.id)
+                OR (sb.blocker_id = u.id AND sb.blocked_id = ?))
+         ORDER BY (u.username = ?) DESC, u.display_name ASC, u.id ASC
+         LIMIT 20`,
+        [like, like, viewerId, viewerId, viewerId,
+          parsed.kind === 'text' ? parsed.query.replace(/^@/, '').toLowerCase() : parsed.tag]
+      );
+      users = userRows.map((row) => publicUser(row));
+      hashtags = await visibleHashtagCounts(viewer, {
+        tagLike: parsed.kind === 'hashtag' ? parsed.tag : parsed.query.replace(/^#/, ''),
+        limit: 20
+      });
+    }
+    res.json({ query: parsed.query, kind: parsed.kind, tag: parsed.tag, posts, nextCursor, users, hashtags });
+  } catch {
+    res.status(500).json({ error: 'تعذر تنفيذ البحث الآن. حاول مجددًا.' });
+  }
+});
+
+// One hashtag page: every visible post/reply/quote carrying the tag,
+// newest first. A tag with nothing visible to this viewer is simply
+// empty — its existence elsewhere is not revealed.
+app.get('/api/tags/:tag', searchLimiter, async (req, res) => {
+  let rawTag = '';
+  try { rawTag = decodeURIComponent(String(req.params.tag || '')); } catch { rawTag = ''; }
+  const tag = normalizeHashtag(rawTag);
+  if (!tag) return res.status(400).json({ error: 'هذا الوسم غير صالح.' });
+  const page = parsePostPageParams(req, 20, 50);
+  if (!page) return res.status(400).json({ error: 'معاملات الترقيم غير صالحة.' });
+  try {
+    const viewer = await loadViewer(req);
+    const { posts, nextCursor } = await loadPostsWithOptions(page.limit, {
+      cursor: page.cursor, discovery: true, hashtagTag: tag, viewer
+    });
+    const counts = await visibleHashtagCounts(viewer, { tag, limit: 1 });
+    res.json({ tag, posts, nextCursor, postCount: counts[0]?.count || 0 });
+  } catch {
+    res.status(500).json({ error: 'تعذر تحميل صفحة الوسم الآن.' });
+  }
+});
+
+// Trending topics: hashtag counts over the last 7 days, visible
+// content only, computed for this viewer.
+app.get('/api/trending', searchLimiter, async (req, res) => {
+  const limit = parsePageLimit(req.query?.limit, 10, 20);
+  if (limit === null) return res.status(400).json({ error: 'معاملات الترقيم غير صالحة.' });
+  try {
+    const viewer = await loadViewer(req);
+    const tags = await visibleHashtagCounts(viewer, { sinceDays: TRENDING_WINDOW_DAYS, limit });
+    res.json({ tags, windowDays: TRENDING_WINDOW_DAYS });
+  } catch {
+    res.status(500).json({ error: 'تعذر تحميل الموضوعات الرائجة الآن.' });
+  }
+});
+
+// Notifications for the signed-in user, newest first, visibility
+// filtered at read time (see notificationVisibleSql).
+app.get('/api/notifications', requireUser, async (req, res) => {
+  const page = parsePostPageParams(req, 20, 50);
+  if (!page) return res.status(400).json({ error: 'معاملات الترقيم غير صالحة.' });
+  try {
+    const visible = notificationVisibleSql(req.currentUser.id);
+    const conditions = ['n.recipient_id = ?', visible.sql];
+    const params = [req.currentUser.id, ...visible.params];
+    if (page.cursor) {
+      conditions.push('(n.created_at < ? OR (n.created_at = ? AND n.id < ?))');
+      const cursorDate = new Date(page.cursor.createdAtMs);
+      params.push(cursorDate, cursorDate, page.cursor.id);
+    }
+    const [rows] = await pool.query(
+      `${visible.cte ? `${visible.cte} ` : ''}SELECT n.id, n.type, n.post_id AS postId,
+              n.read_at AS readAt, n.created_at AS createdAt,
+              a.id AS actorId, a.username AS actorUsername,
+              a.display_name AS actorDisplayName, a.avatar_url AS actorAvatarUrl,
+              COALESCE(a.is_protected, 0) AS actorProtected
+       FROM notifications n
+       LEFT JOIN users a ON a.id = n.actor_id
+       LEFT JOIN posts p ON p.id = n.post_id
+       LEFT JOIN users pu ON pu.id = p.author_id
+       WHERE ${conditions.join(' AND ')}
+       ORDER BY n.created_at DESC, n.id DESC LIMIT ?`,
+      [...visible.cteParams, ...params, page.limit + 1]
+    );
+    const hasMore = rows.length > page.limit;
+    const pageRows = hasMore ? rows.slice(0, page.limit) : rows;
+    const last = pageRows[pageRows.length - 1];
+    const notifications = pageRows.map((row) => {
+      const actor = row.actorId != null
+        ? publicUser({
+          id: row.actorId, username: row.actorUsername, displayName: row.actorDisplayName,
+          avatarUrl: row.actorAvatarUrl, isProtected: row.actorProtected
+        })
+        : null;
+      const item = {
+        id: String(row.id),
+        type: row.type,
+        actor,
+        postId: row.postId != null ? String(row.postId) : null,
+        readAt: row.readAt instanceof Date ? row.readAt.toISOString() : row.readAt,
+        createdAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : row.createdAt
+      };
+      item.text = notificationText(item.type, actor?.displayName || actor?.username || null);
+      item.targetPath = notificationTargetPath({
+        type: item.type, postId: item.postId, actorUsername: actor?.username || null
+      });
+      return item;
+    });
+    res.json({
+      notifications,
+      nextCursor: hasMore && last ? encodePostCursor(last.createdAt, last.id) : null,
+      unreadCount: await unreadNotificationCountFor(req.currentUser.id)
+    });
+  } catch {
+    res.status(500).json({ error: 'تعذر تحميل الإشعارات الآن.' });
+  }
+});
+
+app.get('/api/notifications/unread-count', requireUser, async (req, res) => {
+  try {
+    res.json({ unreadCount: await unreadNotificationCountFor(req.currentUser.id) });
+  } catch {
+    res.status(500).json({ error: 'تعذر تحميل عدد الإشعارات الآن.' });
+  }
+});
+
+app.post('/api/notifications/read-all', requireUser, socialActionLimiter, async (req, res) => {
+  try {
+    await pool.execute(
+      'UPDATE notifications SET read_at = NOW() WHERE recipient_id = ? AND read_at IS NULL',
+      [req.currentUser.id]
+    );
+    res.json({ ok: true, unreadCount: await unreadNotificationCountFor(req.currentUser.id) });
+  } catch {
+    res.status(500).json({ error: 'تعذر تعليم الإشعارات كمقروءة الآن.' });
+  }
+});
+
+app.post('/api/notifications/:id/read', requireUser, socialActionLimiter, async (req, res) => {
+  const notificationId = String(req.params.id);
+  if (!/^\d{1,20}$/.test(notificationId)) {
+    return res.status(400).json({ error: 'معرّف الإشعار غير صالح.' });
+  }
+  try {
+    const [updated] = await pool.execute(
+      'UPDATE notifications SET read_at = COALESCE(read_at, NOW()) WHERE id = ? AND recipient_id = ?',
+      [notificationId, req.currentUser.id]
+    );
+    if (!updated.affectedRows) {
+      const [rows] = await pool.execute(
+        'SELECT id FROM notifications WHERE id = ? AND recipient_id = ?',
+        [notificationId, req.currentUser.id]
+      );
+      if (!rows.length) return res.status(404).json({ error: 'الإشعار غير موجود.' });
+    }
+    res.json({ ok: true, unreadCount: await unreadNotificationCountFor(req.currentUser.id) });
+  } catch {
+    res.status(500).json({ error: 'تعذر تعليم الإشعار كمقروء الآن.' });
   }
 });
 
@@ -3393,11 +4177,24 @@ async function loadSinglePost(req, postId, viewerOverride = null) {
 
 async function finishSinglePost(row, parentRow, isOwner, viewer) {
   const [post] = await enrichPosts([row], viewer, { excerpt: false });
+  let parentHashtags = [];
+  let parentMentions = [];
+  if (parentRow) {
+    const [tagRows] = await pool.query(
+      `SELECT h.tag FROM post_hashtags ph JOIN hashtags h ON h.id = ph.hashtag_id
+       WHERE ph.post_id = ? ORDER BY h.id`,
+      [String(parentRow.id)]
+    );
+    parentHashtags = tagRows.map((tagRow) => tagRow.tag);
+    parentMentions = (await resolveMentionUsers(parentRow.content)).map((user) => user.username);
+  }
   post.parent = parentRow
     ? {
         id: String(parentRow.id),
         type: parentRow.type,
         content: excerptContent(parentRow.content, 300).text,
+        hashtags: parentHashtags,
+        mentions: parentMentions,
         isHidden: Boolean(Number(parentRow.isHidden)),
         author: parentRow.authorUsername
           ? { id: String(parentRow.authorId), username: parentRow.authorUsername, displayName: parentRow.authorDisplayName }
@@ -3764,6 +4561,7 @@ async function createPost(req, res, parentId = null) {
   }
 
   let connection;
+  let notifyParentAuthorId = null;
   try {
     connection = await pool.getConnection();
     await connection.beginTransaction();
@@ -3796,6 +4594,7 @@ async function createPost(req, res, parentId = null) {
       // Reply control, re-checked under lock. The direct parent's policy
       // governs; the parent author and the admin can always reply.
       const parentAuthorId = parentRows[0].authorId;
+      notifyParentAuthorId = parentAuthorId;
       const replierId = req.publisher?.authorId || null;
       const isParentOwner = Boolean(parentAuthorId && replierId && String(parentAuthorId) === String(replierId));
       if (!req.publisher?.isAdmin && !isParentOwner) {
@@ -3844,8 +4643,18 @@ async function createPost(req, res, parentId = null) {
     if (type === 'poll') {
       for (const label of options) await connection.execute('INSERT INTO poll_options (post_id, option_label) VALUES (?, ?)', [postId, label]);
     }
+    const hashtags = await attachHashtags(connection, postId, content);
     await connection.commit();
-    res.status(201).json({ id: String(postId), parentPostId: parentId, replyPolicy });
+    connection.release();
+    connection = null;
+    await notifyPostCreated(req, {
+      postId,
+      content,
+      actorId: req.publisher?.authorId || null,
+      primaryRecipientId: parentId != null ? notifyParentAuthorId : null,
+      primaryType: parentId != null ? 'reply' : null
+    }).catch(() => {});
+    res.status(201).json({ id: String(postId), parentPostId: parentId, replyPolicy, hashtags });
   } catch {
     if (connection) await connection.rollback().catch(() => {});
     res.status(500).json({ error: 'تعذر حفظ المشاركة الآن.' });
@@ -3900,7 +4709,10 @@ app.post('/api/posts/:id/like', requireUser, socialActionLimiter, async (req, re
     if (!loaded || loaded.post.isHidden) return res.status(404).json({ error: 'المنشور غير موجود.' });
     connection = await pool.getConnection();
     await connection.beginTransaction();
-    const [postRows] = await connection.execute('SELECT id FROM posts WHERE id = ? FOR UPDATE', [postId]);
+    const [postRows] = await connection.execute(
+      'SELECT id, author_id AS authorId FROM posts WHERE id = ? FOR UPDATE',
+      [postId]
+    );
     if (!postRows.length) {
       await connection.rollback();
       return res.status(404).json({ error: 'المنشور غير موجود.' });
@@ -3912,9 +4724,15 @@ app.post('/api/posts/:id/like', requireUser, socialActionLimiter, async (req, re
     let liked;
     if (existing.length) {
       await connection.execute('DELETE FROM post_likes WHERE post_id = ? AND user_id = ?', [postId, req.currentUser.id]);
+      await deleteNotification(connection, {
+        recipientId: postRows[0].authorId, actorId: req.currentUser.id, type: 'like', postId
+      });
       liked = false;
     } else {
       await connection.execute('INSERT INTO post_likes (post_id, user_id) VALUES (?, ?)', [postId, req.currentUser.id]);
+      await insertNotification(connection, {
+        recipientId: postRows[0].authorId, actorId: req.currentUser.id, type: 'like', postId
+      });
       liked = true;
     }
     const [[countRow]] = await connection.execute(
@@ -3954,7 +4772,7 @@ app.post('/api/posts/:id/repost', requireUser, socialActionLimiter, async (req, 
     // Re-check protection under lock: the author may have protected the
     // account between the visibility check and now.
     const [postRows] = await connection.execute(
-      `SELECT p.id, COALESCE(u.is_protected, 0) AS authorProtected, p.parent_post_id AS parentPostId, p.is_hidden AS isHidden
+      `SELECT p.id, p.author_id AS authorId, COALESCE(u.is_protected, 0) AS authorProtected, p.parent_post_id AS parentPostId, p.is_hidden AS isHidden
        FROM posts p LEFT JOIN users u ON u.id = p.author_id WHERE p.id = ? FOR UPDATE`,
       [postId]
     );
@@ -3973,9 +4791,15 @@ app.post('/api/posts/:id/repost', requireUser, socialActionLimiter, async (req, 
     let reposted;
     if (existing.length) {
       await connection.execute('DELETE FROM post_reposts WHERE post_id = ? AND user_id = ?', [postId, req.currentUser.id]);
+      await deleteNotification(connection, {
+        recipientId: postRows[0].authorId, actorId: req.currentUser.id, type: 'repost', postId
+      });
       reposted = false;
     } else {
       await connection.execute('INSERT INTO post_reposts (post_id, user_id) VALUES (?, ?)', [postId, req.currentUser.id]);
+      await insertNotification(connection, {
+        recipientId: postRows[0].authorId, actorId: req.currentUser.id, type: 'repost', postId
+      });
       reposted = true;
     }
     const [[countRow]] = await connection.execute(
@@ -4017,7 +4841,7 @@ app.post('/api/posts/:id/quote', requireUser, quoteLimiter, async (req, res) => 
     connection = await pool.getConnection();
     await connection.beginTransaction();
     const [postRows] = await connection.execute(
-      `SELECT p.id, COALESCE(u.is_protected, 0) AS authorProtected, p.parent_post_id AS parentPostId, p.is_hidden AS isHidden
+      `SELECT p.id, p.author_id AS authorId, COALESCE(u.is_protected, 0) AS authorProtected, p.parent_post_id AS parentPostId, p.is_hidden AS isHidden
        FROM posts p LEFT JOIN users u ON u.id = p.author_id WHERE p.id = ? FOR UPDATE`,
       [postId]
     );
@@ -4033,12 +4857,22 @@ app.post('/api/posts/:id/quote', requireUser, quoteLimiter, async (req, res) => 
       "INSERT INTO posts (author_id, parent_post_id, quoted_post_id, reply_policy, post_type, content) VALUES (?, NULL, ?, ?, 'text', ?)",
       [req.currentUser.id, postId, replyPolicy, content]
     );
+    const hashtags = await attachHashtags(connection, result.insertId, content);
     const [[countRow]] = await connection.execute(
       'SELECT COUNT(*) AS count FROM posts WHERE quoted_post_id = ? AND is_hidden = 0',
       [postId]
     );
     await connection.commit();
-    res.status(201).json({ id: String(result.insertId), quotedPostId: postId, quoteCount: Number(countRow?.count || 0), replyPolicy });
+    connection.release();
+    connection = null;
+    await notifyPostCreated(req, {
+      postId: result.insertId,
+      content,
+      actorId: req.currentUser.id,
+      primaryRecipientId: postRows[0].authorId,
+      primaryType: 'quote'
+    }).catch(() => {});
+    res.status(201).json({ id: String(result.insertId), quotedPostId: postId, quoteCount: Number(countRow?.count || 0), replyPolicy, hashtags });
   } catch {
     if (connection) await connection.rollback().catch(() => {});
     res.status(500).json({ error: 'تعذر نشر الاقتباس الآن.' });
@@ -4919,6 +5753,18 @@ app.get('/settings', (_req, res) => {
 app.get('/bookmarks', (_req, res) => {
   res.setHeader('Cache-Control', 'no-store');
   res.sendFile(path.join(publicDir, 'bookmarks.html'));
+});
+
+// Search, hashtag, and notifications pages reuse the main shell; app.js
+// renders each mode from the path. Notifications asks guests to sign in.
+app.get(['/search', '/notifications'], (_req, res) => {
+  res.setHeader('Cache-Control', 'no-store');
+  res.sendFile(path.join(publicDir, 'index.html'));
+});
+
+app.get('/tag/:tag', (_req, res) => {
+  res.setHeader('Cache-Control', 'no-cache');
+  res.sendFile(path.join(publicDir, 'index.html'));
 });
 
 app.get('/u/:username', (_req, res) => {
