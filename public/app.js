@@ -9,7 +9,7 @@ const formMessage = document.querySelector('#formMessage');
 const feed = document.querySelector('#feed');
 const submitButton = document.querySelector('#submitPost');
 const MAX_OPTIONS = 6;
-const MAX_CONTENT_LENGTH = 100000;
+const MAX_CONTENT_LENGTH = 1000000;
 const FEED_PREVIEW_CHARS = 480;
 const FEED_PREVIEW_LINES = 8;
 
@@ -213,6 +213,7 @@ function renderAuthor(post) {
     const name = make('a', 'author-name', author.displayName || author.username);
     name.href = `/u/${encodeURIComponent(author.username)}`;
     copy.append(name, make('span', 'author-username', `@${author.username}`));
+    if (author.isProtected) copy.append(make('span', 'protected-badge', '🔒 حساب محمي'));
   } else {
     copy.append(make('span', 'author-name', 'مدونة 3bot'), make('span', 'author-username', 'صاحب المدونة'));
   }
@@ -302,10 +303,175 @@ function replyCountLabel(count) {
   return `${n} ردًا`;
 }
 
+function requireLoginForSocial() {
+  if (currentUser) return true;
+  showToast('سجّل الدخول أولًا لتتمكن من التفاعل.', 'error');
+  window.setTimeout(() => { location.href = '/login'; }, 700);
+  return false;
+}
+
+async function toggleLike(post, button) {
+  if (!requireLoginForSocial()) return;
+  button.disabled = true;
+  try {
+    const response = await fetch(`/api/posts/${encodeURIComponent(post.id)}/like`, {
+      method: 'POST', credentials: 'same-origin', headers: { Accept: 'application/json' }
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || 'تعذر تحديث الإعجاب.');
+    post.likedByViewer = Boolean(data.liked);
+    post.likeCount = Number(data.likeCount || 0);
+    syncLikeButton(post, button);
+  } catch (error) {
+    showToast(error.message || 'تعذر تحديث الإعجاب.', 'error');
+  } finally {
+    button.disabled = false;
+  }
+}
+
+function syncLikeButton(post, button) {
+  button.textContent = `${post.likedByViewer ? '♥' : '♡'} ${Number(post.likeCount || 0)}`;
+  button.classList.toggle('is-active', Boolean(post.likedByViewer));
+  button.setAttribute('aria-pressed', String(Boolean(post.likedByViewer)));
+  button.setAttribute('aria-label', post.likedByViewer ? 'أعجبني — إلغاء الإعجاب' : 'إعجاب');
+  button.title = post.likedByViewer ? 'أعجبني' : 'إعجاب';
+}
+
+async function toggleRepost(post, button) {
+  if (!requireLoginForSocial()) return;
+  button.disabled = true;
+  try {
+    const response = await fetch(`/api/posts/${encodeURIComponent(post.id)}/repost`, {
+      method: 'POST', credentials: 'same-origin', headers: { Accept: 'application/json' }
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || 'تعذر تحديث إعادة النشر.');
+    post.repostedByViewer = Boolean(data.reposted);
+    post.repostCount = Number(data.repostCount || 0);
+    showToast(data.reposted ? 'أعدت نشر المنشور.' : 'ألغيت إعادة النشر.', 'success');
+    if (singlePostId) {
+      syncRepostButton(post, button);
+      button.disabled = false;
+    } else {
+      await loadPosts();
+    }
+  } catch (error) {
+    button.disabled = false;
+    showToast(error.message || 'تعذر تحديث إعادة النشر.', 'error');
+  }
+}
+
+function syncRepostButton(post, button) {
+  button.textContent = `↻ إعادة نشر ${Number(post.repostCount || 0)}`;
+  button.classList.toggle('is-active', Boolean(post.repostedByViewer));
+  button.setAttribute('aria-pressed', String(Boolean(post.repostedByViewer)));
+}
+
+function toggleQuoteForm(post, card, button) {
+  const existing = card.querySelector('.quote-form');
+  if (existing) {
+    existing.remove();
+    button.setAttribute('aria-expanded', 'false');
+    return;
+  }
+  if (!requireLoginForSocial()) return;
+  const formEl = make('form', 'quote-form');
+  const textarea = make('textarea', 'quote-content');
+  textarea.maxLength = MAX_CONTENT_LENGTH;
+  textarea.placeholder = 'اكتب تعليقك على هذا المنشور...';
+  textarea.setAttribute('aria-label', 'تعليق الاقتباس');
+  const submit = make('button', 'button button-primary button-small', 'نشر الاقتباس');
+  submit.type = 'submit';
+  const cancel = make('button', 'button button-outline button-small', 'إلغاء');
+  cancel.type = 'button';
+  cancel.addEventListener('click', () => {
+    formEl.remove();
+    button.setAttribute('aria-expanded', 'false');
+  });
+  const row = make('div', 'quote-form-actions');
+  row.append(submit, cancel);
+  formEl.append(textarea, row);
+  formEl.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const content = textarea.value.trim();
+    if (!content) {
+      showToast('اكتب تعليقك على الاقتباس أولًا.', 'error');
+      textarea.focus();
+      return;
+    }
+    submit.disabled = true;
+    submit.textContent = 'جارٍ النشر...';
+    try {
+      const response = await fetch(`/api/posts/${encodeURIComponent(post.id)}/quote`, {
+        method: 'POST',
+        credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/json', Accept: 'application/json' },
+        body: JSON.stringify({ content })
+      });
+      const data = await response.json().catch(() => ({}));
+      if (!response.ok) throw new Error(data.error || 'تعذر نشر الاقتباس.');
+      showToast('تم نشر اقتباسك.', 'success');
+      location.href = `/p/${encodeURIComponent(data.id)}`;
+    } catch (error) {
+      submit.disabled = false;
+      submit.textContent = 'نشر الاقتباس';
+      showToast(error.message || 'تعذر نشر الاقتباس.', 'error');
+    }
+  });
+  card.append(formEl);
+  button.setAttribute('aria-expanded', 'true');
+  textarea.focus();
+}
+
+function renderQuotedPost(quoted) {
+  if (!quoted) return null;
+  if (quoted.unavailable) {
+    return make('div', 'quoted-post quoted-post--unavailable', 'المنشور الأصلي غير متاح حاليًا.');
+  }
+  const box = make('section', 'quoted-post');
+  box.append(renderAuthor(quoted));
+  if (quoted.content) box.append(make('p', 'quoted-post-content', quoted.content));
+  if (quoted.type === 'image' && quoted.mediaUrl) {
+    const image = document.createElement('img');
+    image.className = 'quoted-post-image';
+    image.src = quoted.mediaDisplayUrl || quoted.mediaUrl;
+    image.alt = quoted.mediaAlt || 'صورة منشورة';
+    image.loading = 'lazy';
+    box.append(image);
+  }
+  if (quoted.type === 'video' && quoted.mediaUrl) {
+    const video = document.createElement('video');
+    video.className = 'quoted-post-video';
+    video.src = quoted.mediaDisplayUrl || quoted.mediaUrl;
+    if (quoted.mediaPosterUrl) video.poster = quoted.mediaPosterUrl;
+    video.controls = true;
+    video.preload = 'metadata';
+    box.append(video);
+  }
+  if (quoted.type === 'poll' && (quoted.options || []).length) {
+    const list = make('ul', 'quoted-poll-options');
+    for (const option of quoted.options) {
+      list.append(make('li', '', `${option.label} · ${option.votes}`));
+    }
+    box.append(list);
+  }
+  const link = make('a', 'quoted-post-link', 'فتح المنشور الأصلي');
+  link.href = `/p/${encodeURIComponent(quoted.id)}`;
+  box.append(link);
+  return box;
+}
+
 function renderPost(post, { single = false } = {}) {
   const card = make('article', 'post-card');
   card.id = `post-${post.id}`;
   card.dataset.type = post.type || '';
+  if (post.repostedBy) {
+    const repostHead = make('p', 'repost-head');
+    const reposter = make('a', 'repost-head-link', post.repostedBy.displayName || post.repostedBy.username);
+    reposter.href = `/u/${encodeURIComponent(post.repostedBy.username)}`;
+    repostHead.append(make('span', '', '↻ أعاد نشرها '), reposter);
+    card.append(repostHead);
+  }
   card.append(renderAuthor(post));
   const meta = make('div', 'post-meta');
   const kindLabel = {text:'منشور نصي',image:'صورة',video:'فيديو',poll:'استطلاع رأي'}[post.type] || 'مشاركة';
@@ -365,6 +531,8 @@ function renderPost(post, { single = false } = {}) {
     card.append(video);
   }
   if (post.type === 'poll') renderPoll(card, post);
+  const quotedBox = renderQuotedPost(post.quotedPost);
+  if (quotedBox) card.append(quotedBox);
   const actions = make('div', 'post-actions');
   const replyLink = make('a', 'reply-link', 'رد');
   replyLink.href = single ? '#replyComposer' : `/p/${encodeURIComponent(post.id)}#replyComposer`;
@@ -377,7 +545,33 @@ function renderPost(post, { single = false } = {}) {
   }
   const countLink = make('a', 'reply-count', replyCountLabel(post.replyCount));
   countLink.href = single ? '#replies' : `/p/${encodeURIComponent(post.id)}#replies`;
-  actions.append(replyLink, countLink);
+  const likeButton = make('button', 'social-button like-button');
+  likeButton.type = 'button';
+  syncLikeButton(post, likeButton);
+  likeButton.addEventListener('click', () => toggleLike(post, likeButton));
+  actions.append(replyLink, countLink, likeButton);
+  if (!post.isReply) {
+    const authorProtected = Boolean(post.author?.isProtected);
+    const repostButton = make('button', 'social-button repost-button');
+    repostButton.type = 'button';
+    syncRepostButton(post, repostButton);
+    if (authorProtected) {
+      repostButton.disabled = true;
+      repostButton.title = 'حساب محمي: لا يمكن إعادة نشر منشوراته';
+    } else {
+      repostButton.addEventListener('click', () => toggleRepost(post, repostButton));
+    }
+    const quoteButton = make('button', 'social-button quote-button', `اقتباس ${Number(post.quoteCount || 0)}`);
+    quoteButton.type = 'button';
+    quoteButton.setAttribute('aria-expanded', 'false');
+    if (authorProtected) {
+      quoteButton.disabled = true;
+      quoteButton.title = 'حساب محمي: لا يمكن اقتباس منشوراته';
+    } else {
+      quoteButton.addEventListener('click', () => toggleQuoteForm(post, card, quoteButton));
+    }
+    actions.append(repostButton, quoteButton);
+  }
   card.append(actions);
   if (!single) {
     card.classList.add('is-clickable');
@@ -438,6 +632,109 @@ function setMeta(selector, attr, value) {
   el.setAttribute(attr, value);
 }
 
+async function toggleFollow(button) {
+  if (!requireLoginForSocial()) return;
+  button.disabled = true;
+  try {
+    const response = await fetch(`/api/users/${encodeURIComponent(profileUser.username)}/follow`, {
+      method: 'POST', credentials: 'same-origin', headers: { Accept: 'application/json' }
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || 'تعذر تحديث المتابعة.');
+    const messages = {
+      following: 'أنت الآن تتابع هذا الحساب.',
+      pending: 'أُرسل طلب المتابعة، وبانتظار موافقة صاحب الحساب.',
+      none: 'أُلغيت المتابعة.'
+    };
+    showToast(messages[data.followState] || 'تم تحديث المتابعة.', 'success');
+    await loadPosts();
+  } catch (error) {
+    button.disabled = false;
+    showToast(error.message || 'تعذر تحديث المتابعة.', 'error');
+  }
+}
+
+async function toggleFollowList(direction, button) {
+  const panel = document.querySelector('#followListPanel');
+  if (!panel) return;
+  if (!panel.hidden && panel.dataset.direction === direction) {
+    panel.hidden = true;
+    panel.replaceChildren();
+    return;
+  }
+  panel.hidden = false;
+  panel.dataset.direction = direction;
+  panel.replaceChildren(make('p', 'loading-state', 'جارٍ تحميل القائمة...'));
+  try {
+    const response = await fetch(`/api/users/${encodeURIComponent(profileUser.username)}/${direction}`, {
+      headers: { Accept: 'application/json' }, credentials: 'same-origin'
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || 'تعذر تحميل القائمة.');
+    panel.replaceChildren();
+    const head = make('div', 'follow-list-head');
+    head.append(make('strong', '', direction === 'followers' ? 'المتابِعون' : 'المتابَعون'));
+    const close = make('button', 'follow-list-close', '×');
+    close.type = 'button';
+    close.setAttribute('aria-label', 'إغلاق القائمة');
+    close.addEventListener('click', () => { panel.hidden = true; panel.replaceChildren(); });
+    head.append(close);
+    panel.append(head);
+    if (!(data.users || []).length) {
+      panel.append(make('p', 'empty-state', direction === 'followers' ? 'لا متابِعين بعد.' : 'لا يتابع أحدًا بعد.'));
+      return;
+    }
+    const list = make('ul', 'follow-list');
+    for (const user of data.users) {
+      const item = make('li', 'follow-list-item');
+      const link = make('a', 'follow-list-link', `${user.displayName || user.username} (@${user.username})`);
+      link.href = `/u/${encodeURIComponent(user.username)}`;
+      item.append(link);
+      if (user.isProtected) item.append(make('span', 'protected-badge', '🔒 حساب محمي'));
+      list.append(item);
+    }
+    panel.append(list);
+  } catch (error) {
+    panel.replaceChildren(make('p', 'empty-state', error.message || 'تعذر تحميل القائمة.'));
+  }
+}
+
+function renderProfileSocial(data) {
+  const host = document.querySelector('#profileSocial');
+  if (!host) return;
+  host.replaceChildren();
+  host.hidden = false;
+  if (profileUser.isProtected) {
+    host.append(make('span', 'protected-badge protected-badge--large', '🔒 حساب محمي'));
+  }
+  if (data.canViewContent && data.followerCount != null) {
+    const followers = make('button', 'follow-count-button', `${data.followerCount} متابِع`);
+    followers.type = 'button';
+    followers.addEventListener('click', () => toggleFollowList('followers', followers));
+    const following = make('button', 'follow-count-button', `${data.followingCount} متابَع`);
+    following.type = 'button';
+    following.addEventListener('click', () => toggleFollowList('following', following));
+    host.append(followers, following);
+  }
+  if (!isProfileOwner) {
+    const labels = {
+      following: 'تتابع ✓ · إلغاء المتابعة',
+      pending: 'طلبك قيد المراجعة · إلغاء الطلب',
+      none: profileUser.isProtected ? 'طلب متابعة' : 'متابعة'
+    };
+    const followButton = make('button', 'button button-small button-primary follow-button', labels[data.followState] || labels.none);
+    followButton.type = 'button';
+    followButton.addEventListener('click', () => toggleFollow(followButton));
+    host.append(followButton);
+  }
+  if (!data.canViewContent) {
+    host.append(make('p', 'protected-note',
+      data.followState === 'pending'
+        ? 'هذا حساب محمي. طلب متابعتك بانتظار موافقة صاحبه، وستظهر منشوراته لك بعد القبول.'
+        : 'هذا حساب محمي. منشوراته وردوده وتفاصيل ملفه متاحة للمتابعين المعتمدين فقط.'));
+  }
+}
+
 function applyProfileHeader(data) {
   profileUser = data.user;
   isProfileOwner = Boolean(data.isOwner);
@@ -495,11 +792,16 @@ function applyProfileHeader(data) {
     ? ` · عضو منذ ${new Intl.DateTimeFormat('ar', {dateStyle:'medium'}).format(joined)}`
     : '';
   const intro = document.querySelector('#heroIntro');
-  if (intro) intro.textContent = `@${profileUser.username} · ${data.postCount} منشور عام${joinedText}`;
+  if (intro) {
+    intro.textContent = data.canViewContent
+      ? `@${profileUser.username} · ${data.postCount} منشور${joinedText}`
+      : `@${profileUser.username} · حساب محمي`;
+  }
+  renderProfileSocial(data);
   const features = document.querySelector('#features');
   if (features) features.hidden = true;
   const feedEyebrow = document.querySelector('#feedEyebrow');
-  if (feedEyebrow) feedEyebrow.textContent = 'المنشورات العامة';
+  if (feedEyebrow) feedEyebrow.textContent = data.canViewContent ? 'المنشورات وإعادة النشر' : 'حساب محمي';
   const feedTitle = document.querySelector('#feedTitle');
   if (feedTitle) feedTitle.textContent = isProfileOwner ? 'منشوراتك' : `منشورات ${profileUser.displayName}`;
   const composerTitle = document.querySelector('#composerTitle');
@@ -778,9 +1080,11 @@ async function loadPosts() {
     feed.replaceChildren();
     if (!data.posts.length) {
       if (profileUsername) {
-        const emptyText = isProfileOwner
-          ? 'لا توجد منشورات في صفحتك بعد. اكتب أول منشور لك.'
-          : 'لا توجد منشورات عامة في هذه الصفحة بعد.';
+        const emptyText = data.canViewContent === false
+          ? '🔒 هذا حساب محمي، فلا تظهر منشوراته إلا للمتابعين المعتمدين.'
+          : isProfileOwner
+            ? 'لا توجد منشورات في صفحتك بعد. اكتب أول منشور لك.'
+            : 'لا توجد منشورات في هذه الصفحة بعد.';
         feed.append(make('p', 'empty-state', emptyText));
         return;
       }

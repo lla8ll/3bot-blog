@@ -69,9 +69,24 @@
         <textarea class="bio-input" id="bio" maxlength="300" placeholder="اكتب سطرًا أو سطرين يعرفان بك وباهتماماتك..."></textarea>
         <div class="form-meta"><span id="bioCount">0 / 300 حرف</span></div>
 
+        <label class="protected-toggle" for="isProtected">
+          <input id="isProtected" type="checkbox" />
+          <span><strong>🔒 حساب محمي</strong><br />
+          منشوراتك وردودك ووسائطك وتفاصيل ملفك لا يراها إلا المتابعون الذين توافق عليهم (وإدارة المدونة). يبقى اسمك واسم المستخدم وصورتك ظاهرين مع قفل «حساب محمي». المتابعون الحاليون يبقون عند التفعيل، ولا يمكن لأحد إعادة نشر منشوراتك أو اقتباسها.</span>
+        </label>
+
         <button class="button button-primary auth-submit" id="saveProfile" type="submit">حفظ الصفحة</button>
         <p class="form-message" id="profileMessage" role="status" aria-live="polite"></p>
       </form>
+
+      <hr class="settings-divider" />
+
+      <section aria-labelledby="followRequestsTitle">
+        <h2 class="settings-subtitle" id="followRequestsTitle">طلبات المتابعة</h2>
+        <p class="field-hint">عند تفعيل الحساب المحمي تصل طلبات المتابعة هنا لتوافق عليها أو ترفضها.</p>
+        <div id="followRequests"><p class="field-hint">جارٍ تحميل الطلبات...</p></div>
+        <p class="form-message" id="followRequestsMessage" role="status" aria-live="polite"></p>
+      </section>
 
       <hr class="settings-divider" />
 

@@ -6,6 +6,7 @@ const removeAvatarButton = document.querySelector('#removeAvatar');
 const displayNameInput = document.querySelector('#displayName');
 const bioInput = document.querySelector('#bio');
 const bioCount = document.querySelector('#bioCount');
+const isProtectedInput = document.querySelector('#isProtected');
 const saveProfileButton = document.querySelector('#saveProfile');
 const profileMessage = document.querySelector('#profileMessage');
 const passwordForm = document.querySelector('#passwordForm');
@@ -113,7 +114,7 @@ profileForm.addEventListener('submit', async (event) => {
   saveProfileButton.textContent = 'جارٍ الحفظ...';
   profileMessage.textContent = '';
   try {
-    const body = { displayName, bio };
+    const body = { displayName, bio, isProtected: Boolean(isProtectedInput?.checked) };
     const file = avatarFile.files[0];
     if (file) Object.assign(body, await uploadAvatar(file));
     else if (avatarRemoved) body.avatarUrl = null;
@@ -220,11 +221,76 @@ async function init() {
     intro.textContent = `هذه صفحة @${currentUser.username}. عدّل صورتك ونبذتك واسمك الظاهر، وستظهر على صفحتك ومنشوراتك.`;
     displayNameInput.value = currentUser.displayName || '';
     bioInput.value = currentUser.bio || '';
+    if (isProtectedInput) isProtectedInput.checked = Boolean(currentUser.isProtected);
+    loadFollowRequests();
     updateBioCount();
     renderAvatar();
     profileForm.hidden = false;
   } catch {
     intro.textContent = 'تعذر تحميل بياناتك. حدّث الصفحة وحاول مجددًا.';
+  }
+}
+
+async function loadFollowRequests() {
+  const host = document.querySelector('#followRequests');
+  const message = document.querySelector('#followRequestsMessage');
+  if (!host) return;
+  try {
+    const response = await fetch('/api/auth/follow-requests', {
+      headers: { Accept: 'application/json' }, credentials: 'same-origin'
+    });
+    const data = await response.json().catch(() => ({}));
+    if (!response.ok) throw new Error(data.error || 'تعذر تحميل طلبات المتابعة.');
+    host.replaceChildren();
+    if (!(data.requests || []).length) {
+      const empty = document.createElement('p');
+      empty.className = 'field-hint';
+      empty.textContent = 'لا طلبات متابعة معلّقة.';
+      host.append(empty);
+      return;
+    }
+    for (const request of data.requests) {
+      const row = document.createElement('div');
+      row.className = 'follow-request-row';
+      const link = document.createElement('a');
+      link.href = `/u/${encodeURIComponent(request.user.username)}`;
+      link.textContent = `${request.user.displayName || request.user.username} (@${request.user.username})`;
+      const approve = document.createElement('button');
+      approve.type = 'button';
+      approve.className = 'button button-small button-primary';
+      approve.textContent = 'موافقة';
+      const reject = document.createElement('button');
+      reject.type = 'button';
+      reject.className = 'button button-small button-outline';
+      reject.textContent = 'رفض';
+      const act = async (action, button) => {
+        approve.disabled = true;
+        reject.disabled = true;
+        try {
+          const res = await fetch(`/api/auth/follow-requests/${encodeURIComponent(request.user.id)}/${action}`, {
+            method: 'POST', credentials: 'same-origin', headers: { Accept: 'application/json' }
+          });
+          const result = await res.json().catch(() => ({}));
+          if (!res.ok) throw new Error(result.error || 'تعذر تنفيذ الإجراء.');
+          showMessage(message, action === 'approve' ? 'تمت الموافقة على طلب المتابعة.' : 'تم رفض طلب المتابعة.');
+          await loadFollowRequests();
+        } catch (error) {
+          approve.disabled = false;
+          reject.disabled = false;
+          showMessage(message, error.message || 'تعذر تنفيذ الإجراء.', true);
+        }
+      };
+      approve.addEventListener('click', () => act('approve', approve));
+      reject.addEventListener('click', () => act('reject', reject));
+      row.append(link, approve, reject);
+      host.append(row);
+    }
+  } catch (error) {
+    host.replaceChildren();
+    const failed = document.createElement('p');
+    failed.className = 'field-hint';
+    failed.textContent = error.message || 'تعذر تحميل طلبات المتابعة.';
+    host.append(failed);
   }
 }
 
