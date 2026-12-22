@@ -28,8 +28,10 @@ const RESERVED_USERNAMES = new Set([
   'u', 'user', 'users', 'profile', 'account', 'settings', '3bot', 'blog',
   'support', 'help', 'about', 'privacy', 'terms', 'health', 'root', 'system'
 ]);
-const MAX_CONTENT_LENGTH = 100000;
-const JSON_BODY_LIMIT = '2mb';
+export const MAX_CONTENT_LENGTH = 1000000;
+// 1M UTF-16 code units of Arabic/emoji text are ~2MB of UTF-8 (more when
+// JSON-escaped); 8mb admits the full text limit while still capping bodies.
+export const JSON_BODY_LIMIT = '8mb';
 export const SITE_ORIGIN = 'https://3bot-blog.vercel.app';
 
 // A browser navigation to an unknown path gets the Arabic 404 page; API and
@@ -43,10 +45,13 @@ export function wantsHtmlNotFound(pathname, acceptHeader) {
 
 export const POST_EXCERPT_CHARS = 1000;
 
-export function encodePostCursor(createdAt, id) {
+// Feed cursors also carry the item kind: reposts (rank 1) sort ahead of
+// posts (rank 0) at the same timestamp, then by their own row id.
+export function encodePostCursor(createdAt, id, kind = 'post') {
   const ms = createdAt instanceof Date ? createdAt.getTime() : Date.parse(createdAt);
   if (!Number.isFinite(ms) || !/^\d{1,20}$/.test(String(id))) return null;
-  return Buffer.from(JSON.stringify({ c: ms, i: String(id) }), 'utf8').toString('base64url');
+  const k = kind === 'repost' ? 'r' : 'p';
+  return Buffer.from(JSON.stringify({ c: ms, i: String(id), k }), 'utf8').toString('base64url');
 }
 
 export function decodePostCursor(cursor) {
@@ -54,7 +59,8 @@ export function decodePostCursor(cursor) {
   try {
     const data = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8'));
     if (!Number.isFinite(data?.c) || data.c < 0 || !/^\d{1,20}$/.test(String(data?.i))) return null;
-    return { createdAtMs: data.c, id: String(data.i) };
+    if (data.k !== undefined && !['p', 'r'].includes(data.k)) return null;
+    return { createdAtMs: data.c, id: String(data.i), kind: data.k === 'r' ? 'repost' : 'post' };
   } catch {
     return null;
   }
@@ -146,10 +152,53 @@ export function postPath(id) {
   return /^\d{1,20}$/.test(String(id)) ? `/p/${id}` : null;
 }
 
-export function isPostVisibleTo(row, { isOwner = false, isAdmin = false } = {}) {
+export function isPostVisibleTo(row, { isOwner = false, isAdmin = false, isApprovedFollower = false } = {}) {
   if (!row) return false;
   if ((Number(row.isHidden) || Number(row.authorBanned)) && !isOwner && !isAdmin) return false;
+  if (Number(row.authorProtected) && !isOwner && !isAdmin && !isApprovedFollower) return false;
   return true;
+}
+
+// --- Social interactions / protected accounts (pure, unit-tested) ---
+
+// Who may see a protected account's content (posts, replies, media,
+// profile details): the owner, the admin, and approved followers only.
+export function canViewAuthorContent({ isProtected = false, isOwner = false, isAdmin = false, isApprovedFollower = false } = {}) {
+  if (!isProtected) return true;
+  return Boolean(isOwner || isAdmin || isApprovedFollower);
+}
+
+// Following a public account is approved immediately; following a
+// protected account only creates a pending request.
+export function followStatusForTarget(isProtected) {
+  return isProtected ? 'pending' : 'approved';
+}
+
+export function followStateFor({ isSelf = false, status = null } = {}) {
+  if (isSelf) return 'self';
+  if (status === 'approved') return 'following';
+  if (status === 'pending') return 'pending';
+  return 'none';
+}
+
+// Repost/quote decision: a protected author's post can never be reposted
+// or quoted, by anyone (owner and approved followers included), so
+// protected content cannot be carried into public feeds. Existing
+// reposts/quotes of a post whose author later protects the account are
+// filtered out / replaced with an unavailable placeholder at read time.
+export function canRepostOrQuote(row) {
+  if (!row) return false;
+  if (Number(row.isHidden) || Number(row.authorBanned)) return false;
+  if (Number(row.authorProtected)) return false;
+  if ((row.parentPostId ?? row.parent_post_id) != null) return false;
+  return true;
+}
+
+export function validateQuoteContent(content) {
+  const text = String(content || '').trim();
+  if (!text) return 'اكتب تعليقك على الاقتباس أولًا.';
+  if (text.length > MAX_CONTENT_LENGTH) return 'النص أطول من الحد المسموح. اختصر التعليق ثم حاول مجددًا.';
+  return null;
 }
 
 // Replies are posts with a parent. A reply is only as visible as its whole
@@ -161,7 +210,11 @@ export function isReplyPost(row) {
 
 export function isPostChainVisibleTo(chain, { isAdmin = false } = {}) {
   if (!Array.isArray(chain) || !chain.length) return false;
-  return chain.every((row) => isPostVisibleTo(row, { isOwner: Boolean(row.isOwner), isAdmin }));
+  return chain.every((row) => isPostVisibleTo(row, {
+    isOwner: Boolean(row.isOwner),
+    isAdmin,
+    isApprovedFollower: Boolean(row.isApprovedFollower)
+  }));
 }
 
 // Shared creation validation. Replies accept text and/or one image/video,
@@ -527,6 +580,7 @@ async function initializeSchema(db) {
     password_hash VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NOT NULL,
     recovery_code_hash VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL,
     session_version INT UNSIGNED NOT NULL DEFAULT 0,
+    is_protected TINYINT(1) NOT NULL DEFAULT 0,
     is_banned TINYINT(1) NOT NULL DEFAULT 0,
     banned_at TIMESTAMP NULL DEFAULT NULL,
     ban_reason VARCHAR(300) NULL,
@@ -537,6 +591,7 @@ async function initializeSchema(db) {
     id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
     author_id BIGINT UNSIGNED NULL,
     parent_post_id BIGINT UNSIGNED NULL,
+    quoted_post_id BIGINT UNSIGNED NULL,
     post_type ENUM('text','image','video','poll') NOT NULL,
     content MEDIUMTEXT NOT NULL,
     media_url VARCHAR(512) NULL,
@@ -605,10 +660,47 @@ async function initializeSchema(db) {
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
     INDEX idx_audit_created (created_at)
   ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
+  // Social interactions. Foreign keys cascade so deleting a post or an
+  // account removes its likes/reposts/follows with it. quoted_post_id has
+  // deliberately no FK: a quote survives its original as an unavailable
+  // placeholder instead of being deleted or silently unlinked.
+  await db.query(`CREATE TABLE IF NOT EXISTS post_likes (
+    post_id BIGINT UNSIGNED NOT NULL,
+    user_id BIGINT UNSIGNED NOT NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (post_id, user_id),
+    INDEX idx_post_likes_user (user_id, created_at),
+    CONSTRAINT fk_post_likes_post FOREIGN KEY (post_id) REFERENCES posts(id) ON DELETE CASCADE,
+    CONSTRAINT fk_post_likes_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
+  await db.query(`CREATE TABLE IF NOT EXISTS post_reposts (
+    id BIGINT UNSIGNED NOT NULL AUTO_INCREMENT PRIMARY KEY,
+    post_id BIGINT UNSIGNED NOT NULL,
+    user_id BIGINT UNSIGNED NOT NULL,
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    UNIQUE KEY uq_post_reposts_user_post (user_id, post_id),
+    INDEX idx_post_reposts_post (post_id),
+    INDEX idx_post_reposts_user_created (user_id, created_at, id),
+    INDEX idx_post_reposts_created (created_at, id),
+    CONSTRAINT fk_post_reposts_post FOREIGN KEY (post_id) REFERENCES posts(id) ON DELETE CASCADE,
+    CONSTRAINT fk_post_reposts_user FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
+  await db.query(`CREATE TABLE IF NOT EXISTS follows (
+    follower_id BIGINT UNSIGNED NOT NULL,
+    following_id BIGINT UNSIGNED NOT NULL,
+    status ENUM('pending','approved') NOT NULL DEFAULT 'approved',
+    created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    PRIMARY KEY (follower_id, following_id),
+    INDEX idx_follows_following_status (following_id, status, created_at),
+    INDEX idx_follows_follower_status (follower_id, status, created_at),
+    CONSTRAINT fk_follows_follower FOREIGN KEY (follower_id) REFERENCES users(id) ON DELETE CASCADE,
+    CONSTRAINT fk_follows_following FOREIGN KEY (following_id) REFERENCES users(id) ON DELETE CASCADE
+  ) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4 COLLATE=utf8mb4_unicode_ci`);
   await ensureMediaPublicIdColumn(db);
   await ensureIsHiddenColumn(db);
   await ensureAuthorIdColumn(db);
   await ensureParentPostIdColumn(db);
+  await ensureQuotedPostIdColumn(db);
   await ensureUserProfileColumns(db);
   await ensureContentColumnType(db);
   await ensurePostIndexes(db);
@@ -627,11 +719,25 @@ async function ensureParentPostIdColumn(db) {
   }
 }
 
+async function ensureQuotedPostIdColumn(db) {
+  const [rows] = await db.query(
+    `SELECT COUNT(*) AS count
+     FROM information_schema.COLUMNS
+     WHERE TABLE_SCHEMA = DATABASE()
+       AND TABLE_NAME = 'posts'
+       AND COLUMN_NAME = 'quoted_post_id'`
+  );
+  if (Number(rows[0]?.count || 0) === 0) {
+    await db.query('ALTER TABLE posts ADD COLUMN quoted_post_id BIGINT UNSIGNED NULL');
+  }
+}
+
 async function ensurePostIndexes(db) {
   const indexes = [
     ['idx_posts_visible_created', '(is_hidden, created_at, id)'],
     ['idx_posts_author_created_id', '(author_id, created_at, id)'],
-    ['idx_posts_parent_created_id', '(parent_post_id, created_at, id)']
+    ['idx_posts_parent_created_id', '(parent_post_id, created_at, id)'],
+    ['idx_posts_quoted', '(quoted_post_id)']
   ];
   for (const [name, columns] of indexes) {
     const [rows] = await db.query(
@@ -705,6 +811,7 @@ async function ensureUserProfileColumns(db) {
     ['avatar_public_id', 'VARCHAR(255) NULL'],
     ['recovery_code_hash', 'VARCHAR(255) CHARACTER SET utf8mb4 COLLATE utf8mb4_bin NULL'],
     ['session_version', 'INT UNSIGNED NOT NULL DEFAULT 0'],
+    ['is_protected', 'TINYINT(1) NOT NULL DEFAULT 0'],
     ['is_banned', 'TINYINT(1) NOT NULL DEFAULT 0'],
     ['banned_at', 'TIMESTAMP NULL DEFAULT NULL'],
     ['ban_reason', 'VARCHAR(300) NULL']
@@ -1131,11 +1238,14 @@ function isoOrNull(value) {
 
 // Shape of the self-service data export. Password/recovery hashes and other
 // users' data are deliberately excluded.
-export function buildAccountExport({ user, posts = [], votes = [], exportedAt = new Date() }) {
+export function buildAccountExport({ user, posts = [], votes = [], social = {}, exportedAt = new Date() }) {
   const shapePost = (post) => ({
     id: String(post.id),
     parentPostId: (post.parentPostId ?? post.parent_post_id) != null
       ? String(post.parentPostId ?? post.parent_post_id)
+      : null,
+    quotedPostId: (post.quotedPostId ?? post.quoted_post_id) != null
+      ? String(post.quotedPostId ?? post.quoted_post_id)
       : null,
     type: post.type ?? post.post_type,
     content: post.content,
@@ -1156,6 +1266,7 @@ export function buildAccountExport({ user, posts = [], votes = [], exportedAt = 
       displayName: user.displayName ?? user.display_name,
       bio: user.bio || '',
       avatarUrl: user.avatarUrl ?? user.avatar_url ?? null,
+      isProtected: Boolean(Number(user.isProtected ?? user.is_protected ?? 0)),
       createdAt: isoOrNull(user.createdAt ?? user.created_at)
     },
     posts: posts.filter((post) => !isReplyPost(post)).map(shapePost),
@@ -1164,6 +1275,24 @@ export function buildAccountExport({ user, posts = [], votes = [], exportedAt = 
       postId: String(vote.postId ?? vote.post_id),
       optionId: String(vote.optionId ?? vote.option_id),
       createdAt: isoOrNull(vote.createdAt ?? vote.created_at)
+    })),
+    likes: (social.likes || []).map((row) => ({
+      postId: String(row.postId ?? row.post_id),
+      createdAt: isoOrNull(row.createdAt ?? row.created_at)
+    })),
+    reposts: (social.reposts || []).map((row) => ({
+      postId: String(row.postId ?? row.post_id),
+      createdAt: isoOrNull(row.createdAt ?? row.created_at)
+    })),
+    following: (social.following || []).map((row) => ({
+      username: row.username,
+      status: row.status,
+      createdAt: isoOrNull(row.createdAt ?? row.created_at)
+    })),
+    followers: (social.followers || []).map((row) => ({
+      username: row.username,
+      status: row.status,
+      createdAt: isoOrNull(row.createdAt ?? row.created_at)
     }))
   };
 }
@@ -1213,6 +1342,7 @@ function publicUser(row) {
     avatarDisplayUrl: (row.avatarUrl ?? row.avatar_url)
       ? cloudinaryDisplayUrl(row.avatarUrl ?? row.avatar_url, 'image', 320)
       : null,
+    isProtected: Boolean(Number(row.isProtected ?? row.is_protected ?? 0)),
     createdAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : (row.createdAt ?? row.created_at ?? null)
   };
 }
@@ -1322,7 +1452,7 @@ async function loadCurrentUser(req) {
   const session = readUserSession(req);
   if (!session) return null;
   const [rows] = await pool.execute(
-    'SELECT id, username, display_name AS displayName, bio, avatar_url AS avatarUrl, session_version AS sessionVersion, is_banned AS isBanned, created_at AS createdAt FROM users WHERE id = ?',
+    'SELECT id, username, display_name AS displayName, bio, avatar_url AS avatarUrl, is_protected AS isProtected, session_version AS sessionVersion, is_banned AS isBanned, created_at AS createdAt FROM users WHERE id = ?',
     [String(session.sub)]
   );
   if (!rows.length) return null;
@@ -1346,6 +1476,36 @@ async function loadSessionBanState(req) {
   // Ban state is reported even when the token version is stale: banning bumps
   // session_version, so requiring a version match would hide the ban.
   return rows[0];
+}
+
+// Viewer identity for visibility decisions: the signed-in user (if any)
+// plus the separate admin session.
+async function loadViewer(req) {
+  const user = isUserAuthEnabled() ? await loadCurrentUser(req).catch(() => null) : null;
+  return { user, userId: user?.id || null, isAdmin: Boolean(readAdminSession(req)) };
+}
+
+// SQL fragment: rows whose author (userAlias) is public, is the viewer, or
+// has approved the viewer as a follower. Null for the admin (sees all).
+// Callers must append params in the order the fragment appears in the SQL.
+function protectedVisibleSql(userAlias, viewer) {
+  if (viewer?.isAdmin) return null;
+  const viewerId = viewer?.userId || null;
+  return {
+    sql: `(COALESCE(${userAlias}.is_protected, 0) = 0 OR ${userAlias}.id = ?
+      OR EXISTS (SELECT 1 FROM follows vf WHERE vf.follower_id = ? AND vf.following_id = ${userAlias}.id AND vf.status = 'approved'))`,
+    params: [viewerId, viewerId]
+  };
+}
+
+async function approvedFollowerOf(viewerId, authorId) {
+  if (!viewerId || !authorId) return false;
+  if (String(viewerId) === String(authorId)) return true;
+  const [rows] = await pool.execute(
+    "SELECT 1 AS ok FROM follows WHERE follower_id = ? AND following_id = ? AND status = 'approved'",
+    [String(viewerId), String(authorId)]
+  );
+  return rows.length > 0;
 }
 
 async function insertAudit(executor, entry) {
@@ -1634,6 +1794,20 @@ const accountDeleteLimiter = dbRateLimit({
   message: 'محاولات كثيرة لحذف الحساب. حاول مجددًا بعد 15 دقيقة.',
   keysFor: (req) => [`ip:${requestIp(req)}`, req.currentUser ? `user:${req.currentUser.id}` : null]
 });
+const socialActionLimiter = dbRateLimit({
+  scope: 'social-action',
+  windowMs: 15 * 60 * 1000,
+  limit: 120,
+  message: 'إجراءات كثيرة خلال فترة قصيرة. حاول مجددًا بعد قليل.',
+  keysFor: (req) => [`ip:${requestIp(req)}`, req.currentUser ? `user:${req.currentUser.id}` : null]
+});
+const quoteLimiter = dbRateLimit({
+  scope: 'create-quote',
+  windowMs: 15 * 60 * 1000,
+  limit: 12,
+  message: 'وصلت إلى حد الاقتباس المؤقت. حاول مجددًا بعد قليل.',
+  keysFor: (req) => [`ip:${requestIp(req)}`, req.currentUser ? `user:${req.currentUser.id}` : null]
+});
 app.use('/api/', apiLimiter);
 
 // Media uploads go straight from the browser to Cloudinary with a signed
@@ -1659,8 +1833,17 @@ function mapPost(post, optionsByPost, { excerpt = true } = {}) {
   return {
     id: String(post.id),
     parentPostId: post.parentPostId != null ? String(post.parentPostId) : null,
+    quotedPostId: post.quotedPostId != null ? String(post.quotedPostId) : null,
+    quotedPost: post.quotedPost || null,
     isReply: post.parentPostId != null,
     replyCount: Number(post.replyCount || 0),
+    likeCount: Number(post.likeCount || 0),
+    likedByViewer: Boolean(Number(post.likedByViewer || 0)),
+    repostCount: Number(post.repostCount || 0),
+    repostedByViewer: Boolean(Number(post.repostedByViewer || 0)),
+    quoteCount: Number(post.quoteCount || 0),
+    repostedBy: post.repostedBy || null,
+    repostedAt: post.repostedAt instanceof Date ? post.repostedAt.toISOString() : (post.repostedAt || null),
     type,
     content: text,
     contentTruncated: truncated,
@@ -1678,17 +1861,104 @@ function mapPost(post, optionsByPost, { excerpt = true } = {}) {
           username: post.authorUsername,
           displayName: post.authorDisplayName,
           avatarUrl: post.authorAvatarUrl || null,
-          avatarDisplayUrl: post.authorAvatarUrl ? cloudinaryDisplayUrl(post.authorAvatarUrl, 'image', 160) : null
+          avatarDisplayUrl: post.authorAvatarUrl ? cloudinaryDisplayUrl(post.authorAvatarUrl, 'image', 160) : null,
+          isProtected: Boolean(Number(post.authorProtected || 0))
         }
       : null,
     options: optionsByPost.get(String(post.id)) || []
   };
 }
 
+// Columns every post row carries, including social counters and the
+// viewer's own like/repost state. Count subqueries that could leak the
+// existence of protected replies/quotes are viewer-filtered; plain
+// like/repost totals reveal nothing about who acted.
+function postSelectSql(viewer, { countAllReplies = false } = {}) {
+  const params = [];
+  const viewerId = viewer?.userId || null;
+  const replyProtected = countAllReplies ? null : protectedVisibleSql('rru', viewer);
+  const quoteProtected = protectedVisibleSql('qqu', viewer);
+  const replyCountSql = countAllReplies
+    ? '(SELECT COUNT(*) FROM posts rp WHERE rp.parent_post_id = p.id)'
+    : `(SELECT COUNT(*) FROM posts rp
+        LEFT JOIN users rru ON rru.id = rp.author_id
+        WHERE rp.parent_post_id = p.id AND rp.is_hidden = 0
+          AND (rp.author_id IS NULL OR COALESCE(rru.is_banned, 0) = 0)
+          ${replyProtected ? `AND (rp.author_id IS NULL OR ${replyProtected.sql})` : ''})`;
+  if (replyProtected) params.push(...replyProtected.params);
+  const quoteCountSql = `(SELECT COUNT(*) FROM posts qp2
+        LEFT JOIN users qqu ON qqu.id = qp2.author_id
+        WHERE qp2.quoted_post_id = p.id AND qp2.is_hidden = 0
+          AND (qp2.author_id IS NULL OR COALESCE(qqu.is_banned, 0) = 0)
+          ${quoteProtected ? `AND (qp2.author_id IS NULL OR ${quoteProtected.sql})` : ''})`;
+  if (quoteProtected) params.push(...quoteProtected.params);
+  params.push(viewerId, viewerId);
+  const sql = `p.id, p.parent_post_id AS parentPostId, p.quoted_post_id AS quotedPostId,
+            p.post_type AS type, p.content, p.media_url AS mediaUrl,
+            p.created_at AS createdAt, p.is_hidden AS isHidden,
+            p.author_id AS authorId, u.username AS authorUsername,
+            u.display_name AS authorDisplayName, u.avatar_url AS authorAvatarUrl,
+            COALESCE(u.is_banned, 0) AS authorBanned,
+            COALESCE(u.is_protected, 0) AS authorProtected,
+            ${replyCountSql} AS replyCount,
+            (SELECT COUNT(*) FROM post_likes pl WHERE pl.post_id = p.id) AS likeCount,
+            (SELECT COUNT(*) FROM post_reposts pr WHERE pr.post_id = p.id) AS repostCount,
+            ${quoteCountSql} AS quoteCount,
+            EXISTS (SELECT 1 FROM post_likes plv WHERE plv.post_id = p.id AND plv.user_id = ?) AS likedByViewer,
+            EXISTS (SELECT 1 FROM post_reposts prv WHERE prv.post_id = p.id AND prv.user_id = ?) AS repostedByViewer`;
+  return { sql, params };
+}
+
+// Attach poll options and the embedded quoted post (or an unavailable
+// placeholder when the original is deleted, hidden, banned, or its author
+// has since protected the account and the viewer is not approved).
+async function enrichPosts(rows, viewer, { excerpt = true } = {}) {
+  if (!rows.length) return [];
+  const ids = [...new Set(rows.map((post) => String(post.id)))];
+  const [options] = await pool.query(
+    `SELECT id, post_id AS postId, option_label AS label, votes_count AS votes
+     FROM poll_options WHERE post_id IN (?) ORDER BY id`,
+    [ids]
+  );
+  const optionsByPost = new Map();
+  for (const option of options) {
+    const key = String(option.postId);
+    if (!optionsByPost.has(key)) optionsByPost.set(key, []);
+    optionsByPost.get(key).push({ id: String(option.id), label: option.label, votes: Number(option.votes) });
+  }
+  const quotedIds = [...new Set(rows.map((post) => post.quotedPostId).filter((id) => id != null).map(String))];
+  const quotedById = new Map();
+  if (quotedIds.length) {
+    const select = postSelectSql(viewer);
+    const [quotedRows] = await pool.query(
+      `SELECT ${select.sql} FROM posts p LEFT JOIN users u ON u.id = p.author_id WHERE p.id IN (?)`,
+      [...select.params, quotedIds]
+    );
+    for (const row of quotedRows) {
+      const isOwner = Boolean(viewer?.userId && row.authorId != null && String(viewer.userId) === String(row.authorId));
+      const approved = row.authorProtected && !isOwner && !viewer?.isAdmin
+        ? await approvedFollowerOf(viewer?.userId, row.authorId)
+        : false;
+      if (!isPostVisibleTo(row, { isOwner, isAdmin: Boolean(viewer?.isAdmin), isApprovedFollower: approved })) continue;
+      const embedded = mapPost(row, optionsByPost, { excerpt: true });
+      embedded.quotedPost = null;
+      quotedById.set(String(row.id), embedded);
+    }
+  }
+  return rows.map((post) => {
+    const mapped = mapPost(post, optionsByPost, { excerpt });
+    if (post.quotedPostId != null) {
+      mapped.quotedPost = quotedById.get(String(post.quotedPostId)) || { unavailable: true };
+    }
+    return mapped;
+  });
+}
+
 // Post lists. By default only top-level posts are returned, so replies
 // never appear in the home feed or on a profile as standalone posts.
 // parentId lists one post's direct replies (oldest first); includeReplies
-// is for the admin list and the account export.
+// is for the admin list and the account export. Protected authors' posts
+// are filtered for viewers who are not the owner/admin/approved follower.
 async function loadPostsWithOptions(limit, {
   includeHidden = false,
   authorId = null,
@@ -1697,7 +1967,8 @@ async function loadPostsWithOptions(limit, {
   parentId = null,
   includeReplies = false,
   ascending = false,
-  countAllReplies = false
+  countAllReplies = false,
+  viewer = { userId: null, isAdmin: false }
 } = {}) {
   const conditions = [];
   const params = [];
@@ -1705,6 +1976,16 @@ async function loadPostsWithOptions(limit, {
     conditions.push('p.is_hidden = 0');
     // A banned author's posts disappear from public views but stay for admin.
     conditions.push('(p.author_id IS NULL OR COALESCE(u.is_banned, 0) = 0)');
+  }
+  const protectedFilter = protectedVisibleSql('u', viewer);
+  if (protectedFilter && !includeHidden) {
+    conditions.push(`(p.author_id IS NULL OR ${protectedFilter.sql})`);
+    params.push(...protectedFilter.params);
+  } else if (protectedFilter && includeHidden && !viewer.isAdmin) {
+    // Owner/admin profile and export views: the owner passes the filter
+    // for their own posts; anyone else's protected posts stay out.
+    conditions.push(`(p.author_id IS NULL OR ${protectedFilter.sql})`);
+    params.push(...protectedFilter.params);
   }
   if (parentId != null) {
     conditions.push('p.parent_post_id = ?');
@@ -1724,44 +2005,139 @@ async function loadPostsWithOptions(limit, {
   }
   const whereSql = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
   const direction = ascending ? 'ASC' : 'DESC';
-  // Direct-reply count shown on cards. Public counts exclude hidden replies
-  // and banned authors, matching what the replies list itself shows.
-  const replyCountSql = countAllReplies
-    ? '(SELECT COUNT(*) FROM posts r WHERE r.parent_post_id = p.id)'
-    : `(SELECT COUNT(*) FROM posts r
-        LEFT JOIN users ru ON ru.id = r.author_id
-        WHERE r.parent_post_id = p.id AND r.is_hidden = 0
-          AND (r.author_id IS NULL OR COALESCE(ru.is_banned, 0) = 0))`;
+  const select = postSelectSql(viewer, { countAllReplies });
   const [rows] = await pool.query(
-    `SELECT p.id, p.parent_post_id AS parentPostId, p.post_type AS type, p.content, p.media_url AS mediaUrl,
-            p.created_at AS createdAt, p.is_hidden AS isHidden,
-            p.author_id AS authorId, u.username AS authorUsername,
-            u.display_name AS authorDisplayName, u.avatar_url AS authorAvatarUrl,
-            ${replyCountSql} AS replyCount
+    `SELECT ${select.sql}
      FROM posts p
      LEFT JOIN users u ON u.id = p.author_id
      ${whereSql}
      ORDER BY p.created_at ${direction}, p.id ${direction} LIMIT ?`,
-    [...params, limit + 1]
+    [...select.params, ...params, limit + 1]
   );
   const hasMore = rows.length > limit;
   const posts = hasMore ? rows.slice(0, limit) : rows;
   const last = posts[posts.length - 1];
   const nextCursor = hasMore && last ? encodePostCursor(last.createdAt, last.id) : null;
   if (!posts.length) return { posts: [], nextCursor: null };
-  const ids = posts.map((post) => post.id);
-  const [options] = await pool.query(
-    `SELECT id, post_id AS postId, option_label AS label, votes_count AS votes
-     FROM poll_options WHERE post_id IN (?) ORDER BY id`,
-    [ids]
-  );
-  const optionsByPost = new Map();
-  for (const option of options) {
-    const key = String(option.postId);
-    if (!optionsByPost.has(key)) optionsByPost.set(key, []);
-    optionsByPost.get(key).push({ id: String(option.id), label: option.label, votes: Number(option.votes) });
+  return { posts: await enrichPosts(posts, viewer, { excerpt }), nextCursor };
+}
+
+// Home/profile feed: top-level posts merged with reposts, newest activity
+// first. authorId restricts to one profile (their posts and their
+// reposts). A repost whose original author has since protected the
+// account (or been banned/hidden) is filtered for unapproved viewers, so
+// reposts can never leak protected content.
+async function loadFeedWithReposts(limit, { cursor = null, authorId = null, viewer = { userId: null, isAdmin: false }, includeHiddenPosts = false } = {}) {
+  const fetchLimit = limit + 1;
+  const cursorRank = cursor?.kind === 'repost' ? 1 : 0;
+  const cursorDate = cursor ? new Date(cursor.createdAtMs) : null;
+
+  const postConditions = ['p.parent_post_id IS NULL'];
+  if (!includeHiddenPosts) {
+    postConditions.push('p.is_hidden = 0', '(p.author_id IS NULL OR COALESCE(u.is_banned, 0) = 0)');
   }
-  return { posts: posts.map((post) => mapPost(post, optionsByPost, { excerpt })), nextCursor };
+  const postParams = [];
+  const postProtected = protectedVisibleSql('u', viewer);
+  if (postProtected) {
+    postConditions.push(`(p.author_id IS NULL OR ${postProtected.sql})`);
+    postParams.push(...postProtected.params);
+  }
+  if (authorId != null) {
+    postConditions.push('p.author_id = ?');
+    postParams.push(String(authorId));
+  }
+  if (cursor) {
+    // Posts rank below reposts at the same timestamp.
+    if (cursorRank === 1) {
+      postConditions.push('(p.created_at < ? OR p.created_at = ?)');
+      postParams.push(cursorDate, cursorDate);
+    } else {
+      postConditions.push('(p.created_at < ? OR (p.created_at = ? AND p.id < ?))');
+      postParams.push(cursorDate, cursorDate, cursor.id);
+    }
+  }
+  const postSelect = postSelectSql(viewer);
+  const [postRows] = await pool.query(
+    `SELECT ${postSelect.sql}
+     FROM posts p LEFT JOIN users u ON u.id = p.author_id
+     WHERE ${postConditions.join(' AND ')}
+     ORDER BY p.created_at DESC, p.id DESC LIMIT ?`,
+    [...postSelect.params, ...postParams, fetchLimit]
+  );
+
+  const repostConditions = ['p.is_hidden = 0', 'p.parent_post_id IS NULL',
+    '(p.author_id IS NULL OR COALESCE(u.is_banned, 0) = 0)',
+    'COALESCE(ru.is_banned, 0) = 0'];
+  const repostParams = [];
+  const originalProtected = protectedVisibleSql('u', viewer);
+  if (originalProtected) {
+    repostConditions.push(`(p.author_id IS NULL OR ${originalProtected.sql})`);
+    repostParams.push(...originalProtected.params);
+  }
+  const reposterProtected = protectedVisibleSql('ru', viewer);
+  if (reposterProtected) {
+    repostConditions.push(reposterProtected.sql);
+    repostParams.push(...reposterProtected.params);
+  }
+  if (authorId != null) {
+    repostConditions.push('r.user_id = ?');
+    repostParams.push(String(authorId));
+  }
+  if (cursor) {
+    if (cursorRank === 1) {
+      repostConditions.push('(r.created_at < ? OR (r.created_at = ? AND r.id < ?))');
+      repostParams.push(cursorDate, cursorDate, cursor.id);
+    } else {
+      repostConditions.push('r.created_at < ?');
+      repostParams.push(cursorDate);
+    }
+  }
+  const repostSelect = postSelectSql(viewer);
+  const [repostRows] = await pool.query(
+    `SELECT ${repostSelect.sql},
+            r.id AS repostRowId, r.created_at AS repostedAt,
+            ru.id AS reposterId, ru.username AS reposterUsername,
+            ru.display_name AS reposterDisplayName, ru.avatar_url AS reposterAvatarUrl,
+            COALESCE(ru.is_protected, 0) AS reposterProtected
+     FROM post_reposts r
+     JOIN posts p ON p.id = r.post_id
+     LEFT JOIN users u ON u.id = p.author_id
+     JOIN users ru ON ru.id = r.user_id
+     WHERE ${repostConditions.join(' AND ')}
+     ORDER BY r.created_at DESC, r.id DESC LIMIT ?`,
+    [...repostSelect.params, ...repostParams, fetchLimit]
+  );
+
+  const items = [
+    ...postRows.map((row) => ({ row, kind: 'post', at: new Date(row.createdAt).getTime(), sortId: Number(row.id) })),
+    ...repostRows.map((row) => ({
+      row: {
+        ...row,
+        repostedBy: {
+          id: String(row.reposterId),
+          username: row.reposterUsername,
+          displayName: row.reposterDisplayName,
+          avatarUrl: row.reposterAvatarUrl || null,
+          avatarDisplayUrl: row.reposterAvatarUrl ? cloudinaryDisplayUrl(row.reposterAvatarUrl, 'image', 160) : null,
+          isProtected: Boolean(Number(row.reposterProtected || 0))
+        }
+      },
+      kind: 'repost',
+      at: new Date(row.repostedAt).getTime(),
+      sortId: Number(row.repostRowId)
+    }))
+  ].sort((a, b) => (b.at - a.at)
+    || ((b.kind === 'repost' ? 1 : 0) - (a.kind === 'repost' ? 1 : 0))
+    || (b.sortId - a.sortId));
+
+  const page = items.slice(0, limit);
+  const hasMore = items.length > limit;
+  const last = page[page.length - 1];
+  const nextCursor = hasMore && last
+    ? encodePostCursor(new Date(last.at), last.sortId, last.kind)
+    : null;
+  const posts = await enrichPosts(page.map((item) => item.row), viewer, { excerpt: true });
+  return { posts, nextCursor };
 }
 
 // Shared ?limit=&cursor= parsing for post lists. Defaults keep the previous
@@ -1841,7 +2217,7 @@ app.post('/api/auth/register', registerLimiter, requireTurnstile, async (req, re
       'INSERT INTO users (username, display_name, password_hash, recovery_code_hash) VALUES (?, ?, ?, ?)',
       [username, displayName, passwordHash, recoveryCodeHash]
     );
-    const user = { id: String(result.insertId), username, displayName, bio: '', avatarUrl: null };
+    const user = { id: String(result.insertId), username, displayName, bio: '', avatarUrl: null, isProtected: false };
     const token = signSession({ role: 'user', sub: user.id, sv: 0, exp: Date.now() + USER_SESSION_MAX_AGE_MS });
     setUserSessionCookie(req, res, token);
     res.status(201).json({ user, recoveryCode });
@@ -1862,7 +2238,7 @@ app.post('/api/auth/login', userLoginLimiter, async (req, res) => {
   }
   try {
     const [rows] = await pool.execute(
-      'SELECT id, username, display_name AS displayName, password_hash AS passwordHash, session_version AS sessionVersion, is_banned AS isBanned, created_at AS createdAt FROM users WHERE username = ?',
+      'SELECT id, username, display_name AS displayName, bio, avatar_url AS avatarUrl, is_protected AS isProtected, password_hash AS passwordHash, session_version AS sessionVersion, is_banned AS isBanned, created_at AS createdAt FROM users WHERE username = ?',
       [username]
     );
     const row = rows[0] || null;
@@ -2003,6 +2379,11 @@ app.patch('/api/auth/profile', requireUser, async (req, res) => {
     return res.status(400).json({ error: 'النبذة يجب ألا تتجاوز 300 حرف.' });
   }
   const hasAvatarField = Object.prototype.hasOwnProperty.call(req.body || {}, 'avatarUrl');
+  const hasProtectedField = Object.prototype.hasOwnProperty.call(req.body || {}, 'isProtected');
+  if (hasProtectedField && typeof req.body.isProtected !== 'boolean') {
+    return res.status(400).json({ error: 'قيمة حماية الحساب غير صالحة.' });
+  }
+  const isProtected = hasProtectedField ? req.body.isProtected : Boolean(req.currentUser.isProtected);
   const ownerKey = `user:${req.currentUser.id}`;
   let avatarUrl;
   let avatarPublicId;
@@ -2036,15 +2417,23 @@ app.patch('/api/auth/profile', requireUser, async (req, res) => {
         return res.status(400).json({ error: 'هذه الصورة لا تتبع حسابك أو سبق استخدامها. ارفعها مجددًا.' });
       }
       await connection.execute(
-        'UPDATE users SET display_name = ?, bio = ?, avatar_url = ?, avatar_public_id = ? WHERE id = ?',
-        [displayName, bio || null, avatarUrl, avatarPublicId, req.currentUser.id]
+        'UPDATE users SET display_name = ?, bio = ?, avatar_url = ?, avatar_public_id = ?, is_protected = ? WHERE id = ?',
+        [displayName, bio || null, avatarUrl, avatarPublicId, isProtected ? 1 : 0, req.currentUser.id]
       );
     } else {
       await connection.execute(
-        'UPDATE users SET display_name = ?, bio = ? WHERE id = ?',
-        [displayName, bio || null, req.currentUser.id]
+        'UPDATE users SET display_name = ?, bio = ?, is_protected = ? WHERE id = ?',
+        [displayName, bio || null, isProtected ? 1 : 0, req.currentUser.id]
       );
       avatarUrl = previous.avatarUrl || null;
+    }
+    if (!isProtected) {
+      // Turning protection off approves every pending follow request;
+      // turning it on leaves existing approved followers untouched.
+      await connection.execute(
+        "UPDATE follows SET status = 'approved' WHERE following_id = ? AND status = 'pending'",
+        [req.currentUser.id]
+      );
     }
     await connection.commit();
     connection.release();
@@ -2053,7 +2442,7 @@ app.patch('/api/auth/profile', requireUser, async (req, res) => {
       await releaseMediaAsset(previous.avatarPublicId, 'image');
     }
     res.json({
-      user: { ...req.currentUser, displayName, bio, avatarUrl: avatarUrl || null }
+      user: { ...req.currentUser, displayName, bio, avatarUrl: avatarUrl || null, isProtected }
     });
   } catch {
     if (connection) await connection.rollback().catch(() => {});
@@ -2066,11 +2455,32 @@ app.patch('/api/auth/profile', requireUser, async (req, res) => {
 app.get('/api/auth/export', requireUser, accountExportLimiter, async (req, res) => {
   try {
     const [userRows] = await pool.execute(
-      'SELECT id, username, display_name AS displayName, bio, avatar_url AS avatarUrl, created_at AS createdAt FROM users WHERE id = ?',
+      'SELECT id, username, display_name AS displayName, bio, avatar_url AS avatarUrl, is_protected AS isProtected, created_at AS createdAt FROM users WHERE id = ?',
       [req.currentUser.id]
     );
     if (!userRows.length) return res.status(404).json({ error: 'الحساب غير موجود.' });
-    const { posts } = await loadPostsWithOptions(1000, { authorId: req.currentUser.id, includeHidden: true, excerpt: false, includeReplies: true });
+    const { posts } = await loadPostsWithOptions(1000, {
+      authorId: req.currentUser.id, includeHidden: true, excerpt: false, includeReplies: true,
+      viewer: { userId: req.currentUser.id, isAdmin: false }
+    });
+    const [likes] = await pool.execute(
+      'SELECT post_id AS postId, created_at AS createdAt FROM post_likes WHERE user_id = ? ORDER BY created_at DESC LIMIT 1000',
+      [req.currentUser.id]
+    );
+    const [reposts] = await pool.execute(
+      'SELECT post_id AS postId, created_at AS createdAt FROM post_reposts WHERE user_id = ? ORDER BY created_at DESC LIMIT 1000',
+      [req.currentUser.id]
+    );
+    const [following] = await pool.execute(
+      `SELECT u.username, f.status, f.created_at AS createdAt FROM follows f
+       JOIN users u ON u.id = f.following_id WHERE f.follower_id = ? ORDER BY f.created_at DESC LIMIT 1000`,
+      [req.currentUser.id]
+    );
+    const [followers] = await pool.execute(
+      `SELECT u.username, f.status, f.created_at AS createdAt FROM follows f
+       JOIN users u ON u.id = f.follower_id WHERE f.following_id = ? ORDER BY f.created_at DESC LIMIT 1000`,
+      [req.currentUser.id]
+    );
     // Votes are keyed by the signed voter cookie, not the account; include
     // this browser's votes when the cookie is present.
     const voterId = verifyVoterCookie(parseCookies(req)[VOTER_COOKIE]);
@@ -2082,7 +2492,7 @@ app.get('/api/auth/export', requireUser, accountExportLimiter, async (req, res) 
       );
       votes = voteRows;
     }
-    const payload = buildAccountExport({ user: userRows[0], posts, votes });
+    const payload = buildAccountExport({ user: userRows[0], posts, votes, social: { likes, reposts, following, followers } });
     res.setHeader('Content-Disposition', `attachment; filename="3bot-blog-${req.currentUser.username}-export.json"`);
     res.type('application/json').send(JSON.stringify(payload, null, 2));
   } catch {
@@ -2186,46 +2596,249 @@ app.post('/api/auth/delete-account', requireUser, accountDeleteLimiter, async (r
   }
 });
 
+async function loadProfileTarget(username) {
+  if (!USERNAME_PATTERN.test(username)) return null;
+  const [rows] = await pool.execute(
+    'SELECT id, username, display_name AS displayName, bio, avatar_url AS avatarUrl, is_protected AS isProtected, is_banned AS isBanned, created_at AS createdAt FROM users WHERE username = ?',
+    [username]
+  );
+  return rows[0] || null;
+}
+
+async function followCounts(userId) {
+  const [[row]] = await pool.execute(
+    `SELECT
+       (SELECT COUNT(*) FROM follows f JOIN users u ON u.id = f.follower_id
+        WHERE f.following_id = ? AND f.status = 'approved' AND u.is_banned = 0) AS followerCount,
+       (SELECT COUNT(*) FROM follows f JOIN users u ON u.id = f.following_id
+        WHERE f.follower_id = ? AND f.status = 'approved' AND u.is_banned = 0) AS followingCount`,
+    [String(userId), String(userId)]
+  );
+  return {
+    followerCount: Number(row?.followerCount || 0),
+    followingCount: Number(row?.followingCount || 0)
+  };
+}
+
 app.get('/api/users/:username', async (req, res) => {
   const username = normalizeUsername(req.params.username);
-  if (!USERNAME_PATTERN.test(username)) {
-    return res.status(404).json({ error: 'هذا المستخدم غير موجود.' });
-  }
   try {
-    const [rows] = await pool.execute(
-      'SELECT id, username, display_name AS displayName, bio, avatar_url AS avatarUrl, is_banned AS isBanned, created_at AS createdAt FROM users WHERE username = ?',
-      [username]
-    );
-    if (!rows.length) return res.status(404).json({ error: 'هذا المستخدم غير موجود.' });
-    const profile = publicUser(rows[0]);
-    const currentUser = isUserAuthEnabled() ? await loadCurrentUser(req) : null;
-    const isOwner = Boolean(currentUser && currentUser.id === profile.id);
-    const isAdmin = Boolean(readAdminSession(req));
-    if (isBannedUserRow(rows[0]) && !isAdmin) {
+    const row = await loadProfileTarget(username);
+    if (!row) return res.status(404).json({ error: 'هذا المستخدم غير موجود.' });
+    const viewer = await loadViewer(req);
+    const isOwner = Boolean(viewer.userId && String(viewer.userId) === String(row.id));
+    if (isBannedUserRow(row) && !viewer.isAdmin) {
       return res.status(404).json({ error: 'هذا المستخدم غير موجود.' });
+    }
+    let followStatus = null;
+    if (viewer.userId && !isOwner) {
+      const [followRows] = await pool.execute(
+        'SELECT status FROM follows WHERE follower_id = ? AND following_id = ?',
+        [viewer.userId, String(row.id)]
+      );
+      followStatus = followRows[0]?.status || null;
+    }
+    const canViewContent = canViewAuthorContent({
+      isProtected: Boolean(Number(row.isProtected)),
+      isOwner,
+      isAdmin: viewer.isAdmin,
+      isApprovedFollower: followStatus === 'approved'
+    });
+    const profile = publicUser(row);
+    const counts = await followCounts(row.id);
+    if (!canViewContent) {
+      // Protected profile for everyone else: identity and lock only. No
+      // bio, join date, posts, counts, or lists leak.
+      return res.json({
+        user: { ...profile, bio: '', createdAt: null },
+        posts: [],
+        nextCursor: null,
+        postCount: 0,
+        followerCount: null,
+        followingCount: null,
+        followState: followStateFor({ isSelf: isOwner, status: followStatus }),
+        canViewContent: false,
+        isOwner,
+        viewer: viewer.user,
+        admin: viewer.isAdmin
+      });
     }
     const page = parsePostPageParams(req, 100, 100);
     if (!page) return res.status(400).json({ error: 'معاملات الترقيم غير صالحة.' });
-    const { posts, nextCursor } = await loadPostsWithOptions(page.limit, {
-      authorId: profile.id,
-      includeHidden: isOwner || isAdmin,
-      cursor: page.cursor
+    const { posts, nextCursor } = await loadFeedWithReposts(page.limit, {
+      authorId: String(row.id),
+      cursor: page.cursor,
+      viewer,
+      includeHiddenPosts: isOwner || viewer.isAdmin
     });
     const [[countRow]] = await pool.execute(
       'SELECT COUNT(*) AS count FROM posts WHERE author_id = ? AND is_hidden = 0 AND parent_post_id IS NULL',
-      [profile.id]
+      [String(row.id)]
     );
     res.json({
       user: profile,
       posts,
       nextCursor,
       postCount: Number(countRow?.count || 0),
+      followerCount: counts.followerCount,
+      followingCount: counts.followingCount,
+      followState: followStateFor({ isSelf: isOwner, status: followStatus }),
+      canViewContent: true,
       isOwner,
-      viewer: currentUser,
-      admin: isAdmin
+      viewer: viewer.user,
+      admin: viewer.isAdmin
     });
   } catch {
     res.status(500).json({ error: 'تعذر تحميل صفحة المستخدم الآن.' });
+  }
+});
+
+// Follow / unfollow / cancel-request toggle. Following a protected
+// account creates a pending request instead of an approved follow.
+app.post('/api/users/:username/follow', requireUser, socialActionLimiter, async (req, res) => {
+  const username = normalizeUsername(req.params.username);
+  try {
+    const target = await loadProfileTarget(username);
+    if (!target || isBannedUserRow(target)) {
+      return res.status(404).json({ error: 'هذا المستخدم غير موجود.' });
+    }
+    if (String(target.id) === String(req.currentUser.id)) {
+      return res.status(400).json({ error: 'لا يمكنك متابعة نفسك.' });
+    }
+    const [existing] = await pool.execute(
+      'SELECT status FROM follows WHERE follower_id = ? AND following_id = ?',
+      [req.currentUser.id, String(target.id)]
+    );
+    let status = null;
+    if (existing.length) {
+      await pool.execute(
+        'DELETE FROM follows WHERE follower_id = ? AND following_id = ?',
+        [req.currentUser.id, String(target.id)]
+      );
+    } else {
+      status = followStatusForTarget(Boolean(Number(target.isProtected)));
+      try {
+        await pool.execute(
+          'INSERT INTO follows (follower_id, following_id, status) VALUES (?, ?, ?)',
+          [req.currentUser.id, String(target.id), status]
+        );
+      } catch (error) {
+        if (error?.code !== 'ER_DUP_ENTRY') throw error;
+        const [rows] = await pool.execute(
+          'SELECT status FROM follows WHERE follower_id = ? AND following_id = ?',
+          [req.currentUser.id, String(target.id)]
+        );
+        status = rows[0]?.status || status;
+      }
+    }
+    const counts = await followCounts(target.id);
+    const canViewContent = canViewAuthorContent({
+      isProtected: Boolean(Number(target.isProtected)),
+      isApprovedFollower: status === 'approved'
+    });
+    res.json({
+      followState: followStateFor({ status }),
+      followerCount: canViewContent ? counts.followerCount : null,
+      followingCount: canViewContent ? counts.followingCount : null
+    });
+  } catch {
+    res.status(500).json({ error: 'تعذر تحديث المتابعة الآن.' });
+  }
+});
+
+// Follower/following lists. For a protected account the lists are profile
+// details: only the owner, admin, and approved followers may read them.
+// Entries are identity-only (name, username, avatar, lock), which is the
+// part that stays public for protected accounts.
+async function followList(req, res, direction) {
+  const username = normalizeUsername(req.params.username);
+  try {
+    const target = await loadProfileTarget(username);
+    if (!target) return res.status(404).json({ error: 'هذا المستخدم غير موجود.' });
+    const viewer = await loadViewer(req);
+    const isOwner = Boolean(viewer.userId && String(viewer.userId) === String(target.id));
+    if (isBannedUserRow(target) && !viewer.isAdmin) {
+      return res.status(404).json({ error: 'هذا المستخدم غير موجود.' });
+    }
+    const isApprovedFollower = await approvedFollowerOf(viewer.userId, target.id);
+    if (!canViewAuthorContent({
+      isProtected: Boolean(Number(target.isProtected)),
+      isOwner,
+      isAdmin: viewer.isAdmin,
+      isApprovedFollower
+    })) {
+      return res.status(403).json({ error: 'هذا حساب محمي. قوائم المتابِعين والمتابَعين متاحة للمتابعين المعتمدين فقط.' });
+    }
+    const limit = parsePageLimit(req.query?.limit, 100, 200);
+    if (limit === null) return res.status(400).json({ error: 'معاملات الترقيم غير صالحة.' });
+    const joinColumn = direction === 'followers' ? 'f.follower_id' : 'f.following_id';
+    const whereColumn = direction === 'followers' ? 'f.following_id' : 'f.follower_id';
+    const [rows] = await pool.query(
+      `SELECT u.id, u.username, u.display_name AS displayName, u.avatar_url AS avatarUrl,
+              u.is_protected AS isProtected
+       FROM follows f JOIN users u ON u.id = ${joinColumn}
+       WHERE ${whereColumn} = ? AND f.status = 'approved' AND u.is_banned = 0
+       ORDER BY f.created_at DESC, u.id DESC LIMIT ?`,
+      [String(target.id), limit]
+    );
+    res.json({ users: rows.map((row) => publicUser(row)) });
+  } catch {
+    res.status(500).json({ error: 'تعذر تحميل القائمة الآن.' });
+  }
+}
+
+app.get('/api/users/:username/followers', (req, res) => followList(req, res, 'followers'));
+app.get('/api/users/:username/following', (req, res) => followList(req, res, 'following'));
+
+// Pending follow requests for the signed-in (protected) account owner.
+app.get('/api/auth/follow-requests', requireUser, async (req, res) => {
+  try {
+    const [rows] = await pool.query(
+      `SELECT u.id, u.username, u.display_name AS displayName, u.avatar_url AS avatarUrl,
+              u.is_protected AS isProtected, f.created_at AS requestedAt
+       FROM follows f JOIN users u ON u.id = f.follower_id
+       WHERE f.following_id = ? AND f.status = 'pending' AND u.is_banned = 0
+       ORDER BY f.created_at ASC LIMIT 200`,
+      [req.currentUser.id]
+    );
+    res.json({
+      requests: rows.map((row) => ({
+        user: publicUser(row),
+        requestedAt: row.requestedAt instanceof Date ? row.requestedAt.toISOString() : row.requestedAt
+      }))
+    });
+  } catch {
+    res.status(500).json({ error: 'تعذر تحميل طلبات المتابعة الآن.' });
+  }
+});
+
+app.post('/api/auth/follow-requests/:userId/approve', requireUser, socialActionLimiter, async (req, res) => {
+  const followerId = String(req.params.userId);
+  if (!/^\d{1,20}$/.test(followerId)) return res.status(400).json({ error: 'معرّف المستخدم غير صالح.' });
+  try {
+    const [updated] = await pool.execute(
+      "UPDATE follows SET status = 'approved' WHERE follower_id = ? AND following_id = ? AND status = 'pending'",
+      [followerId, req.currentUser.id]
+    );
+    if (!updated.affectedRows) return res.status(404).json({ error: 'طلب المتابعة غير موجود.' });
+    res.json({ ok: true });
+  } catch {
+    res.status(500).json({ error: 'تعذر قبول طلب المتابعة الآن.' });
+  }
+});
+
+app.post('/api/auth/follow-requests/:userId/reject', requireUser, socialActionLimiter, async (req, res) => {
+  const followerId = String(req.params.userId);
+  if (!/^\d{1,20}$/.test(followerId)) return res.status(400).json({ error: 'معرّف المستخدم غير صالح.' });
+  try {
+    const [deleted] = await pool.execute(
+      "DELETE FROM follows WHERE follower_id = ? AND following_id = ? AND status = 'pending'",
+      [followerId, req.currentUser.id]
+    );
+    if (!deleted.affectedRows) return res.status(404).json({ error: 'طلب المتابعة غير موجود.' });
+    res.json({ ok: true });
+  } catch {
+    res.status(500).json({ error: 'تعذر رفض طلب المتابعة الآن.' });
   }
 });
 
@@ -2233,7 +2846,8 @@ app.get('/api/posts', async (req, res) => {
   const page = parsePostPageParams(req, 60, 100);
   if (!page) return res.status(400).json({ error: 'معاملات الترقيم غير صالحة.' });
   try {
-    const { posts, nextCursor } = await loadPostsWithOptions(page.limit, { cursor: page.cursor });
+    const viewer = await loadViewer(req);
+    const { posts, nextCursor } = await loadFeedWithReposts(page.limit, { cursor: page.cursor, viewer });
     res.json({ posts, nextCursor });
   } catch {
     res.status(500).json({ error: 'تعذر تحميل المشاركات الآن.' });
@@ -2245,57 +2859,54 @@ app.get('/api/posts', async (req, res) => {
 // same loader backs the single post page at /p/:id. Replies resolve through
 // the same path: the whole ancestor chain must be visible, and the direct
 // parent is returned as context for the reply page.
-async function loadSinglePost(req, postId) {
+async function loadSinglePost(req, postId, viewerOverride = null) {
   if (!/^\d{1,20}$/.test(String(postId))) return null;
-  const selectSql = `SELECT p.id, p.parent_post_id AS parentPostId, p.post_type AS type, p.content, p.media_url AS mediaUrl,
-            p.created_at AS createdAt, p.is_hidden AS isHidden,
-            p.author_id AS authorId, u.username AS authorUsername,
-            u.display_name AS authorDisplayName, u.avatar_url AS authorAvatarUrl,
-            COALESCE(u.is_banned, 0) AS authorBanned
+  const viewer = viewerOverride || await loadViewer(req);
+  const select = postSelectSql(viewer, { countAllReplies: viewer.isAdmin });
+  const selectSql = `SELECT ${select.sql}
      FROM posts p
      LEFT JOIN users u ON u.id = p.author_id
      WHERE p.id = ?`;
-  const [rows] = await pool.query(selectSql, [postId]);
-  if (!rows.length) return null;
-  const row = rows[0];
-  const currentUser = isUserAuthEnabled() ? await loadCurrentUser(req).catch(() => null) : null;
-  const isAdmin = Boolean(readAdminSession(req));
-  const ownerOf = (r) => Boolean(currentUser && r.authorId != null && String(currentUser.id) === String(r.authorId));
+  const queryOne = async (id) => {
+    const [rows] = await pool.query(selectSql, [...select.params, String(id)]);
+    return rows[0] || null;
+  };
+  const row = await queryOne(postId);
+  if (!row) return null;
+  const ownerOf = (r) => Boolean(viewer.userId && r.authorId != null && String(viewer.userId) === String(r.authorId));
   const isOwner = ownerOf(row);
-  if (!isPostVisibleTo(row, { isOwner, isAdmin })) return null;
   // Walk the ancestor chain (bounded; replies nest one level per reply).
-  const chain = [{ ...row, isOwner }];
+  // Every link must be visible: hidden, banned, or protected-without-
+  // approval anywhere above hides the whole branch.
+  const chainRows = [row];
   let parentRow = null;
   let cursorId = row.parentPostId;
   for (let depth = 0; cursorId != null && depth < 100; depth += 1) {
-    const [parentRows] = await pool.query(selectSql, [String(cursorId)]);
-    if (!parentRows.length) return isAdmin ? finishSinglePost(row, null, isOwner, isAdmin) : null;
-    const ancestor = parentRows[0];
+    const ancestor = await queryOne(cursorId);
+    if (!ancestor) {
+      return viewer.isAdmin ? finishSinglePost(row, null, isOwner, viewer) : null;
+    }
     if (!parentRow) parentRow = ancestor;
-    chain.push({ ...ancestor, isOwner: ownerOf(ancestor) });
+    chainRows.push(ancestor);
     cursorId = ancestor.parentPostId;
   }
   if (cursorId != null) return null;
-  if (!isPostChainVisibleTo(chain, { isAdmin })) return null;
-  return finishSinglePost(row, parentRow, isOwner, isAdmin);
+  const chain = [];
+  for (const link of chainRows) {
+    chain.push({
+      ...link,
+      isOwner: ownerOf(link),
+      isApprovedFollower: Number(link.authorProtected)
+        ? await approvedFollowerOf(viewer.userId, link.authorId)
+        : false
+    });
+  }
+  if (!isPostChainVisibleTo(chain, { isAdmin: viewer.isAdmin })) return null;
+  return finishSinglePost(row, parentRow, isOwner, viewer);
 }
 
-async function finishSinglePost(row, parentRow, isOwner, isAdmin) {
-  const [options] = await pool.query(
-    'SELECT id, post_id AS postId, option_label AS label, votes_count AS votes FROM poll_options WHERE post_id = ? ORDER BY id',
-    [row.id]
-  );
-  const optionsByPost = new Map([[String(row.id), options.map((option) => ({
-    id: String(option.id), label: option.label, votes: Number(option.votes)
-  }))]]);
-  const replyCountSql = isAdmin
-    ? 'SELECT COUNT(*) AS count FROM posts WHERE parent_post_id = ?'
-    : `SELECT COUNT(*) AS count FROM posts r
-       LEFT JOIN users ru ON ru.id = r.author_id
-       WHERE r.parent_post_id = ? AND r.is_hidden = 0
-         AND (r.author_id IS NULL OR COALESCE(ru.is_banned, 0) = 0)`;
-  const [[countRow]] = await pool.query(replyCountSql, [row.id]);
-  const post = mapPost({ ...row, replyCount: Number(countRow?.count || 0) }, optionsByPost, { excerpt: false });
+async function finishSinglePost(row, parentRow, isOwner, viewer) {
+  const [post] = await enrichPosts([row], viewer, { excerpt: false });
   post.parent = parentRow
     ? {
         id: String(parentRow.id),
@@ -2307,7 +2918,7 @@ async function finishSinglePost(row, parentRow, isOwner, isAdmin) {
           : null
       }
     : null;
-  return { post, isOwner, isAdmin };
+  return { post, isOwner, isAdmin: viewer.isAdmin, viewer };
 }
 
 app.get('/api/posts/:id', async (req, res) => {
@@ -2661,15 +3272,30 @@ async function createPost(req, res, parentId = null) {
     connection = await pool.getConnection();
     await connection.beginTransaction();
     if (parentId != null) {
-      // Re-check under lock so a parent deleted/hidden mid-upload cannot
-      // collect a reply; rolling back also undoes any media claim below.
+      // Re-check under lock so a parent deleted/hidden (or newly
+      // protected) mid-upload cannot collect a reply; rolling back also
+      // undoes any media claim below.
       const [parentRows] = await connection.execute(
-        'SELECT id, is_hidden AS isHidden FROM posts WHERE id = ? FOR UPDATE',
+        `SELECT p.id, p.is_hidden AS isHidden, p.author_id AS authorId,
+                COALESCE(u.is_protected, 0) AS authorProtected, COALESCE(u.is_banned, 0) AS authorBanned
+         FROM posts p LEFT JOIN users u ON u.id = p.author_id WHERE p.id = ? FOR UPDATE`,
         [parentId]
       );
-      if (!parentRows.length || (Number(parentRows[0].isHidden) && !req.publisher?.isAdmin)) {
+      if (!parentRows.length || (Number(parentRows[0].isHidden) && !req.publisher?.isAdmin)
+        || (Number(parentRows[0].authorBanned) && !req.publisher?.isAdmin)) {
         await connection.rollback();
         return res.status(404).json({ error: 'المنشور غير موجود.' });
+      }
+      if (Number(parentRows[0].authorProtected) && !req.publisher?.isAdmin
+        && String(parentRows[0].authorId || '') !== String(req.publisher?.authorId || '')) {
+        const [followRows] = await connection.execute(
+          "SELECT 1 AS ok FROM follows WHERE follower_id = ? AND following_id = ? AND status = 'approved'",
+          [req.publisher?.authorId || null, parentRows[0].authorId]
+        );
+        if (!followRows.length) {
+          await connection.rollback();
+          return res.status(404).json({ error: 'المنشور غير موجود.' });
+        }
       }
     }
     if (signedAttachment && !await claimMediaUpload(connection, mediaPublicId, ownerKey, type)) {
@@ -2718,11 +3344,170 @@ app.get('/api/posts/:id/replies', async (req, res) => {
       ascending: true,
       cursor: page.cursor,
       includeHidden: loaded.isAdmin,
-      countAllReplies: loaded.isAdmin
+      countAllReplies: loaded.isAdmin,
+      viewer: loaded.viewer
     });
     res.json({ replies: posts, nextCursor, replyCount: loaded.post.replyCount });
   } catch {
     res.status(500).json({ error: 'تعذر تحميل الردود الآن.' });
+  }
+});
+
+// Like toggle for posts and replies. The post must be visible to the
+// caller (protected content included) and not hidden; everyone else gets
+// the same 404 as a missing post.
+app.post('/api/posts/:id/like', requireUser, socialActionLimiter, async (req, res) => {
+  const postId = String(req.params.id);
+  if (!/^\d{1,20}$/.test(postId)) return res.status(400).json({ error: 'معرّف المنشور غير صالح.' });
+  let connection;
+  try {
+    const viewer = { user: req.currentUser, userId: req.currentUser.id, isAdmin: Boolean(readAdminSession(req)) };
+    const loaded = await loadSinglePost(req, postId, viewer);
+    if (!loaded || loaded.post.isHidden) return res.status(404).json({ error: 'المنشور غير موجود.' });
+    connection = await pool.getConnection();
+    await connection.beginTransaction();
+    const [postRows] = await connection.execute('SELECT id FROM posts WHERE id = ? FOR UPDATE', [postId]);
+    if (!postRows.length) {
+      await connection.rollback();
+      return res.status(404).json({ error: 'المنشور غير موجود.' });
+    }
+    const [existing] = await connection.execute(
+      'SELECT post_id FROM post_likes WHERE post_id = ? AND user_id = ? FOR UPDATE',
+      [postId, req.currentUser.id]
+    );
+    let liked;
+    if (existing.length) {
+      await connection.execute('DELETE FROM post_likes WHERE post_id = ? AND user_id = ?', [postId, req.currentUser.id]);
+      liked = false;
+    } else {
+      await connection.execute('INSERT INTO post_likes (post_id, user_id) VALUES (?, ?)', [postId, req.currentUser.id]);
+      liked = true;
+    }
+    const [[countRow]] = await connection.execute(
+      'SELECT COUNT(*) AS count FROM post_likes WHERE post_id = ?',
+      [postId]
+    );
+    await connection.commit();
+    res.json({ liked, likeCount: Number(countRow?.count || 0) });
+  } catch {
+    if (connection) await connection.rollback().catch(() => {});
+    res.status(500).json({ error: 'تعذر تحديث الإعجاب الآن.' });
+  } finally {
+    connection?.release();
+  }
+});
+
+// Repost toggle. One repost per user per post. Protected authors' posts
+// can never be reposted (see canRepostOrQuote), and replies cannot be
+// reposted either; both answer 403 with a clear reason when the post is
+// otherwise visible to the caller.
+app.post('/api/posts/:id/repost', requireUser, socialActionLimiter, async (req, res) => {
+  const postId = String(req.params.id);
+  if (!/^\d{1,20}$/.test(postId)) return res.status(400).json({ error: 'معرّف المنشور غير صالح.' });
+  let connection;
+  try {
+    const viewer = { user: req.currentUser, userId: req.currentUser.id, isAdmin: Boolean(readAdminSession(req)) };
+    const loaded = await loadSinglePost(req, postId, viewer);
+    if (!loaded || loaded.post.isHidden) return res.status(404).json({ error: 'المنشور غير موجود.' });
+    if (loaded.post.isReply) {
+      return res.status(403).json({ error: 'لا يمكن إعادة نشر الردود. أعد نشر المنشور الأصلي.' });
+    }
+    if (loaded.post.author?.isProtected) {
+      return res.status(403).json({ error: 'هذا حساب محمي، فلا يمكن إعادة نشر منشوراته.' });
+    }
+    connection = await pool.getConnection();
+    await connection.beginTransaction();
+    // Re-check protection under lock: the author may have protected the
+    // account between the visibility check and now.
+    const [postRows] = await connection.execute(
+      `SELECT p.id, COALESCE(u.is_protected, 0) AS authorProtected, p.parent_post_id AS parentPostId, p.is_hidden AS isHidden
+       FROM posts p LEFT JOIN users u ON u.id = p.author_id WHERE p.id = ? FOR UPDATE`,
+      [postId]
+    );
+    if (!postRows.length || Number(postRows[0].isHidden)) {
+      await connection.rollback();
+      return res.status(404).json({ error: 'المنشور غير موجود.' });
+    }
+    if (!canRepostOrQuote(postRows[0])) {
+      await connection.rollback();
+      return res.status(403).json({ error: 'لا يمكن إعادة نشر هذا المنشور.' });
+    }
+    const [existing] = await connection.execute(
+      'SELECT id FROM post_reposts WHERE post_id = ? AND user_id = ? FOR UPDATE',
+      [postId, req.currentUser.id]
+    );
+    let reposted;
+    if (existing.length) {
+      await connection.execute('DELETE FROM post_reposts WHERE post_id = ? AND user_id = ?', [postId, req.currentUser.id]);
+      reposted = false;
+    } else {
+      await connection.execute('INSERT INTO post_reposts (post_id, user_id) VALUES (?, ?)', [postId, req.currentUser.id]);
+      reposted = true;
+    }
+    const [[countRow]] = await connection.execute(
+      'SELECT COUNT(*) AS count FROM post_reposts WHERE post_id = ?',
+      [postId]
+    );
+    await connection.commit();
+    res.json({ reposted, repostCount: Number(countRow?.count || 0) });
+  } catch {
+    if (connection) await connection.rollback().catch(() => {});
+    res.status(500).json({ error: 'تعذر تحديث إعادة النشر الآن.' });
+  } finally {
+    connection?.release();
+  }
+});
+
+// Quote: a new text post embedding the original. Same protection rule as
+// repost; the quote itself is a normal top-level post with its own page,
+// replies, likes, reposts, and quotes.
+app.post('/api/posts/:id/quote', requireUser, quoteLimiter, async (req, res) => {
+  const postId = String(req.params.id);
+  if (!/^\d{1,20}$/.test(postId)) return res.status(400).json({ error: 'معرّف المنشور غير صالح.' });
+  const content = String(req.body?.content || '').trim();
+  const validationError = validateQuoteContent(content);
+  if (validationError) return res.status(400).json({ error: validationError });
+  let connection;
+  try {
+    const viewer = { user: req.currentUser, userId: req.currentUser.id, isAdmin: Boolean(readAdminSession(req)) };
+    const loaded = await loadSinglePost(req, postId, viewer);
+    if (!loaded || loaded.post.isHidden) return res.status(404).json({ error: 'المنشور غير موجود.' });
+    if (loaded.post.isReply) {
+      return res.status(403).json({ error: 'لا يمكن اقتباس الردود. اقتبس المنشور الأصلي.' });
+    }
+    if (loaded.post.author?.isProtected) {
+      return res.status(403).json({ error: 'هذا حساب محمي، فلا يمكن اقتباس منشوراته.' });
+    }
+    connection = await pool.getConnection();
+    await connection.beginTransaction();
+    const [postRows] = await connection.execute(
+      `SELECT p.id, COALESCE(u.is_protected, 0) AS authorProtected, p.parent_post_id AS parentPostId, p.is_hidden AS isHidden
+       FROM posts p LEFT JOIN users u ON u.id = p.author_id WHERE p.id = ? FOR UPDATE`,
+      [postId]
+    );
+    if (!postRows.length || Number(postRows[0].isHidden)) {
+      await connection.rollback();
+      return res.status(404).json({ error: 'المنشور غير موجود.' });
+    }
+    if (!canRepostOrQuote(postRows[0])) {
+      await connection.rollback();
+      return res.status(403).json({ error: 'لا يمكن اقتباس هذا المنشور.' });
+    }
+    const [result] = await connection.execute(
+      "INSERT INTO posts (author_id, parent_post_id, quoted_post_id, post_type, content) VALUES (?, NULL, ?, 'text', ?)",
+      [req.currentUser.id, postId, content]
+    );
+    const [[countRow]] = await connection.execute(
+      'SELECT COUNT(*) AS count FROM posts WHERE quoted_post_id = ? AND is_hidden = 0',
+      [postId]
+    );
+    await connection.commit();
+    res.status(201).json({ id: String(result.insertId), quotedPostId: postId, quoteCount: Number(countRow?.count || 0) });
+  } catch {
+    if (connection) await connection.rollback().catch(() => {});
+    res.status(500).json({ error: 'تعذر نشر الاقتباس الآن.' });
+  } finally {
+    connection?.release();
   }
 });
 
@@ -2736,6 +3521,13 @@ app.post('/api/posts/:id/vote', voteLimiter, votePostLimiter, async (req, res) =
   if (banState && isBannedUserRow(banState)) {
     return res.status(403).json({ error: 'هذا الحساب محظور ولا يمكنه التصويت.' });
   }
+  // Protected polls: only the owner, admin, and approved followers may
+  // vote; everyone else gets the same 404 as a missing poll.
+  const viewer = await loadViewer(req).catch(() => ({ userId: null, isAdmin: false }));
+  const loadedPoll = await loadSinglePost(req, postId, viewer).catch(() => null);
+  if (!loadedPoll || loadedPoll.post.isHidden || loadedPoll.post.type !== 'poll') {
+    return res.status(404).json({ error: 'الاستطلاع غير موجود.' });
+  }
   // Identity comes from the server-signed voter cookie only; any voterId in
   // the request body is ignored. A missing/forged cookie gets a fresh one.
   let voterId = verifyVoterCookie(parseCookies(req)[VOTER_COOKIE]);
@@ -2748,8 +3540,11 @@ app.post('/api/posts/:id/vote', voteLimiter, votePostLimiter, async (req, res) =
     const [poll] = await connection.execute(
       `SELECT p.id FROM posts p LEFT JOIN users u ON u.id = p.author_id
        WHERE p.id = ? AND p.post_type = 'poll' AND p.is_hidden = 0
-         AND (p.author_id IS NULL OR COALESCE(u.is_banned, 0) = 0) FOR UPDATE`,
-      [postId]
+         AND (p.author_id IS NULL OR COALESCE(u.is_banned, 0) = 0)
+         AND (? = 1 OR p.author_id IS NULL OR COALESCE(u.is_protected, 0) = 0 OR u.id = ?
+              OR EXISTS (SELECT 1 FROM follows vf WHERE vf.follower_id = ? AND vf.following_id = u.id AND vf.status = 'approved'))
+       FOR UPDATE`,
+      [postId, viewer.isAdmin ? 1 : 0, viewer.userId, viewer.userId]
     );
     if (!poll.length) { await connection.rollback(); return res.status(404).json({ error: 'الاستطلاع غير موجود.' }); }
     const [option] = await connection.execute('SELECT id FROM poll_options WHERE id = ? AND post_id = ? FOR UPDATE', [optionId, postId]);
@@ -2916,7 +3711,7 @@ app.get('/api/admin/posts', requireAdmin, async (req, res) => {
   const page = parsePostPageParams(req, 200, 200);
   if (!page) return res.status(400).json({ error: 'معاملات الترقيم غير صالحة.' });
   try {
-    const { posts, nextCursor } = await loadPostsWithOptions(page.limit, { includeHidden: true, cursor: page.cursor, includeReplies: true, countAllReplies: true });
+    const { posts, nextCursor } = await loadPostsWithOptions(page.limit, { includeHidden: true, cursor: page.cursor, includeReplies: true, countAllReplies: true, viewer: { userId: null, isAdmin: true } });
     res.json({ posts, nextCursor });
   } catch {
     res.status(500).json({ error: 'تعذر تحميل المشاركات الآن.' });
@@ -3003,7 +3798,7 @@ app.get('/api/admin/users', requireAdmin, async (req, res) => {
     const like = `%${query.replace(/[%_\\]/g, '\\$&')}%`;
     const [rows] = await pool.query(
       `SELECT u.id, u.username, u.display_name AS displayName, u.avatar_url AS avatarUrl,
-              u.is_banned AS isBanned, u.banned_at AS bannedAt, u.ban_reason AS banReason,
+              u.is_banned AS isBanned, u.is_protected AS isProtected, u.banned_at AS bannedAt, u.ban_reason AS banReason,
               u.created_at AS createdAt,
               (SELECT COUNT(*) FROM posts p WHERE p.author_id = u.id AND p.parent_post_id IS NULL) AS postCount,
               (SELECT COUNT(*) FROM posts p WHERE p.author_id = u.id AND p.parent_post_id IS NOT NULL) AS replyCount
@@ -3019,6 +3814,7 @@ app.get('/api/admin/users', requireAdmin, async (req, res) => {
         displayName: row.displayName,
         avatarUrl: row.avatarUrl || null,
         isBanned: isBannedUserRow(row),
+        isProtected: Boolean(Number(row.isProtected || 0)),
         bannedAt: row.bannedAt instanceof Date ? row.bannedAt.toISOString() : row.bannedAt,
         banReason: row.banReason || null,
         postCount: Number(row.postCount || 0),
@@ -3250,8 +4046,9 @@ app.get('/sitemap.xml', async (_req, res) => {
   const entries = baseSitemapEntries();
   try {
     await ensureSchema();
+    // Protected accounts and their posts never enter the sitemap.
     const [users] = await pool.query(
-      'SELECT username, created_at AS createdAt FROM users WHERE is_banned = 0 ORDER BY created_at DESC LIMIT 500'
+      'SELECT username, created_at AS createdAt FROM users WHERE is_banned = 0 AND is_protected = 0 ORDER BY created_at DESC LIMIT 500'
     );
     for (const user of users) {
       entries.push({
@@ -3262,7 +4059,11 @@ app.get('/sitemap.xml', async (_req, res) => {
     const [posts] = await pool.query(
       `SELECT p.id, p.created_at AS createdAt
        FROM posts p LEFT JOIN users u ON u.id = p.author_id
-       WHERE p.is_hidden = 0 AND p.parent_post_id IS NULL AND (p.author_id IS NULL OR u.is_banned = 0)
+       LEFT JOIN posts qp ON qp.id = p.quoted_post_id
+       LEFT JOIN users qu ON qu.id = qp.author_id
+       WHERE p.is_hidden = 0 AND p.parent_post_id IS NULL
+         AND (p.author_id IS NULL OR (u.is_banned = 0 AND u.is_protected = 0))
+         AND (p.quoted_post_id IS NULL OR qp.id IS NULL OR qp.author_id IS NULL OR qu.is_protected = 0)
        ORDER BY p.created_at DESC LIMIT 500`
     );
     for (const post of posts) {

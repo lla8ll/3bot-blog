@@ -60,7 +60,14 @@ import {
   isPostChainVisibleTo,
   validatePostCreation,
   postPageMeta,
-  injectPostMeta
+  injectPostMeta,
+  MAX_CONTENT_LENGTH,
+  JSON_BODY_LIMIT,
+  canViewAuthorContent,
+  followStatusForTarget,
+  followStateFor,
+  canRepostOrQuote,
+  validateQuoteContent
 } from '../server.js';
 
 test('media ownership: only the pending owner may attach, with matching type', () => {
@@ -417,7 +424,7 @@ test('public pages link the privacy policy and settings expose export/delete', a
   for (const processor of ['Vercel', 'TiDB', 'Cloudinary', 'Google Fonts', 'Turnstile']) {
     assert.match(privacy, new RegExp(processor), processor);
   }
-  assert.match(privacy, /21 ديسمبر 2026/);
+  assert.match(privacy, /22 ديسمبر 2026/);
 });
 
 test('404 selection: HTML for browser paths, JSON for api and JSON callers', () => {
@@ -489,7 +496,9 @@ test('public polish routes and share tags serve without a database', async (t) =
 
 test('post cursor round-trips and rejects malformed values', () => {
   const cursor = encodePostCursor(new Date('2026-12-21T08:00:00.000Z'), '42');
-  assert.deepEqual(decodePostCursor(cursor), { createdAtMs: Date.parse('2026-12-21T08:00:00.000Z'), id: '42' });
+  assert.deepEqual(decodePostCursor(cursor), { createdAtMs: Date.parse('2026-12-21T08:00:00.000Z'), id: '42', kind: 'post' });
+  const repostCursor = encodePostCursor(new Date('2026-12-21T08:00:00.000Z'), '7', 'repost');
+  assert.deepEqual(decodePostCursor(repostCursor), { createdAtMs: Date.parse('2026-12-21T08:00:00.000Z'), id: '7', kind: 'repost' });
   assert.equal(encodePostCursor('not-a-date', '42'), null);
   assert.equal(encodePostCursor(new Date(), 'x'), null);
   for (const bad of ['', null, '!!!', Buffer.from('{"c":"x","i":"1"}').toString('base64url'),
@@ -652,7 +661,7 @@ test('replies: validation, chain visibility and export split', () => {
   assert.match(validatePostCreation('text', '  ', { isReply: true }), /نص الرد/);
   assert.equal(validatePostCreation('poll', 'سؤال؟'), null);
   assert.match(validatePostCreation('bogus', 'x'), /غير صالح/);
-  assert.match(validatePostCreation('text', 'x'.repeat(100001), { isReply: true }), /أطول/);
+  assert.match(validatePostCreation('text', 'x'.repeat(1000001), { isReply: true }), /أطول/);
 
   assert.equal(isReplyPost({ parentPostId: '5' }), true);
   assert.equal(isReplyPost({ parent_post_id: 5 }), true);
@@ -681,4 +690,76 @@ test('replies: validation, chain visibility and export split', () => {
   assert.equal(payload.replies.length, 1);
   assert.equal(payload.replies[0].id, '10');
   assert.equal(payload.replies[0].parentPostId, '9');
+});
+
+
+test('social: protected visibility, follow states and repost/quote bans', () => {
+  // Public content is visible to everyone; protected content only to the
+  // owner, the admin, and approved followers.
+  assert.equal(canViewAuthorContent({ isProtected: false }), true);
+  assert.equal(canViewAuthorContent({ isProtected: true }), false);
+  assert.equal(canViewAuthorContent({ isProtected: true, isOwner: true }), true);
+  assert.equal(canViewAuthorContent({ isProtected: true, isAdmin: true }), true);
+  assert.equal(canViewAuthorContent({ isProtected: true, isApprovedFollower: true }), true);
+
+  const protectedPost = { isHidden: 0, authorBanned: 0, authorProtected: 1 };
+  assert.equal(isPostVisibleTo(protectedPost), false);
+  assert.equal(isPostVisibleTo(protectedPost, { isApprovedFollower: true }), true);
+  assert.equal(isPostVisibleTo(protectedPost, { isOwner: true }), true);
+  assert.equal(isPostVisibleTo(protectedPost, { isAdmin: true }), true);
+  // A protected ancestor hides the reply branch below it.
+  const visible = { isHidden: 0, authorBanned: 0, authorProtected: 0 };
+  assert.equal(isPostChainVisibleTo([visible, protectedPost]), false);
+  assert.equal(isPostChainVisibleTo([visible, { ...protectedPost, isApprovedFollower: true }]), true);
+  assert.equal(isPostChainVisibleTo([{ ...protectedPost, isApprovedFollower: true }, visible]), true);
+
+  // Following a protected account is a pending request, never instant.
+  assert.equal(followStatusForTarget(true), 'pending');
+  assert.equal(followStatusForTarget(false), 'approved');
+  assert.equal(followStateFor({ isSelf: true, status: 'approved' }), 'self');
+  assert.equal(followStateFor({ status: 'approved' }), 'following');
+  assert.equal(followStateFor({ status: 'pending' }), 'pending');
+  assert.equal(followStateFor({}), 'none');
+
+  // Protected posts can never be reposted/quoted, by anyone; replies,
+  // hidden and banned posts cannot either.
+  assert.equal(canRepostOrQuote(visible), true);
+  assert.equal(canRepostOrQuote(protectedPost), false);
+  assert.equal(canRepostOrQuote({ ...visible, parentPostId: '5' }), false);
+  assert.equal(canRepostOrQuote({ ...visible, isHidden: 1 }), false);
+  assert.equal(canRepostOrQuote({ ...visible, authorBanned: 1 }), false);
+  assert.equal(canRepostOrQuote(null), false);
+
+  assert.match(validateQuoteContent(''), /تعليقك/);
+  assert.match(validateQuoteContent('   '), /تعليقك/);
+  assert.equal(validateQuoteContent('تعليق'), null);
+  assert.match(validateQuoteContent('x'.repeat(1000001)), /أطول/);
+});
+
+test('content limit is one million characters with a capped JSON body', () => {
+  assert.equal(MAX_CONTENT_LENGTH, 1000000);
+  assert.equal(JSON_BODY_LIMIT, '8mb');
+  assert.equal(validatePostCreation('text', 'أ'.repeat(1000000)), null);
+  assert.match(validatePostCreation('text', 'أ'.repeat(1000001)), /أطول/);
+  assert.equal(validatePostCreation('text', 'أ'.repeat(1000000), { isReply: true }), null);
+});
+
+test('social export includes likes, reposts, follows and protection flag', () => {
+  const payload = buildAccountExport({
+    user: { id: 7, username: 'sara', display_name: 'سارة', is_protected: 1, created_at: new Date('2026-12-01T00:00:00Z') },
+    posts: [{ id: 9, parentPostId: null, quotedPostId: '4', type: 'text', content: 'اقتباس', createdAt: new Date('2026-12-02T00:00:00Z') }],
+    social: {
+      likes: [{ post_id: 3, created_at: new Date('2026-12-03T00:00:00Z') }],
+      reposts: [{ post_id: 5, created_at: new Date('2026-12-04T00:00:00Z') }],
+      following: [{ username: 'omar', status: 'pending', created_at: new Date('2026-12-05T00:00:00Z') }],
+      followers: [{ username: 'nora', status: 'approved', created_at: new Date('2026-12-06T00:00:00Z') }]
+    },
+    exportedAt: new Date('2026-12-22T00:00:00Z')
+  });
+  assert.equal(payload.account.isProtected, true);
+  assert.equal(payload.posts[0].quotedPostId, '4');
+  assert.equal(payload.likes[0].postId, '3');
+  assert.equal(payload.reposts[0].postId, '5');
+  assert.deepEqual(payload.following[0].status, 'pending');
+  assert.equal(payload.followers[0].username, 'nora');
 });

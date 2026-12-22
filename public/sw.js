@@ -1,4 +1,4 @@
-const CACHE_NAME = '3bot-blog-v5';
+const CACHE_NAME = '3bot-blog-v6';
 const STATIC_ASSETS = [
   '/styles.css',
   '/app.js',
