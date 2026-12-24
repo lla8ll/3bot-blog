@@ -56,7 +56,7 @@
   width: 100%;
   color: var(--text);
   background: var(--input-bg);
-  border: 1px solid var(--line);
+  border: 1px solid var(--control-border);
   border-radius: var(--radius-sm);
   padding: 11px 13px;
   margin-bottom: 16px;

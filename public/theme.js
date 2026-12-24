@@ -1,6 +1,6 @@
 const STORAGE_KEY = '3bot-theme';
-const LIGHT_THEME_COLOR = '#f3f6f4';
-const DARK_THEME_COLOR = '#07090e';
+const LIGHT_THEME_COLOR = '#F5F7FF';
+const DARK_THEME_COLOR = '#07112E';
 
 function currentTheme() {
   return document.documentElement.getAttribute('data-theme') === 'light' ? 'light' : 'dark';

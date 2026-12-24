@@ -1089,7 +1089,7 @@ function syncLikeButton(post, button) {
   button.textContent = `${post.likedByViewer ? '♥' : '♡'} ${Number(post.likeCount || 0)}`;
   button.classList.toggle('is-active', Boolean(post.likedByViewer));
   button.setAttribute('aria-pressed', String(Boolean(post.likedByViewer)));
-  button.setAttribute('aria-label', post.likedByViewer ? 'أعجبني — إلغاء الإعجاب' : 'إعجاب');
+  button.setAttribute('aria-label', `${button.textContent} — ${post.likedByViewer ? 'أعجبني — إلغاء الإعجاب' : 'إعجاب'}`);
   button.title = post.likedByViewer ? 'أعجبني' : 'إعجاب';
 }
 
@@ -1336,7 +1336,7 @@ function renderPost(post, { single = false } = {}) {
   const actions = make('div', 'post-actions');
   const replyLink = make('a', 'reply-link', 'رد');
   replyLink.href = single ? '#replyComposer' : `/p/${encodeURIComponent(post.id)}#replyComposer`;
-  replyLink.setAttribute('aria-label', 'الرد على هذا المنشور');
+  replyLink.setAttribute('aria-label', 'رد على هذا المنشور');
   if (single) {
     replyLink.addEventListener('click', (event) => {
       const composer = document.querySelector('#replyContent');

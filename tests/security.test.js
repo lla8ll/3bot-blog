@@ -257,6 +257,30 @@ test('worker upgrades retain unrelated caches and leave API requests to the netw
   handlers.fetch({ request: { method: 'GET', url: 'https://example.test/api/auth/me' }, respondWith: assert.fail });
 });
 
+test('brand icon static assets install and remain available offline without caching API requests', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const { runInNewContext } = await import('node:vm');
+  const handlers = {};
+  const cached = new Map();
+  runInNewContext(await readFile(new URL('../public/sw.js', import.meta.url), 'utf8'), {
+    URL, self: { addEventListener: (key, fn) => { handlers[key] = fn; }, location: { origin: 'https://example.test' },
+      skipWaiting() {} },
+    fetch: async () => { throw new Error('offline'); },
+    caches: { open: async () => ({
+      addAll: async (files) => files.forEach(path => cached.set(path, { path })),
+      match: async (request) => cached.get(new URL(request.url).pathname)
+    }) }
+  });
+  let task;
+  handlers.install({ waitUntil: promise => { task = promise; } });
+  await task;
+  for (const path of ['/icons/icon-16.png', '/icons/icon-32.png', '/icons/icon-96.png', '/icons/icon-maskable-512.png']) {
+    handlers.fetch({ request: { method: 'GET', url: 'https://example.test' + path }, respondWith: promise => { task = promise; } });
+    assert.deepEqual(await task, { path });
+  }
+  handlers.fetch({ request: { method: 'GET', url: 'https://example.test/api/auth/me' }, respondWith: assert.fail });
+});
+
 test('secret strength: weak secrets fail closed only in production', () => {
   const strong = { SESSION_SECRET: 's'.repeat(32), ADMIN_PASSWORD: 'a'.repeat(12) };
   const weak = { SESSION_SECRET: 'short', ADMIN_PASSWORD: 'short' };
@@ -1379,4 +1403,67 @@ test('current README and TODO document actual media limits, R2 and canceled opti
   assert.match(todo, /Cloudflare R2/);
   assert.doesNotMatch(todo, /100 ألف حرف|\[ \][^\n]*(Cloudinary|Turnstile|TOTP)/);
   assert.match(todo, /ملغاة بطلب المالك/);
+});
+
+test('3bot Blog retains exact supplied artwork and all platform icon derivatives', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const { createHash } = await import('node:crypto');
+  const source = await readFile(new URL('../assets/brand/3bot-blog.png', import.meta.url));
+  assert.equal(createHash('sha256').update(source).digest('hex'), 'cb86ebb0cd1e1b88e5fdd02701aef17717ed9e5efbe1fd2eef55eebc7b9c5cc4');
+  for (const [name, size] of [['icon-16.png', 16], ['icon-32.png', 32], ['icon-96.png', 96], ['apple-touch-icon.png', 180], ['icon-192.png', 192], ['icon-512.png', 512], ['icon-maskable-192.png', 192], ['icon-maskable-512.png', 512]]) {
+    const image = await readFile(new URL(`../public/icons/${name}`, import.meta.url));
+    assert.equal(image.subarray(0, 8).toString('hex'), '89504e470d0a1a0a', name);
+    assert.equal(image.readUInt32BE(16), size, name);
+    assert.equal(image.readUInt32BE(20), size, name);
+  }
+  const ico = await readFile(new URL('../public/favicon.ico', import.meta.url));
+  assert.equal(ico.readUInt16LE(2), 1);
+  const sizes = Array.from({ length: ico.readUInt16LE(4) }, (_, i) => ico[6 + i * 16]);
+  assert.ok(sizes.includes(16) && sizes.includes(32));
+});
+
+test('3bot Blog platform branding is consistent without changing Android identity', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const read = (path) => readFile(new URL(path, import.meta.url), 'utf8');
+  for (const page of ['404', 'admin', 'auth', 'bookmarks', 'index', 'privacy', 'settings']) {
+    const html = await read(`../public/${page}.html`);
+    assert.match(html, /<img class="brand-mark"[^>]*src="\/icons\/icon-96\.png"[^>]*alt=""/, page);
+    assert.match(html, /name="theme-color" content="#07112E"/i, page);
+    assert.match(html, /href="\/icons\/icon-32\.png"/, page);
+    assert.match(html, /href="\/icons\/apple-touch-icon\.png"/, page);
+  }
+  const manifest = JSON.parse(await read('../public/manifest.webmanifest'));
+  assert.equal(manifest.theme_color.toUpperCase(), '#07112E');
+  assert.equal(manifest.background_color.toUpperCase(), '#07112E');
+  assert.deepEqual(manifest.icons.filter(icon => icon.purpose === 'maskable').map(icon => icon.sizes), ['192x192', '512x512']);
+  const twa = JSON.parse(await read('../twa-manifest.json'));
+  assert.equal(twa.packageId, 'com.threebot.blog');
+  assert.equal(twa.host, '3bot-blog.vercel.app');
+  assert.deepEqual(twa.signingKey, { alias: 'threebotblog', path: './android.keystore' });
+  assert.equal(twa.appVersionCode, 1);
+  assert.equal(twa.appVersionName, '1.0.0');
+  assert.equal(twa.themeColor.toUpperCase(), '#07112E');
+  assert.equal(twa.maskableIconUrl, 'https://3bot-blog.vercel.app/icons/icon-maskable-512.png');
+  const assetlinks = JSON.parse(await read('../public/.well-known/assetlinks.json'));
+  assert.ok(assetlinks[0].target.sha256_cert_fingerprints.includes('23:43:64:73:D7:5E:AB:8F:FA:68:FF:B4:35:58:6F:51:97:B7:89:81:9B:72:7F:05:88:B1:8F:D7:D3:AA:3B:C1'));
+  assert.match(await read('../public/theme.js'), /#07112E/i);
+  assert.match(await read('../public/initial-theme.js'), /#07112E/i);
+  assert.match(await read('../public/sw.js'), /3bot-blog-v12/);
+  assert.match(await read('../public/sw.js'), /\/icons\/icon-96\.png/);
+});
+
+test('brand themes retain WCAG AA text and visible input boundary contrast', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const css = await readFile(new URL('../public/styles.css', import.meta.url), 'utf8');
+  const dark = css.match(/\[data-theme="dark"\]\s*\{([\s\S]*?)\}/)[1];
+  const light = css.match(/\[data-theme="light"\]\s*\{([\s\S]*?)\}/)[1];
+  function ratio(a, b) {
+    const lum = (hex) => hex.slice(1).match(/../g).map(x => parseInt(x, 16) / 255).map(x => x <= .04045 ? x / 12.92 : ((x + .055) / 1.055) ** 2.4).reduce((n,x,i) => n + x * [.2126,.7152,.0722][i], 0);
+    const x = lum(a), y = lum(b); return (Math.max(x,y)+.05)/(Math.min(x,y)+.05);
+  }
+  for (const [theme, block] of [['dark', dark], ['light', light]]) {
+    const token = (name) => { const value = block.match(new RegExp(`--${name}:\\s*(#[0-9a-fA-F]{6})\\b`))?.[1]; assert.ok(value, `${theme}:${name}`); return value; };
+    for (const [fg,bg] of [['text','bg'],['text','surface'],['muted','surface-2'],['placeholder','input-bg'],['accent','surface'],['button-primary-fg','accent'],['button-primary-fg','button-primary-hover']]) assert.ok(ratio(token(fg),token(bg)) >= 4.5, `${theme}:${fg}/${bg}`);
+    assert.ok(ratio(token('control-border'),token('input-bg')) >= 3, `${theme} input boundary`);
+  }
 });
