@@ -1355,3 +1355,28 @@ test('privacy disclosures distinguish in-app protections from direct public medi
   assert.match(readme, /الرسائل الخاصة والمجتمعات الخاصة/);
   assert.doesNotMatch(readme, /\*\*خصوصية صارمة:\*\*/);
 });
+
+test('all Arabic brand home links include their visible text in the accessible name', async () => {
+  const { readFile } = await import('node:fs/promises');
+  for (const page of ['404', 'admin', 'auth', 'bookmarks', 'index', 'privacy', 'settings']) {
+    const html = await readFile(new URL(`../public/${page}.html`, import.meta.url), 'utf8');
+    const brand = html.match(/<a\b[^>]*class="brand"[^>]*>[\s\S]*?<\/a>/)?.[0];
+    assert.ok(brand, page);
+    assert.match(brand, /aria-label="مدونة 3bot[^\"]*"/, page);
+    assert.match(brand, /class="brand-text">مدونة <span>3bot<\/span>/, page);
+  }
+});
+
+test('current README and TODO document actual media limits, R2 and canceled optional tasks', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const [readme, todo] = await Promise.all(['../README.md', '../TODO.md'].map(path => readFile(new URL(path, import.meta.url), 'utf8')));
+  assert.match(readme, /وسائط تُرفع من المتصفح مباشرة إلى \*\*Cloudflare R2\*\*/);
+  assert.match(readme, /\| الوسائط \| Cloudflare R2/);
+  assert.match(readme, /publish_release/);
+  assert.match(todo, /مليون حرف/);
+  assert.match(todo, /حتى 8 ملفات/);
+  assert.match(todo, /25 ميغابايت للملف/);
+  assert.match(todo, /Cloudflare R2/);
+  assert.doesNotMatch(todo, /100 ألف حرف|\[ \][^\n]*(Cloudinary|Turnstile|TOTP)/);
+  assert.match(todo, /ملغاة بطلب المالك/);
+});
