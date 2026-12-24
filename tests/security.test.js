@@ -195,13 +195,13 @@ test('browser policies protect HTML, private API responses and writes', async (t
     assert.doesNotMatch(html, /<script>/i);
   }
   const url = origin + '/api/auth/logout';
-  const response = await fetch(url, { method: 'POST' });
+  const response = await fetch(url, { method: 'POST', headers: { Origin: origin } });
   assert.equal(response.status, 200);
   assert.match(response.headers.get('cache-control'), /no-store/);
   const blocked = await fetch(url, { method: 'POST', headers: { 'Sec-Fetch-Site': 'cross-site' } });
   assert.equal(blocked.status, 403);
   assert.equal(blocked.headers.has('set-cookie'), false);
-  const invalid = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{' });
+  const invalid = await fetch(url, { method: 'POST', headers: { 'Content-Type': 'application/json', Origin: origin }, body: '{' });
   assert.equal(invalid.status, 400);
 });
 
@@ -1466,4 +1466,55 @@ test('brand themes retain WCAG AA text and visible input boundary contrast', asy
     for (const [fg,bg] of [['text','bg'],['text','surface'],['muted','surface-2'],['placeholder','input-bg'],['accent','surface'],['button-primary-fg','accent'],['button-primary-fg','button-primary-hover']]) assert.ok(ratio(token(fg),token(bg)) >= 4.5, `${theme}:${fg}/${bg}`);
     assert.ok(ratio(token('control-border'),token('input-bg')) >= 3, `${theme} input boundary`);
   }
+});
+
+test('unsafe API requests require a same-origin browser signal before parsing or database work', async () => {
+  const { once } = await import('node:events');
+  const { app: localApp } = await import('../server.js');
+  const listener = localApp.listen(0, '127.0.0.1');
+  await once(listener, 'listening');
+  const origin = 'http://127.0.0.1:' + listener.address().port;
+  try {
+    for (const [headers, status] of [
+      [{}, 403],
+      [{ Origin: 'null' }, 403],
+      [{ Origin: 'https://unrelated.example' }, 403],
+      [{ Origin: origin, 'Sec-Fetch-Site': 'cross-site' }, 403],
+      [{ Referer: 'https://unrelated.example/' }, 403],
+      [{ Origin: origin }, 200],
+      [{ Referer: origin + '/settings' }, 200],
+      [{ 'Sec-Fetch-Site': 'same-origin' }, 200]
+    ]) {
+      const res = await fetch(origin + '/api/auth/logout', { method: 'POST', headers });
+      assert.equal(res.status, status, JSON.stringify(headers));
+      assert.equal(res.headers.get('cache-control'), 'private, no-store');
+      assert.equal(res.headers.get('cross-origin-resource-policy'), 'same-origin');
+      assert.equal(res.headers.get('cross-origin-opener-policy'), 'same-origin');
+    }
+    const publicPage = await fetch(origin + '/privacy.html');
+    assert.equal(publicPage.status, 200);
+    assert.equal(publicPage.headers.get('cross-origin-opener-policy'), 'same-origin');
+  } finally {
+    await new Promise(resolve => listener.close(resolve));
+  }
+});
+
+test('cookie security uses trusted protocol and requires Secure in production', async () => {
+  const { shouldSecureCookie } = await import('../server.js');
+  assert.equal(shouldSecureCookie({ secure: false, get: () => 'https' }, {}), false);
+  assert.equal(shouldSecureCookie({ secure: true }, {}), true);
+  assert.equal(shouldSecureCookie({ secure: false }, { VERCEL: '1' }), true);
+  assert.equal(shouldSecureCookie({ secure: false }, { NODE_ENV: 'production' }), true);
+});
+
+test('authenticated password verification endpoints apply shared durable rate limits and bound input', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const { hashPassword, verifyPassword } = await import('../server.js');
+  const src = await readFile(new URL('../server.js', import.meta.url), 'utf8');
+  for (const route of ['password', 'recovery-code']) {
+    assert.ok(src.includes("app.post('/api/auth/" + route + "', requireUser, credentialVerificationLimiter,"));
+  }
+  const hash = await hashPassword('synthetic-passphrase');
+  assert.equal(await verifyPassword('synthetic-passphrase', hash), true);
+  assert.equal(await verifyPassword('x'.repeat(129), hash), false);
 });

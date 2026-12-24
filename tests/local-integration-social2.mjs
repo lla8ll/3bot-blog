@@ -23,7 +23,7 @@ const server = spawn(process.execPath, ['server.js'], {
 });
 async function call(path, method = 'GET', body, cookie = '', status = 200) {
   const response = await fetch('http://127.0.0.1:4321/api/' + path, {
-    method, headers: { 'Content-Type': 'application/json', cookie },
+    method, headers: { 'Content-Type': 'application/json', Origin: 'http://127.0.0.1:4321', cookie },
     body: body === undefined ? undefined : JSON.stringify(body), redirect: 'error'
   });
   const data = await response.json().catch(() => ({}));

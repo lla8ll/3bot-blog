@@ -33,7 +33,7 @@ async function startServer() {
 }
 async function call(path, method = 'GET', body, cookie = '', status = 200) {
   const response = await fetch('http://127.0.0.1:4324/api/' + path, {
-    method, headers: { 'Content-Type': 'application/json', cookie },
+    method, headers: { 'Content-Type': 'application/json', Origin: 'http://127.0.0.1:4324', cookie },
     body: body === undefined ? undefined : JSON.stringify(body), redirect: 'error'
   });
   const data = await response.json().catch(() => ({}));
