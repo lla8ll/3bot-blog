@@ -456,7 +456,7 @@ test('public pages link the privacy policy and settings expose export/delete', a
   for (const processor of ['Vercel', 'TiDB', 'Cloudinary', 'Google Fonts', 'Turnstile']) {
     assert.match(privacy, new RegExp(processor), processor);
   }
-  assert.match(privacy, /22 ديسمبر 2026/);
+  assert.match(privacy, /24 ديسمبر 2026/);
 });
 
 test('404 selection: HTML for browser paths, JSON for api and JSON callers', () => {
@@ -1307,4 +1307,51 @@ test('android publisher rechecks the real public assetlinks before a new tag', a
   await assert.rejects(assertLiveAssetlinks({ ...good, fetchImpl: async () => ({ ok: false, status: 503 }) }));
   await assert.rejects(assertLiveAssetlinks({ ...good, fetchImpl: async () => ({ ok: true, status: 200, json: async () => [] }) }));
   await assert.rejects(assertLiveAssetlinks({ ...good, verifiedFingerprint: '0'.repeat(64) }));
+});
+
+test('composer has a single community destination and a live visibility note', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const html = await readFile(new URL('../public/index.html', import.meta.url), 'utf8');
+  assert.equal((html.match(/<select\b[^>]*\bid="communitySelect"/g) || []).length, 1);
+  assert.equal((html.match(/<label\b[^>]*\bfor="communitySelect"/g) || []).length, 1);
+  assert.match(html, /id="visibilityPillLabel"/);
+  assert.match(html, /id="privacyNote"[^>]*aria-live="polite"/);
+  assert.match(html, /id="mediaFile"[^>]*aria-describedby="mediaPrivacyHint"/);
+});
+
+test('media privacy disclosure warns only before restricted media and preserves text-only flow', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const { runInNewContext } = await import('node:vm');
+  const script = await readFile(new URL('../public/app.js', import.meta.url), 'utf8');
+  const helper = script.match(/\/\/ --- Media privacy disclosure helpers ---\n([\s\S]*?)\n\/\/ --- End media privacy disclosure helpers ---/);
+  assert.ok(helper, 'privacy disclosure helpers are not present');
+  const { composerPrivacyScope, confirmRestrictedMedia } = runInNewContext(`${helper[1]}\n({ composerPrivacyScope, confirmRestrictedMedia })`);
+  const general = composerPrivacyScope({});
+  assert.equal(general.restricted, false);
+  assert.match(general.label, /عامة/);
+  assert.equal(composerPrivacyScope({ protectedAccount: true }).restricted, true);
+  const privateCommunity = composerPrivacyScope({ selectedCommunity: 'private', communityVisibility: 'private' });
+  assert.equal(privateCommunity.restricted, true);
+  assert.match(privateCommunity.label, /خاص/);
+  assert.equal(composerPrivacyScope({ selectedCommunity: 'public', communityVisibility: 'public' }).restricted, false);
+  assert.equal(composerPrivacyScope({ selectedCommunity: 'public', communityVisibility: 'public', protectedAccount: true }).restricted, true);
+  assert.equal(composerPrivacyScope({ selectedCommunity: 'unknown' }).restricted, true);
+  const prompts = [];
+  const dismiss = (prompt) => { prompts.push(prompt); return false; };
+  assert.equal(confirmRestrictedMedia(false, true, dismiss), true);
+  assert.equal(confirmRestrictedMedia(true, false, dismiss), true);
+  assert.equal(prompts.length, 0);
+  assert.equal(confirmRestrictedMedia(true, true, dismiss), false);
+  assert.match(prompts[0], /رابط/);
+  assert.equal(confirmRestrictedMedia(true, true, () => true), true);
+});
+
+test('privacy disclosures distinguish in-app protections from direct public media URLs', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const [html, readme] = await Promise.all(['../public/privacy.html', '../README.md'].map(path => readFile(new URL(path, import.meta.url), 'utf8')));
+  assert.match(html, /رابط (?:مباشر |الملف )?[\s\S]*?دون تسجيل دخول/);
+  assert.match(html, /الرسائل الخاصة والمجتمعات الخاصة/);
+  assert.doesNotMatch(html, /نصها ووسائطها وحالة قراءتها\) بينك وبين الطرف الآخر فقط/);
+  assert.match(readme, /الرسائل الخاصة والمجتمعات الخاصة/);
+  assert.doesNotMatch(readme, /\*\*خصوصية صارمة:\*\*/);
 });

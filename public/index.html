@@ -139,7 +139,7 @@
             <p class="eyebrow" id="composerEyebrow">شارك شيئًا جديدًا</p>
             <h2 id="composerTitle">منشورك التالي يبدأ هنا</h2>
           </div>
-          <span class="public-pill"><span></span> منشورات عامة</span>
+          <span class="public-pill"><span aria-hidden="true"></span><b id="visibilityPillLabel">نطاق الظهور</b></span>
         </div>
 
         <form class="composer-card" id="postForm">
@@ -172,16 +172,11 @@
           </select>
           <p class="field-hint">منشورات المجتمعات حصرية داخل مجتمعها: لا تظهر في الرئيسية أو صفحتك العامة أو البحث لغير الأعضاء.</p>
 
-          <label class="field-label" for="communitySelect">النشر في</label>
-          <select id="communitySelect" name="communitySlug">
-            <option value="">المدونة العامة (صفحتي والرئيسية)</option>
-          </select>
-          <p class="field-hint">منشورات المجتمعات حصرية داخل مجتمعها: لا تظهر في الرئيسية أو صفحتك العامة أو البحث لغير الأعضاء.</p>
-
           <div id="mediaField" class="conditional-field" hidden>
             <label class="field-label" for="mediaFile" id="mediaLabel">اختر حتى 8 صور أو فيديوهات</label>
-            <input id="mediaFile" name="media" type="file" multiple accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm" />
+            <input id="mediaFile" name="media" type="file" multiple aria-describedby="mediaPrivacyHint" accept="image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm" />
             <div id="mediaPickerHost"></div>
+            <p class="field-hint" id="mediaPrivacyHint">روابط الصور والفيديوهات مباشرة، وقد يفتحها أي شخص يحصل عليها خارج المدونة دون تسجيل دخول. لا ترفع وسائط حساسة حتى إذا كان نطاق المشاركة محميًا.</p>
             <p class="field-hint">حتى 8 ملفات: صور JPG أو PNG أو WEBP أو GIF وفيديو MP4 أو WEBM، حتى 25 ميغابايت للملف. يمكنك ترتيبها وتحرير الصور (قص وتدوير وفلاتر) قبل الرفع.</p>
           </div>
 
@@ -193,7 +188,7 @@
           </fieldset>
 
           <div class="composer-footer">
-            <p class="privacy-note" id="privacyNote">منشورك عام ويظهر في صفحتك وفي الصفحة الرئيسية باسمك. لا تشارك معلومات شخصية أو حساسة.</p>
+            <p class="privacy-note" id="privacyNote" aria-live="polite">يُحدد ظهور مشاركتك وفق الحساب والمجتمع المختار. لا تشارك معلومات شخصية أو حساسة.</p>
             <button class="button button-primary" id="submitPost" type="submit">نشر المشاركة</button>
           </div>
           <p class="form-message" id="formMessage" role="status" aria-live="polite"></p>
