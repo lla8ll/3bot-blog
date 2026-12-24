@@ -1,4 +1,5 @@
-import { readFileSync } from 'node:fs';
+import { readFileSync, writeFileSync, appendFileSync } from 'node:fs';
+import { X509Certificate, createHash } from 'node:crypto';
 import { execFileSync } from 'node:child_process';
 import { pathToFileURL } from 'node:url';
 import { join } from 'node:path';
@@ -14,7 +15,9 @@ function fingerprint(value) {
 }
 
 export function releaseMetadata(manifest, assetlinks) {
-  const { packageId, appVersionName, appVersionCode } = manifest;
+  const { packageId, appVersionCode } = manifest;
+  requireCheck(manifest.appVersion == null || manifest.appVersionName == null || manifest.appVersion === manifest.appVersionName, 'Conflicting Android version fields');
+  const appVersionName = manifest.appVersion ?? manifest.appVersionName;
   requireCheck(typeof packageId === 'string' && /^[a-z][a-z0-9_]*(?:\.[a-z][a-z0-9_]*)+$/.test(packageId), 'Invalid TWA package ID');
   requireCheck(typeof appVersionName === 'string' && /^\d+\.\d+\.\d+$/.test(appVersionName), 'Android release needs a numeric semantic version');
   requireCheck(Number.isSafeInteger(appVersionCode) && appVersionCode > 0, 'Invalid TWA version code');
@@ -26,20 +29,48 @@ export function releaseMetadata(manifest, assetlinks) {
   return { packageId, appVersionName, appVersionCode, pins, tag: `v${appVersionName}` };
 }
 
-export function verifyReleaseIdentity(metadata, { apkBadging, apkSigner, aabPackage, aabVersionCode, aabCertificate, aabSignature }) {
+export function singleCertificateFingerprint(output) {
+  const value = String(output);
+  const blocks = [...value.matchAll(/-----BEGIN CERTIFICATE-----\s*([A-Za-z0-9+/=\s]+?)\s*-----END CERTIFICATE-----/g)];
+  const begins = (value.match(/-----BEGIN CERTIFICATE-----/g) || []).length;
+  const ends = (value.match(/-----END CERTIFICATE-----/g) || []).length;
+  requireCheck(blocks.length > 0 && blocks.length === begins && blocks.length === ends, 'Missing or malformed certificate PEM');
+  const fingerprints = new Set(blocks.map((match) => {
+    const base64 = match[1].replace(/\s/g, '');
+    const der = Buffer.from(base64, 'base64');
+    requireCheck(der.toString('base64') === base64, 'Malformed certificate base64');
+    const certificate = new X509Certificate(der);
+    requireCheck(certificate.raw.equals(der), 'Malformed certificate DER');
+    return createHash('sha256').update(certificate.raw).digest('hex');
+  }));
+  requireCheck(fingerprints.size === 1, 'Unexpected distinct certificates');
+  return [...fingerprints][0];
+}
+
+export function verifyReleaseIdentity(metadata, { apkBadging, apkSignerPem, aabPackage, aabVersionCode, aabVersionName, aabCertificatePem, aabSignature }) {
   const apk = String(apkBadging).match(/^package: name='([^']+)' versionCode='(\d+)' versionName='([^']+)'/m);
   requireCheck(apk && apk[1] === metadata.packageId && Number(apk[2]) === metadata.appVersionCode
     && apk[3] === metadata.appVersionName, 'APK package or version does not match TWA manifest');
-  requireCheck(String(aabPackage).trim() === metadata.packageId && String(aabVersionCode).trim() === String(metadata.appVersionCode), 'AAB package or version code does not match TWA manifest');
-  const apkPins = [...String(apkSigner).matchAll(/^Signer #\d+ certificate SHA-256 digest:\s*([a-fA-F0-9:]+)\s*$/gm)]
-    .map((match) => fingerprint(match[1]));
-  const aabPins = [...String(aabCertificate).matchAll(/^\s*SHA256:\s*([a-fA-F0-9:]+)\s*$/gm)]
-    .map((match) => fingerprint(match[1]));
-  requireCheck(apkPins.length === 1 && apkPins[0] && metadata.pins.includes(apkPins[0]), 'APK certificate does not match assetlinks');
+  requireCheck(String(aabPackage).trim() === metadata.packageId && String(aabVersionCode).trim() === String(metadata.appVersionCode)
+    && String(aabVersionName).trim() === metadata.appVersionName, 'AAB package or version does not match TWA manifest');
+  const apkPin = singleCertificateFingerprint(apkSignerPem);
+  const aabPin = singleCertificateFingerprint(aabCertificatePem);
+  requireCheck(metadata.pins.includes(apkPin), 'APK certificate does not match assetlinks');
   requireCheck(/\bjar verified\./i.test(String(aabSignature)), 'AAB signature could not be verified');
   requireCheck(!/unsigned entries/i.test(String(aabSignature)), 'AAB contains unsigned entries');
-  requireCheck(aabPins.length === 1 && aabPins[0] === apkPins[0], 'AAB certificate does not match the verified APK');
-  return metadata;
+  requireCheck(aabPin === apkPin, 'AAB certificate does not match the verified APK');
+  return { ...metadata, verifiedFingerprint: apkPin };
+}
+
+export async function assertLiveAssetlinks({ manifest, metadata, verifiedFingerprint, fetchImpl = fetch }) {
+  requireCheck(manifest.host === '3bot-blog.vercel.app', 'Unexpected Android host');
+  requireCheck(metadata.pins.includes(verifiedFingerprint), 'Verified APK fingerprint is absent from source assetlinks');
+  const response = await fetchImpl('https://3bot-blog.vercel.app/.well-known/assetlinks.json', {
+    redirect: 'error', signal: AbortSignal.timeout(15000), headers: { Accept: 'application/json' }
+  });
+  requireCheck(response.ok, `Unable to confirm live assetlinks (HTTP ${response.status})`);
+  const live = releaseMetadata(manifest, await response.json());
+  requireCheck(live.pins.includes(verifiedFingerprint), 'Verified APK fingerprint is absent from live assetlinks');
 }
 
 export async function assertNewReleaseTag({ repository, tag, token, fetchImpl = fetch }) {
@@ -63,9 +94,17 @@ function run(binary, args) {
 }
 
 async function main() {
-  const metadata = releaseMetadata(JSON.parse(readFileSync('twa-manifest.json', 'utf8')),
-    JSON.parse(readFileSync('public/.well-known/assetlinks.json', 'utf8')));
+  const manifest = JSON.parse(readFileSync('twa-manifest.json', 'utf8'));
+  const metadata = releaseMetadata(manifest, JSON.parse(readFileSync('public/.well-known/assetlinks.json', 'utf8')));
+  if (process.argv[2] === '--prepare-build-manifest') {
+    // Bubblewrap reads appVersion, but the older source records appVersionName.
+    // Normalize only this ephemeral build checkout; never change the repo here.
+    writeFileSync('twa-manifest.json', JSON.stringify({ ...manifest, appVersion: metadata.appVersionName, appVersionName: metadata.appVersionName }) + '\n');
+    return;
+  }
   if (process.argv[2] === '--check-new-tag') {
+    requireCheck(process.env.VERIFIED_RELEASE_TAG === metadata.tag, 'Verified release tag does not match source manifest');
+    await assertLiveAssetlinks({ manifest, metadata, verifiedFingerprint: process.env.VERIFIED_FINGERPRINT });
     console.log(await assertNewReleaseTag({ repository: process.env.GITHUB_REPOSITORY, tag: metadata.tag, token: process.env.GH_TOKEN }));
     return;
   }
@@ -74,14 +113,19 @@ async function main() {
   const apk = 'app-release-signed.apk';
   const aab = 'app-release-bundle.aab';
   const bundleValue = (xpath) => run('java', ['-jar', process.env.BUNDLETOOL_JAR, 'dump', 'manifest', `--bundle=${aab}`, `--xpath=${xpath}`]);
-  verifyReleaseIdentity(metadata, {
+  const verified = verifyReleaseIdentity(metadata, {
     apkBadging: run(join(sdk, 'aapt'), ['dump', 'badging', apk]),
-    apkSigner: run(join(sdk, 'apksigner'), ['verify', '--print-certs', apk]),
+    apkSignerPem: run(join(sdk, 'apksigner'), ['verify', '--print-certs-pem', apk]),
     aabPackage: bundleValue('/manifest/@package'),
     aabVersionCode: bundleValue('/manifest/@android:versionCode'),
-    aabCertificate: run('keytool', ['-printcert', '-jarfile', aab]),
+    aabVersionName: bundleValue('/manifest/@android:versionName'),
+    aabCertificatePem: run('keytool', ['-printcert', '-rfc', '-jarfile', aab]),
     aabSignature: run('jarsigner', ['-verify', aab])
   });
+  if (process.env.GITHUB_OUTPUT) {
+    const sha256 = (path) => createHash('sha256').update(readFileSync(path)).digest('hex');
+    appendFileSync(process.env.GITHUB_OUTPUT, `release_tag=${verified.tag}\nfingerprint=${verified.verifiedFingerprint}\napk_sha256=${sha256(apk)}\naab_sha256=${sha256(aab)}\n`);
+  }
   console.log(`Verified Android identity for ${metadata.packageId} (${metadata.tag}) against assetlinks`);
 }
 
