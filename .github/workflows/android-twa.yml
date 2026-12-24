@@ -2,14 +2,22 @@ name: android-twa
 
 on:
   workflow_dispatch:
+    inputs:
+      publish_release:
+        description: Publish a NEW Android release (existing tags are immutable)
+        type: boolean
+        default: false
   push:
     branches: [main]
     paths:
       - twa-manifest.json
-      - .github/workflows/android-twa.yml
 
 permissions:
   contents: write
+
+concurrency:
+  group: android-twa-release
+  cancel-in-progress: false
 
 jobs:
   build:
@@ -43,13 +51,23 @@ jobs:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
           RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
           RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
+          PUBLISH_RELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_release }}
         run: |
-          if [ -n "$KEYSTORE_BASE64" ]; then
+          set -eu
+          if [ "$PUBLISH_RELEASE" = true ] && [ "$GITHUB_REF" != refs/heads/main ]; then
+            echo "Publishing is only allowed from main." >&2
+            exit 1
+          fi
+          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$RELEASE_KEYSTORE_PASSWORD" ] && [ -n "$RELEASE_KEY_PASSWORD" ]; then
             echo "$KEYSTORE_BASE64" | base64 -d > android.keystore
             echo "SIGNING=release" >> "$GITHUB_ENV"
             echo "KEYSTORE_PASSWORD=$RELEASE_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
             echo "KEY_PASSWORD=$RELEASE_KEY_PASSWORD" >> "$GITHUB_ENV"
           else
+            if [ "$PUBLISH_RELEASE" = true ]; then
+              echo "Release signing credentials are incomplete; refusing to publish." >&2
+              exit 1
+            fi
             keytool -genkeypair -v -keystore android.keystore -alias threebotblog \
               -keyalg RSA -keysize 2048 -validity 10000 \
               -storepass android -keypass android \
@@ -70,6 +88,15 @@ jobs:
           bubblewrap update --skipVersionUpgrade
           bubblewrap doctor
           bubblewrap build --skipPwaValidation
+      - name: Verify signed release identity against assetlinks
+        if: env.SIGNING == 'release'
+        run: |
+          set -euo pipefail
+          export ANDROID_BUILD_TOOLS="$(find /usr/local/lib/android/sdk/build-tools -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
+          export BUNDLETOOL_JAR="$RUNNER_TEMP/bundletool-all-1.18.3.jar"
+          curl --fail --location --retry 2 --silent --show-error https://github.com/google/bundletool/releases/download/1.18.3/bundletool-all-1.18.3.jar -o "$BUNDLETOOL_JAR"
+          echo "a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29  $BUNDLETOOL_JAR" | sha256sum -c -
+          node scripts/verify-android-release.mjs
       - name: Upload artifacts
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -78,13 +105,16 @@ jobs:
             app-release-bundle.aab
             app-release-signed.apk
           if-no-files-found: error
-      - name: Publish GitHub release
-        uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v1.0.0
-          name: مدونة 3bot — الإصدار 1.0.0
-          body: |
-            تطبيق أندرويد TWA لمدونة 3bot يعمل بملء الشاشة دون شريط عنوان (تحقق روابط assetlinks مكتمل)، موقّع بمفتاح الإصدار الثابت. ملف APK للتثبيت المباشر وAAB لمتجر Play. الموقع: https://3bot-blog.vercel.app
-          files: |
-            app-release-signed.apk
-            app-release-bundle.aab
+      - name: Publish a new GitHub release
+        if: github.event_name == 'workflow_dispatch' && inputs.publish_release && github.ref == 'refs/heads/main' && env.SIGNING == 'release'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="$(node scripts/verify-android-release.mjs --check-new-tag)"
+          # Create a new ref atomically: an existing tag is never updated even
+          # if someone creates it after the preflight check.
+          gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$tag" -f "sha=$GITHUB_SHA" --silent
+          gh release create "$tag" app-release-signed.apk app-release-bundle.aab \
+            --verify-tag --title "مدونة 3bot — الإصدار ${tag#v}" \
+            --notes "تطبيق أندرويد TWA موقّع؛ تم التحقق من هوية APK وAAB وبصمة assetlinks قبل النشر. الموقع: https://3bot-blog.vercel.app"

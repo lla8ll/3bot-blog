@@ -1165,3 +1165,58 @@ test('export includes every media URL in order, legacy included', () => {
     { type: 'image', url: 'https://cdn.test/old.jpg', position: 0 }
   ]);
 });
+
+test('android release workflow rejects implicit publishing and old tags', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const workflow = await readFile(new URL('../.github/workflows/android-twa.yml', import.meta.url), 'utf8');
+  assert.match(workflow, /workflow_dispatch:[\s\S]*?publish_release:[\s\S]*?default: false/);
+  assert.doesNotMatch(workflow, /^\s+- \.github\/workflows\/android-twa\.yml\s*$/m);
+  assert.match(workflow, /if:.*github\.event_name == 'workflow_dispatch'.*inputs\.publish_release.*github\.ref == 'refs\/heads\/main'.*env\.SIGNING == 'release'/);
+  assert.doesNotMatch(workflow, /tag_name: v1\.0\.0|action-gh-release/);
+  assert.match(workflow, /node scripts\/verify-android-release\.mjs/);
+  assert.match(workflow, /node scripts\/verify-android-release\.mjs --check-new-tag/);
+  assert.match(workflow, /gh release create/);
+});
+
+test('android release identity verifies both signed artifacts against version and assetlinks', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const { releaseMetadata, verifyReleaseIdentity } = await import('../scripts/verify-android-release.mjs');
+  const manifest = JSON.parse(await readFile(new URL('../twa-manifest.json', import.meta.url), 'utf8'));
+  const assetlinks = JSON.parse(await readFile(new URL('../public/.well-known/assetlinks.json', import.meta.url), 'utf8'));
+  const meta = releaseMetadata(manifest, assetlinks);
+  const pin = meta.pins[0];
+  const good = {
+    apkBadging: `package: name='${meta.packageId}' versionCode='${meta.appVersionCode}' versionName='${meta.appVersionName}'`,
+    apkSigner: `Signer #1 certificate SHA-256 digest: ${pin}`,
+    aabPackage: `${meta.packageId}\n`, aabVersionCode: `${meta.appVersionCode}\n`,
+    aabCertificate: `\n\t SHA256: ${pin.match(/../g).join(':').toUpperCase()}\n`,
+    aabSignature: 'jar verified.\nWarning: This jar has a self-signed certificate.'
+  };
+  assert.equal(verifyReleaseIdentity(meta, good).tag, `v${manifest.appVersionName}`);
+  for (const bad of [
+    { apkBadging: good.apkBadging.replace(meta.packageId, 'com.invalid.app') },
+    { apkBadging: good.apkBadging.replace(`versionCode='${meta.appVersionCode}'`, "versionCode='999'") },
+    { apkSigner: `Signer #1 certificate SHA-256 digest: ${'0'.repeat(64)}` },
+    { apkSigner: `${good.apkSigner}\nSigner #2 certificate SHA-256 digest: ${pin}` },
+    { aabPackage: 'com.invalid.app' }, { aabVersionCode: '999' },
+    { aabCertificate: `SHA256: ${'0'.repeat(64)}` },
+    { aabSignature: 'jar is unsigned.' }, { aabSignature: 'jar verified.\nThis jar contains unsigned entries.' }
+  ]) assert.throws(() => verifyReleaseIdentity(meta, { ...good, ...bad }));
+  assert.throws(() => releaseMetadata({ ...manifest, appVersionName: '1.0.0-debug' }, assetlinks));
+  assert.throws(() => releaseMetadata({ ...manifest, packageId: 'com.invalid.app' }, assetlinks));
+  assert.throws(() => releaseMetadata(manifest, assetlinks.map((entry) => ({ ...entry, relation: [] }))));
+});
+
+test('android publishing verifies new tag and release absence and fails closed on API errors', async () => {
+  const { assertNewReleaseTag } = await import('../scripts/verify-android-release.mjs');
+  const base = { repository: 'owner/repo', tag: 'v1.2.3', token: 'synthetic-test-token' };
+  const calls = [];
+  const absent = async (url, options) => { calls.push({ url, options }); return { status: 404 }; };
+  assert.equal(await assertNewReleaseTag({ ...base, fetchImpl: absent }), base.tag);
+  assert.deepEqual(calls.map(({ url }) => url), ['https://api.github.com/repos/owner/repo/git/ref/tags/v1.2.3', 'https://api.github.com/repos/owner/repo/releases/tags/v1.2.3']);
+  for (const { options } of calls) assert.equal(options.redirect, 'error');
+  for (const statuses of [[200], [404, 200], [401], [403], [500], [404, 503]]) {
+    await assert.rejects(assertNewReleaseTag({ ...base, fetchImpl: async () => ({ status: statuses.shift() }) }));
+  }
+  await assert.rejects(assertNewReleaseTag({ ...base, token: '', fetchImpl: absent }));
+});
