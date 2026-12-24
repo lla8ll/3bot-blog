@@ -45,6 +45,46 @@ const MAX_MEDIA_BYTES = 25 * 1024 * 1024;
 const IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif']);
 const VIDEO_TYPES = new Set(['video/mp4', 'video/webm']);
 
+// --- Media privacy disclosure helpers ---
+const MEDIA_PRIVACY_WARNING = 'تنبيه: تُطبّق قيود الظهور داخل المدونة فقط. أي شخص يحصل على رابط الصورة أو الفيديو قد يفتحه مباشرة خارج المدونة دون تسجيل دخول. لا ترسل وسائط حساسة.';
+
+function composerPrivacyScope({ selectedCommunity = '', communityVisibility = null, protectedAccount = false } = {}) {
+  if (selectedCommunity) {
+    if (communityVisibility === 'private') return { label: 'مجتمع خاص', note: 'تظهر المشاركة داخل المجتمع الخاص وفق العضوية والصلاحيات داخل المدونة.', restricted: true };
+    if (communityVisibility === 'public') return { label: 'مجتمع عام', note: protectedAccount ? 'تظهر المشاركة داخل المجتمع العام وفق إعدادات حماية حسابك.' : 'تظهر المشاركة داخل المجتمع العام ورابطها المباشر، لا في الرئيسية.', restricted: Boolean(protectedAccount) };
+    return { label: 'نطاق غير مؤكد', note: 'تعذّر تحديد خصوصية المجتمع المختار. تحقّق من وجهة النشر قبل المشاركة.', restricted: true };
+  }
+  if (protectedAccount) return { label: 'حساب محمي', note: 'تظهر المشاركة داخل المدونة وفق إعدادات حماية حسابك.', restricted: true };
+  return { label: 'منشورات عامة', note: 'منشورك عام ويظهر في صفحتك وفي الصفحة الرئيسية باسمك.', restricted: false };
+}
+
+function confirmRestrictedMedia(hasMedia, restricted, ask = (message) => window.confirm(message)) {
+  return !hasMedia || !restricted || ask(`${MEDIA_PRIVACY_WARNING} هل تريد المتابعة؟`);
+}
+// --- End media privacy disclosure helpers ---
+
+function privacyScopeForDestination(selectedCommunity = '') {
+  const community = selectedCommunity && (currentCommunity?.slug === selectedCommunity
+    ? currentCommunity : myCommunities.find((item) => item.slug === selectedCommunity));
+  return composerPrivacyScope({ selectedCommunity, communityVisibility: community?.visibility,
+    protectedAccount: Boolean(currentUser?.isProtected) });
+}
+
+function syncComposerPrivacy() {
+  const scope = privacyScopeForDestination(document.querySelector('#communitySelect')?.value || '');
+  const pill = document.querySelector('#visibilityPillLabel');
+  if (pill) pill.textContent = scope.label;
+  const note = document.querySelector('#privacyNote');
+  if (note) note.textContent = `${scope.note} ${scope.restricted ? MEDIA_PRIVACY_WARNING : 'لا تشارك معلومات شخصية أو حساسة.'}`;
+}
+
+function mediaPrivacyHint(input, id) {
+  const hint = make('p', 'field-hint', MEDIA_PRIVACY_WARNING);
+  hint.id = id;
+  if (input) input.setAttribute('aria-describedby', id);
+  return hint;
+}
+
 async function uploadMediaToCloudinary(file, type) {
   if (file.size > MAX_MEDIA_BYTES) {
     throw new Error('حجم الملف يتجاوز الحد الأقصى وهو 25 ميغابايت.');
@@ -646,9 +686,11 @@ function syncComposer() {
   contentField.placeholder = type === 'poll' ? 'اكتب سؤال الاستطلاع...' : (isMedia ? 'أضف وصفًا اختياريًا...' : 'اكتب فكرتك هنا...');
   contentField.required = type === 'text' || type === 'poll';
   if (type === 'poll' && optionsHost.children.length === 0) { addOption(); addOption(); }
+  syncComposerPrivacy();
 }
 
 typeField.addEventListener('change', syncComposer);
+document.querySelector('#communitySelect')?.addEventListener('change', syncComposerPrivacy);
 document.querySelector('#addOption').addEventListener('click', () => addOption());
 function updateCharCount() {
   const count = contentField.value.length;
@@ -1133,7 +1175,8 @@ function toggleQuoteForm(post, card, button) {
   const quotePicker = createMediaPicker({ onError: (text) => showToast(text, 'error') });
   const row = make('div', 'quote-form-actions');
   row.append(submit, cancel);
-  formEl.append(textarea, quotePicker.element, policySelect, communitySelect, row);
+  const quoteMediaHint = mediaPrivacyHint(quotePicker.element.querySelector('input[type="file"]'), `quote-media-privacy-${post.id}`);
+  formEl.append(textarea, quotePicker.element, quoteMediaHint, policySelect, communitySelect, row);
   formEl.addEventListener('submit', async (event) => {
     event.preventDefault();
     const content = textarea.value.trim();
@@ -1142,6 +1185,8 @@ function toggleQuoteForm(post, card, button) {
       textarea.focus();
       return;
     }
+    // Quoted content may have visibility context not represented in the picker.
+    if (!confirmRestrictedMedia(quotePicker.count > 0, true)) return;
     submit.disabled = true;
     submit.textContent = 'جارٍ النشر...';
     try {
@@ -1906,7 +1951,11 @@ async function loadMyCommunities() {
     const general = make('option', '', 'المدونة العامة (صفحتي والرئيسية)');
     general.value = '';
     select.append(general);
-    for (const community of myCommunities) {
+    const available = [...myCommunities];
+    if (currentCommunity?.viewerStatus === 'approved' && !available.some((item) => item.slug === currentCommunity.slug)) {
+      available.push(currentCommunity);
+    }
+    for (const community of available) {
       if (community.viewerStatus !== 'approved') continue;
       const option = make('option', '',
         `${community.visibility === 'private' ? '🔒' : '👥'} ${community.name} (مجتمع)`);
@@ -1914,6 +1963,7 @@ async function loadMyCommunities() {
       select.append(option);
     }
     select.value = communitySlug || current || '';
+    syncComposerPrivacy();
   }
 }
 
@@ -2118,6 +2168,7 @@ async function loadConversationPage() {
     fileInput.type = 'file';
     fileInput.accept = 'image/jpeg,image/png,image/webp,image/gif,video/mp4,video/webm';
     fileInput.setAttribute('aria-label', 'إرفاق صورة أو فيديو');
+    const mediaHint = mediaPrivacyHint(fileInput, 'dm-media-privacy');
     const message = make('p', 'form-message', '');
     message.setAttribute('role', 'status');
     message.setAttribute('aria-live', 'polite');
@@ -2134,6 +2185,7 @@ async function loadConversationPage() {
       };
       if (!content && !file) return fail('اكتب رسالة أو أرفق صورة أو فيديو أولًا.');
       if (file && file.size > MAX_MEDIA_BYTES) return fail('حجم الملف يتجاوز الحد الأقصى وهو 25 ميغابايت.');
+      if (!confirmRestrictedMedia(Boolean(file), true)) return;
       submit.disabled = true;
       submit.textContent = 'جارٍ الإرسال...';
       message.textContent = '';
@@ -2163,7 +2215,7 @@ async function loadConversationPage() {
         submit.textContent = 'إرسال';
       }
     });
-    formEl.append(textarea, fileInput, submit, message);
+    formEl.append(textarea, fileInput, mediaHint, submit, message);
     feed.append(formEl);
   } catch (error) {
     feed.replaceChildren(make('p', 'empty-state', error.message || 'تعذر تحميل المحادثة.'));
@@ -2324,8 +2376,21 @@ async function loadCommunityPage() {
     });
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error || 'المجتمع غير موجود.');
+    const firstCommunityLoad = !currentCommunity;
     currentCommunity = data.community;
     const community = data.community;
+    const select = document.querySelector('#communitySelect');
+    if (select && community.viewerStatus === 'approved') {
+      // A missing/failed list response must never silently route a private
+      // community's first publication to the public blog.
+      if (![...select.options].some((option) => option.value === community.slug)) {
+        const option = make('option', '', `${community.visibility === 'private' ? '🔒' : '👥'} ${community.name} (مجتمع)`);
+        option.value = community.slug;
+        select.append(option);
+      }
+      if (firstCommunityLoad) select.value = community.slug;
+    }
+    syncComposerPrivacy();
     setupDiscoveryShell(
       community.visibility === 'private' ? 'مجتمع خاص 🔒' : 'مجتمع عام 👥',
       community.name);
@@ -2641,6 +2706,8 @@ function renderReplyComposer(post) {
     onError: (text) => { message.textContent = text; message.className = 'form-message error'; showToast(text, 'error'); }
   });
   replyPicker.element.hidden = true;
+  const replyMediaHint = mediaPrivacyHint(replyPicker.element.querySelector('input[type="file"]'), 'reply-media-privacy');
+  replyMediaHint.hidden = true;
   const policySelect = makeReplyPolicySelect('reply-reply-policy');
   const message = make('p', 'form-message', '');
   message.setAttribute('role', 'status');
@@ -2650,6 +2717,7 @@ function renderReplyComposer(post) {
   const syncReplyForm = () => {
     const isMedia = typeSelect.value === 'image';
     replyPicker.element.hidden = !isMedia;
+    replyMediaHint.hidden = !isMedia;
     textarea.placeholder = isMedia ? 'أضف وصفًا اختياريًا لردك...' : 'اكتب ردك هنا...';
   };
   typeSelect.addEventListener('change', syncReplyForm);
@@ -2662,6 +2730,8 @@ function renderReplyComposer(post) {
     if (!hasMedia && !content) return fail('اكتب نص الرد أولًا.');
     if (content.length > MAX_CONTENT_LENGTH) return fail('النص أطول من الحد المسموح.');
     if (typeSelect.value === 'image' && !replyPicker.count) return fail('اختر ملفًا واحدًا على الأقل قبل نشر الرد.');
+    // Replies inherit their parent's community and may have protected ancestors.
+    if (!confirmRestrictedMedia(hasMedia, true)) return;
     submit.disabled = true;
     submit.textContent = 'جارٍ نشر الرد...';
     message.textContent = '';
@@ -2694,7 +2764,7 @@ function renderReplyComposer(post) {
       submit.textContent = 'نشر الرد';
     }
   });
-  formEl.append(typeSelect, textarea, replyPicker.element, policySelect, submit, message);
+  formEl.append(typeSelect, textarea, replyPicker.element, replyMediaHint, policySelect, submit, message);
   section.append(formEl);
   return section;
 }
@@ -2857,6 +2927,7 @@ form.addEventListener('submit', async (event) => {
   const selectedCommunity = document.querySelector('#communitySelect')?.value || '';
   const isMediaType = type === 'image' || type === 'video';
   if (isMediaType && !mainMediaPicker.count) return showMessage('اختر ملفًا واحدًا على الأقل قبل النشر.', true);
+  if (!confirmRestrictedMedia(isMediaType, privacyScopeForDestination(selectedCommunity).restricted)) return;
 
   submitButton.disabled = true; submitButton.textContent = 'جارٍ النشر...'; formMessage.textContent = '';
   try {
