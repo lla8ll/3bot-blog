@@ -1644,11 +1644,18 @@ export function r2SignedRequest({ method, key, now = new Date(), env = process.e
   };
 }
 
-export function evaluateR2Head(head, expectedType, maxBytes = maxMediaBytes) {
+export function evaluateR2Head(head, expectedType, maxBytes = maxMediaBytes, allocatedKey = null) {
   if (!head || typeof head !== 'object') return { ok: false, reason: 'missing' };
-  const bytes = Number(head.contentLength);
-  if (!Number.isFinite(bytes) || bytes < 0) return { ok: false, reason: 'missing' };
-  if (!r2ExtensionFor(head.contentType, expectedType)) return { ok: false, reason: 'format' };
+  const raw = head.contentLength;
+  if (!(typeof raw === 'number' || (typeof raw === 'string' && /^\d+$/.test(raw)))) {
+    return { ok: false, reason: 'missing' };
+  }
+  const bytes = Number(raw);
+  if (!Number.isSafeInteger(bytes) || bytes <= 0) return { ok: false, reason: 'missing' };
+  const extension = r2ExtensionFor(head.contentType, expectedType);
+  if (!extension || (allocatedKey && !String(allocatedKey).toLowerCase().endsWith(`.${extension}`))) {
+    return { ok: false, reason: 'format' };
+  }
   if (bytes > maxBytes) return { ok: false, reason: 'too_large' };
   return { ok: true, reason: null };
 }
@@ -4759,6 +4766,27 @@ app.get('/api/messages/unread-count', requireUser, async (req, res) => {
   }
 });
 
+export async function markConversationRead(db, recipientId, senderId) {
+  const connection = await db.getConnection();
+  try {
+    await connection.beginTransaction();
+    await connection.execute(
+      'UPDATE direct_messages SET read_at = NOW() WHERE sender_id = ? AND recipient_id = ? AND read_at IS NULL',
+      [senderId, recipientId]
+    );
+    await connection.execute(
+      "UPDATE notifications SET read_at = COALESCE(read_at, NOW()) WHERE recipient_id = ? AND actor_id = ? AND type = 'direct_message' AND read_at IS NULL",
+      [recipientId, senderId]
+    );
+    await connection.commit();
+  } catch (error) {
+    await connection.rollback().catch(() => {});
+    throw error;
+  } finally {
+    connection.release();
+  }
+}
+
 app.get('/api/messages/:username', requireUser, async (req, res) => {
   const username = normalizeUsername(req.params.username);
   const limit = parsePageLimit(req.query?.limit, 30, 50);
@@ -4794,21 +4822,8 @@ app.get('/api/messages/:username', requireUser, async (req, res) => {
     }
     const hasMore = rows.length > limit;
     const pageRows = (hasMore ? rows.slice(0, limit) : rows).reverse();
-    if (!beforeId) {
-      // Opening the conversation marks its incoming messages (and their
-      // notifications) read.
-      await pool.execute(
-        'UPDATE direct_messages SET read_at = NOW() WHERE sender_id = ? AND recipient_id = ? AND read_at IS NULL',
-        [String(target.id), me]
-      );
-      await pool.execute(
-        "UPDATE notifications SET read_at = COALESCE(read_at, NOW()) WHERE recipient_id = ? AND actor_id = ? AND type = 'direct_message' AND read_at IS NULL",
-        [me, String(target.id)]
-      );
-      for (const row of pageRows) {
-        if (String(row.recipientId) === String(me) && !row.readAt) row.readAt = new Date();
-      }
-    }
+    // GET (including implicit HEAD) is strictly read-only. The client marks
+    // the conversation read through its explicit, same-origin POST below.
     const gate = await directMessageGate(me, target);
     res.json({
       user: publicUser(target),
@@ -4830,11 +4845,15 @@ app.post('/api/messages/:username/read', requireUser, socialActionLimiter, async
   try {
     const target = await loadProfileTarget(username);
     if (!target) return res.status(404).json({ error: 'هذا المستخدم غير موجود.' });
-    await pool.execute(
-      'UPDATE direct_messages SET read_at = NOW() WHERE sender_id = ? AND recipient_id = ? AND read_at IS NULL',
-      [String(target.id), req.currentUser.id]
-    );
-    res.json({ ok: true, unreadCount: await unreadMessageCountFor(req.currentUser.id) });
+    if (String(target.id) === String(req.currentUser.id)) {
+      return res.status(400).json({ error: 'لا يمكنك مراسلة نفسك.' });
+    }
+    await markConversationRead(pool, req.currentUser.id, String(target.id));
+    res.json({
+      ok: true,
+      unreadCount: await unreadMessageCountFor(req.currentUser.id),
+      unreadNotificationCount: await unreadNotificationCountFor(req.currentUser.id)
+    });
   } catch {
     res.status(500).json({ error: 'تعذر تعليم الرسائل كمقروءة الآن.' });
   }
@@ -5879,7 +5898,12 @@ async function verifySignedAsset(publicId, expectedType) {
     const evaluation = evaluateR2Head({
       contentLength: response.headers.get('content-length'),
       contentType: (response.headers.get('content-type') || '').split(';')[0].trim()
-    }, expectedType);
+    }, expectedType, maxMediaBytes, String(publicId).slice(3));
+    // Missing/invalid size metadata is not proof that the stored bytes are
+    // invalid. Reject attachment for now without destroying the pending file.
+    if (!evaluation.ok && evaluation.reason === 'missing') {
+      return { ok: false, kind: 'transient', reason: 'lookup_failed' };
+    }
     if (!evaluation.ok) return { ok: false, kind: 'invalid', reason: evaluation.reason };
     return { ok: true };
   }

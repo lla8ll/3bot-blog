@@ -1518,3 +1518,44 @@ test('authenticated password verification endpoints apply shared durable rate li
   assert.equal(await verifyPassword('synthetic-passphrase', hash), true);
   assert.equal(await verifyPassword('x'.repeat(129), hash), false);
 });
+
+test('R2 HEAD requires finite positive integer bytes and matches the allocated object extension', () => {
+  for (const contentLength of [null, undefined, '', ' ', '0', 0, -1, '1.5', '1e2', true, 'NaN']) {
+    assert.equal(evaluateR2Head({ contentLength, contentType: 'image/png' }, 'image').ok, false, String(contentLength));
+  }
+  const pngKey = 'posts/user-7/123e4567-e89b-12d3-a456-426614174000.png';
+  assert.equal(evaluateR2Head({ contentLength: '100', contentType: 'image/jpeg' }, 'image', MAX_MEDIA_BYTES, pngKey).reason, 'format');
+  assert.equal(evaluateR2Head({ contentLength: '100', contentType: 'image/png' }, 'image', MAX_MEDIA_BYTES, pngKey).ok, true);
+  assert.equal(evaluateR2Head({ contentLength: String(MAX_MEDIA_BYTES), contentType: 'video/webm' }, 'video', MAX_MEDIA_BYTES, 'posts/user-7/123e4567-e89b-12d3-a456-426614174000.webm').ok, true);
+});
+
+test('conversation GET is read-only and explicit read action updates matching participant and notifications atomically', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const { markConversationRead } = await import('../server.js');
+  const source = await readFile(new URL('../server.js', import.meta.url), 'utf8');
+  const getRoute = source.slice(source.indexOf("app.get('/api/messages/:username'"), source.indexOf("app.post('/api/messages/:username/read'"));
+  assert.doesNotMatch(getRoute, /(?:UPDATE|INSERT INTO|DELETE FROM)\s/);
+  assert.doesNotMatch(getRoute, /markConversationRead\(/);
+  const postRoute = source.slice(source.indexOf("app.post('/api/messages/:username/read'"), source.indexOf("app.post('/api/messages/:username',"));
+  assert.match(postRoute, /markConversationRead\(pool, req.currentUser.id, String\(target.id\)\)/);
+  for (const fail of [false, true]) {
+    const actions = [];
+    const connection = {
+      beginTransaction: async () => actions.push('begin'),
+      execute: async (sql, params) => {
+        if (sql.includes('direct_messages')) { assert.deepEqual(params, ['sender', 'viewer']); actions.push('messages'); }
+        else { assert.match(sql, /notifications.*recipient_id = \? AND actor_id = \?/s); assert.deepEqual(params, ['viewer', 'sender']); actions.push('notifications'); if (fail) throw Error('synthetic database failure'); }
+      },
+      commit: async () => actions.push('commit'),
+      rollback: async () => actions.push('rollback'),
+      release: () => actions.push('release')
+    };
+    const db = { getConnection: async () => connection };
+    if (fail) await assert.rejects(markConversationRead(db, 'viewer', 'sender'));
+    else await markConversationRead(db, 'viewer', 'sender');
+    assert.deepEqual(actions, ['begin', 'messages', 'notifications', fail ? 'rollback' : 'commit', 'release']);
+  }
+  const client = await readFile(new URL('../public/app.js', import.meta.url), 'utf8');
+  const convo = client.slice(client.indexOf('async function loadConversationPage()'), client.indexOf('function renderCommunityCard('));
+  assert.match(convo, /\/read`,\s*\{\s*method: 'POST'/);
+});
