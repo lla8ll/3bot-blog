@@ -1963,6 +1963,7 @@ export async function hashPassword(password) {
 }
 
 export async function verifyPassword(password, stored) {
+  if (typeof password !== 'string' || !password || password.length > 128) return false;
   try {
     const [scheme, saltPart, hashPart] = String(stored || '').split('$');
     if (scheme !== 'scrypt' || !saltPart || !hashPart) return false;
@@ -2057,8 +2058,10 @@ function parseCookies(req) {
   return out;
 }
 
-function isHttpsRequest(req) {
-  return Boolean(req.secure || String(req.get('x-forwarded-proto') || '').split(',')[0].trim() === 'https');
+export function shouldSecureCookie(req, env = process.env) {
+  // Express req.secure honors the configured trust proxy policy; do not read
+  // an untrusted forwarding header directly. Production cookies are always Secure.
+  return isProductionEnv(env) || Boolean(req.secure);
 }
 
 function cookieOptions(req, token, maxAgeSec, cookieName = SESSION_COOKIE) {
@@ -2069,7 +2072,7 @@ function cookieOptions(req, token, maxAgeSec, cookieName = SESSION_COOKIE) {
     'SameSite=Strict',
     `Max-Age=${maxAgeSec}`
   ];
-  if (isHttpsRequest(req)) parts.push('Secure');
+  if (shouldSecureCookie(req)) parts.push('Secure');
   return parts.join('; ');
 }
 
@@ -2453,21 +2456,40 @@ app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
   next();
 });
+function allowsUnsafeApiRequest(req) {
+  const site = req.get('Sec-Fetch-Site');
+  if (site && site !== 'same-origin' && site !== 'none') return false;
+  let expectedOrigin;
+  try {
+    expectedOrigin = new URL(`${req.protocol}://${req.get('host')}`).origin;
+  } catch {
+    return false;
+  }
+  // Origin is authoritative if present. Older browsers may send only Referer;
+  // modern same-origin fetch metadata is also a positive browser signal.
+  const origin = req.get('Origin');
+  if (origin !== undefined) return origin === expectedOrigin;
+  const referer = req.get('Referer');
+  if (referer !== undefined) {
+    try { return new URL(referer).origin === expectedOrigin; } catch { return false; }
+  }
+  return site === 'same-origin';
+}
+
 app.use('/api', (req, res, next) => {
   res.setHeader('Cache-Control', 'private, no-store');
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
   res.on('finish', () => {
     if (req.method === 'GET' || !req.route?.path) return;
     if (req.route.path.startsWith('/api/admin/') || req.route.path.startsWith('/api/auth/')) {
       console.info(JSON.stringify({ event: 'account-action', route: req.route.path, status: res.statusCode }));
     }
   });
-  if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method)) {
-    const site = req.get('Sec-Fetch-Site');
-    if (site && site !== 'same-origin' && site !== 'none') {
-      return res.status(403).json({ error: 'الطلب غير مسموح من هذا الموقع.' });
-    }
+  if (!['GET', 'HEAD', 'OPTIONS'].includes(req.method) && !allowsUnsafeApiRequest(req)) {
+    return res.status(403).json({ error: 'الطلب غير مسموح من هذا الموقع.' });
   }
   next();
 });
@@ -2679,6 +2701,14 @@ const accountExportLimiter = dbRateLimit({
   windowMs: 60 * 60 * 1000,
   limit: 5,
   message: 'طلبات تصدير كثيرة. حاول مجددًا بعد ساعة.',
+  keysFor: (req) => [`ip:${requestIp(req)}`, req.currentUser ? `user:${req.currentUser.id}` : null]
+});
+const credentialVerificationLimiter = dbRateLimit({
+  scope: 'credential-verification',
+  windowMs: 15 * 60 * 1000,
+  limit: 5,
+  skipSuccessfulRequests: true,
+  message: 'محاولات تحقق كثيرة. حاول مجددًا بعد 15 دقيقة.',
   keysFor: (req) => [`ip:${requestIp(req)}`, req.currentUser ? `user:${req.currentUser.id}` : null]
 });
 const accountDeleteLimiter = dbRateLimit({
@@ -3563,7 +3593,7 @@ app.post('/api/auth/recover', recoverLimiter, requireTurnstile, async (req, res)
   }
 });
 
-app.post('/api/auth/password', requireUser, async (req, res) => {
+app.post('/api/auth/password', requireUser, credentialVerificationLimiter, async (req, res) => {
   const currentPassword = String(req.body?.currentPassword || '');
   const newPassword = String(req.body?.newPassword || '');
   if (newPassword.length < 8 || newPassword.length > 128) {
@@ -3590,7 +3620,7 @@ app.post('/api/auth/password', requireUser, async (req, res) => {
   }
 });
 
-app.post('/api/auth/recovery-code', requireUser, async (req, res) => {
+app.post('/api/auth/recovery-code', requireUser, credentialVerificationLimiter, async (req, res) => {
   const password = String(req.body?.password || '');
   try {
     const [rows] = await pool.execute(

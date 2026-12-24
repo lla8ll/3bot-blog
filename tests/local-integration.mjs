@@ -20,7 +20,7 @@ const server = spawn(process.execPath, ['server.js'], {
 });
 async function call(path, method = 'GET', body, cookie = '', status = 200) {
   const response = await fetch('http://127.0.0.1:4319/api/' + path, {
-    method, headers: { 'Content-Type': 'application/json', cookie },
+    method, headers: { 'Content-Type': 'application/json', Origin: 'http://127.0.0.1:4319', cookie },
     body: JSON.stringify(body), redirect: 'error'
   });
   assert.equal(response.status, status, method + ' ' + path + ' ' + response.status);
