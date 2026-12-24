@@ -1,4 +1,4 @@
-const CACHE_NAME = '3bot-blog-v11';
+const CACHE_NAME = '3bot-blog-v12';
 const STATIC_ASSETS = [
   '/styles.css',
   '/app.js',
@@ -8,8 +8,15 @@ const STATIC_ASSETS = [
   '/theme.js',
   '/initial-theme.js',
   '/manifest.webmanifest',
+  '/favicon.ico',
+  '/icons/icon-16.png',
+  '/icons/icon-32.png',
+  '/icons/icon-96.png',
+  '/icons/apple-touch-icon.png',
   '/icons/icon-192.png',
-  '/icons/icon-512.png'
+  '/icons/icon-512.png',
+  '/icons/icon-maskable-192.png',
+  '/icons/icon-maskable-512.png'
 ];
 
 self.addEventListener('install', (event) => {
