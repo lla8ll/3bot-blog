@@ -77,12 +77,14 @@ try {
   await call('messages/user_b', 'GET', undefined, '', 401);
   const search = await call(`search?q=${encodeURIComponent('سرية جدًا')}`);
   assert.equal(search.posts.length, 0, 'DM text never in search');
-  // Open marks read + clears DM notifications.
+  // GET remains read-only; explicit read action clears DM notifications.
   const convo = await call('messages/user_a?limit=1', 'GET', undefined, b.cookie);
   assert.equal(convo.messages.length, 1);
   assert.ok(convo.nextBeforeId, 'older page cursor');
   const older = await call(`messages/user_a?limit=1&before=${convo.nextBeforeId}`, 'GET', undefined, b.cookie);
   assert.equal(older.messages[0].content, secret);
+  assert.equal((await call('messages/unread-count', 'GET', undefined, b.cookie)).unreadCount, 2);
+  await call('messages/user_a/read', 'POST', undefined, b.cookie);
   assert.equal((await call('messages/unread-count', 'GET', undefined, b.cookie)).unreadCount, 0);
   bNotifs = (await call('notifications?limit=50', 'GET', undefined, b.cookie)).notifications;
   assert.ok(bNotifs.filter((n) => n.type === 'direct_message').every((n) => n.readAt),

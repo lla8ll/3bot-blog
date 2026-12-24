@@ -2105,6 +2105,20 @@ async function loadConversationPage() {
     const data = await response.json().catch(() => ({}));
     if (!response.ok) throw new Error(data.error || 'تعذر تحميل المحادثة.');
     unreadMessageCount = Number(data.unreadCount || 0);
+    // Opening a conversation still marks its incoming messages and notices
+    // as read, but only through an explicit same-origin state-changing POST.
+    try {
+      const readResponse = await fetch(`/api/messages/${encodeURIComponent(conversationUsername)}/read`, {
+        method: 'POST', credentials: 'same-origin', headers: { Accept: 'application/json' }
+      });
+      if (readResponse.ok) {
+        const read = await readResponse.json();
+        unreadMessageCount = Number(read.unreadCount || 0);
+        unreadNotificationCount = Number(read.unreadNotificationCount || 0);
+      }
+    } catch {
+      // A failed read receipt does not prevent the conversation rendering.
+    }
     renderAccountActions();
     setupDiscoveryShell('رسالة خاصة',
       `${data.user.displayName || data.user.username} (@${data.user.username})`);
