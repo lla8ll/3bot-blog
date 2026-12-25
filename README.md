@@ -359,6 +359,11 @@ https://3bot-blog.vercel.app
 `assetlinks.json` لاكتمال تحقق روابط TWA عند البناء بمفتاح الإصدار (أسرار
 التوقيع في GitHub Actions)، فينتج APK للتوزيع المباشر وAAB.
 يتحقق سير العمل من حزمة التطبيق وإصداره وشهادتي APK وAAB وبصمة `assetlinks.json`.
+إصدار أندرويد الحالي في المصدر **2.17.0** (`versionCode 2`)، ورقمه موحّد مع
+إصدار التطبيق في `package.json` منذ هذا الإصدار (كان إصدار أندرويد السابق
+1.0.0 برقم مستقل)، مع بقاء `versionCode` متزايدًا مستقلًا. إصدارات أندرويد
+على [صفحة الإصدارات](https://github.com/lla8ll/3bot-blog/releases) بملفي APK
+وAAB وملف `SHA256SUMS` وملاحظات عربية من [CHANGELOG.md](CHANGELOG.md).
 تعديل إعداد التطبيق يبني ملفًا للمراجعة فقط؛ النشر اليدوي من `main` بإدخال
 `publish_release=true` يتطلب إصدارًا جديدًا (مع `appVersion` و`appVersionName` متطابقين
 ورقم `appVersionCode` متزايد)، ومفتاح إصدار صحيحًا وبصمة حية مطابقة. لا يستبدل إصدارًا
