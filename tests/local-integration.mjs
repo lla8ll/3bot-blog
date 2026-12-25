@@ -48,7 +48,7 @@ try {
   assert.equal((await call('posts/' + post.id)).post.content, content);
   assert.equal(feed.posts[0].author.username, account.username);
   assert.equal((await call('users/test_author')).posts[0].id, post.id);
-  console.log('PASS author and multiline text without Cloudinary');
+  console.log('PASS author and multiline text without media storage');
   const poll = await call('posts', 'POST', { type: 'poll', content: 'اختر', options: ['أ', 'ب'] }, cookie, 201);
   const pollOptions = (await call('posts')).posts[0].options;
   const pick = { optionId: pollOptions[0].id, voterId: randomUUID() };

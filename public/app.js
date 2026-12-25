@@ -85,7 +85,7 @@ function mediaPrivacyHint(input, id) {
   return hint;
 }
 
-async function uploadMediaToCloudinary(file, type) {
+async function uploadMedia(file, type) {
   if (file.size > MAX_MEDIA_BYTES) {
     throw new Error('حجم الملف يتجاوز الحد الأقصى وهو 25 ميغابايت.');
   }
@@ -101,34 +101,16 @@ async function uploadMediaToCloudinary(file, type) {
   });
   const sign = await signResponse.json().catch(() => ({}));
   if (!signResponse.ok) throw new Error(sign.error || 'تعذر تجهيز رفع الملف.');
-
-  if (sign.provider === 'r2') {
-    const putResponse = await fetch(sign.uploadUrl, {
-      method: 'PUT',
-      headers: { 'Content-Type': sign.contentType },
-      body: file
-    });
-    if (!putResponse.ok) throw new Error('تعذر رفع الملف إلى التخزين الدائم. حاول مجددًا.');
-    return { mediaUrl: sign.mediaUrl, mediaPublicId: sign.mediaPublicId };
+  if (sign.provider !== 'r2' || !sign.uploadUrl || !sign.mediaUrl || !sign.mediaPublicId) {
+    throw new Error('تعذر تجهيز رفع الملف إلى التخزين. حاول مجددًا.');
   }
-
-  const payload = new FormData();
-  payload.append('file', file);
-  payload.append('api_key', sign.apiKey);
-  payload.append('timestamp', String(sign.timestamp));
-  payload.append('signature', sign.signature);
-  payload.append('folder', sign.folder);
-  payload.append('public_id', sign.publicId);
-  payload.append('allowed_formats', sign.allowedFormats);
-  payload.append('overwrite', String(sign.overwrite));
-
-  const uploadResponse = await fetch(sign.uploadUrl, { method: 'POST', body: payload });
-  const uploaded = await uploadResponse.json().catch(() => ({}));
-  if (!uploadResponse.ok || !uploaded.secure_url || !uploaded.public_id) {
-    const message = (uploaded && uploaded.error && uploaded.error.message) || 'تعذر رفع الملف إلى التخزين الدائم. حاول مجددًا.';
-    throw new Error(message);
-  }
-  return { mediaUrl: uploaded.secure_url, mediaPublicId: uploaded.public_id };
+  const putResponse = await fetch(sign.uploadUrl, {
+    method: 'PUT',
+    headers: { 'Content-Type': sign.contentType },
+    body: file
+  });
+  if (!putResponse.ok) throw new Error('تعذر رفع الملف إلى التخزين الدائم. حاول مجددًا.');
+  return { mediaUrl: sign.mediaUrl, mediaPublicId: sign.mediaPublicId };
 }
 
 
@@ -299,7 +281,7 @@ function createMediaPicker({ onError = () => {}, showInput = true } = {}) {
         item.error = '';
         render();
         try {
-          item.uploaded = await uploadMediaToCloudinary(item.file, item.type);
+          item.uploaded = await uploadMedia(item.file, item.type);
           item.state = 'done';
         } catch (error) {
           item.state = 'error';
@@ -2207,7 +2189,7 @@ async function loadConversationPage() {
         let body = { content };
         if (file) {
           const mediaType = VIDEO_TYPES.has(file.type) ? 'video' : 'image';
-          const uploaded = await uploadMediaToCloudinary(file, mediaType);
+          const uploaded = await uploadMedia(file, mediaType);
           body = { ...body, mediaType, mediaUrl: uploaded.mediaUrl, mediaPublicId: uploaded.mediaPublicId };
         }
         const sendResponse = await fetch(`/api/messages/${encodeURIComponent(conversationUsername)}`, {

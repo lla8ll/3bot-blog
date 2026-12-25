@@ -62,33 +62,16 @@ async function uploadAvatar(file) {
   });
   const sign = await signResponse.json().catch(() => ({}));
   if (!signResponse.ok) throw new Error(sign.error || 'تعذر تجهيز رفع الصورة.');
-
-  if (sign.provider === 'r2') {
-    const putResponse = await fetch(sign.uploadUrl, {
-      method: 'PUT',
-      headers: { 'Content-Type': sign.contentType },
-      body: file
-    });
-    if (!putResponse.ok) throw new Error('تعذر رفع الملف إلى التخزين الدائم. حاول مجددًا.');
-    return { avatarUrl: sign.mediaUrl, avatarPublicId: sign.mediaPublicId };
+  if (sign.provider !== 'r2' || !sign.uploadUrl || !sign.mediaUrl || !sign.mediaPublicId) {
+    throw new Error('تعذر تجهيز رفع الصورة إلى التخزين. حاول مجددًا.');
   }
-
-  const payload = new FormData();
-  payload.append('file', file);
-  payload.append('api_key', sign.apiKey);
-  payload.append('timestamp', String(sign.timestamp));
-  payload.append('signature', sign.signature);
-  payload.append('folder', sign.folder);
-  payload.append('public_id', sign.publicId);
-  payload.append('allowed_formats', sign.allowedFormats);
-  payload.append('overwrite', String(sign.overwrite));
-
-  const uploadResponse = await fetch(sign.uploadUrl, { method: 'POST', body: payload });
-  const uploaded = await uploadResponse.json().catch(() => ({}));
-  if (!uploadResponse.ok || !uploaded.secure_url || !uploaded.public_id) {
-    throw new Error('تعذر رفع الصورة. حاول مجددًا.');
-  }
-  return { avatarUrl: uploaded.secure_url, avatarPublicId: uploaded.public_id };
+  const putResponse = await fetch(sign.uploadUrl, {
+    method: 'PUT',
+    headers: { 'Content-Type': sign.contentType },
+    body: file
+  });
+  if (!putResponse.ok) throw new Error('تعذر رفع الملف إلى التخزين الدائم. حاول مجددًا.');
+  return { avatarUrl: sign.mediaUrl, avatarPublicId: sign.mediaPublicId };
 }
 
 avatarFile.addEventListener('change', () => {

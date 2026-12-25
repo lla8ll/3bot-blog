@@ -6,7 +6,6 @@ import { fileURLToPath } from 'node:url';
 import express from 'express';
 import { rateLimit } from 'express-rate-limit';
 import mysql from 'mysql2/promise';
-import { v2 as cloudinary } from 'cloudinary';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -14,9 +13,6 @@ const publicDir = path.join(__dirname, 'public');
 const app = express();
 const port = Number(process.env.PORT || 3000);
 const maxMediaBytes = 25 * 1024 * 1024;
-const IMAGE_FORMATS = 'jpg,png,webp,gif';
-const VIDEO_FORMATS = 'mp4,webm';
-const MEDIA_FOLDER = '3bot-blog/posts';
 const SESSION_COOKIE = '3bot_admin';
 const USER_SESSION_COOKIE = '3bot_user';
 const SESSION_MAX_AGE_MS = 12 * 60 * 60 * 1000;
@@ -90,45 +86,20 @@ export function shortAltText(content, fallback = 'صورة منشورة') {
   return chars.length > 120 ? `${chars.slice(0, 117).join('')}…` : text;
 }
 
-// Insert a delivery transform into an owned Cloudinary URL. Anything that is
-// not a plain res.cloudinary.com upload URL is rejected (null) so callers
-// fall back to the stored URL untouched.
-export function cloudinaryDisplayUrl(url, type = 'image', maxWidth = 1200) {
-  let parsed;
-  try { parsed = new URL(String(url || '')); } catch { return null; }
-  if (parsed.protocol !== 'https:' || parsed.hostname !== 'res.cloudinary.com') return null;
-  if (parsed.username || parsed.password || parsed.search || parsed.hash) return null;
-  const match = parsed.pathname.match(/^\/[^/]+\/(image|video)\/upload\/(.+)$/);
-  if (!match || match[1] !== type) return null;
-  const rest = match[2];
-  const firstSegment = rest.split('/')[0];
-  // Already transformed (a segment with transform keys) or a versioned path
-  // is expected; anything else is left alone.
-  if (!/^v\d+$/.test(firstSegment) && !rest.includes('/')) return null;
-  if (/^[a-z]{1,3}_[^/]*,/.test(firstSegment) || /^[a-z]{1,3}_[^/]*$/.test(firstSegment) && !/^v\d+$/.test(firstSegment)) {
-    return parsed.toString();
-  }
-  const transform = `f_auto,q_auto,w_${maxWidth},c_limit`;
-  parsed.pathname = parsed.pathname.replace('/upload/', `/upload/${transform}/`);
-  return parsed.toString();
-}
-
-export function cloudinaryPosterUrl(url) {
-  const display = cloudinaryDisplayUrl(url, 'video', 1280);
-  if (!display) return null;
-  return display.replace(/\.(mp4|webm)$/i, '.jpg');
-}
-
 // --- Media gateway (pure, unit-tested) ---
-// Stored media URLs (R2 public-read or Cloudinary upload URLs) are never
-// handed to clients any more. Serializers emit /media/<ref> instead, where
-// ref is the SHA-256 of the stored URL: it cannot be reversed into the
-// storage link, and the gateway re-checks the viewer's session and the
-// referencing rows (post chain / DM participants / avatar) before it
-// redirects to a short-lived signed R2 GET or proxies a Cloudinary asset.
-// A copied gateway link therefore opens nothing for a holder who could not
-// see the content inside the blog. Foreign URLs (never produced by the
-// signed-upload flow) pass through unchanged.
+// Stored media URLs (R2 references, plus legacy references to the removed
+// Cloudinary provider still sitting in old rows) are never handed to
+// clients. Serializers emit /media/<ref> instead, where ref is the SHA-256
+// of the stored URL: it cannot be reversed into the storage link, and the
+// gateway re-checks the viewer's session and the referencing rows (post
+// chain / DM participants / avatar) before it redirects to a short-lived
+// signed R2 GET. Legacy Cloudinary references are recognised only so they
+// stay hidden behind the gateway, which answers them 404 (the provider was
+// removed in 2.17.0 and its files deleted by the owner); the storage link
+// is never exposed and nothing is proxied. A copied gateway link therefore
+// opens nothing for a holder who could not see the content inside the
+// blog. Foreign URLs (never produced by the signed-upload flow) pass
+// through unchanged.
 export const MEDIA_GATEWAY_VARIANTS = ['orig', 'display', 'poster', 'avatar', 'avatar-sm'];
 
 export function mediaAssetRef(storedUrl) {
@@ -142,6 +113,7 @@ export function isGatewayMediaUrl(storedUrl, env = process.env) {
   let parsed;
   try { parsed = new URL(value); } catch { return false; }
   if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return false;
+  // Legacy rows from the removed provider: gateway-hidden, answered 404.
   if (parsed.hostname === 'res.cloudinary.com') return true;
   if (parsed.hostname.endsWith('.r2.dev') || parsed.hostname.endsWith('.r2.cloudflarestorage.com')) return true;
   const publicBase = String(env?.R2_PUBLIC_URL || '').trim();
@@ -158,26 +130,22 @@ export function mediaGatewayUrl(storedUrl, variant = 'orig', env = process.env) 
   return `/media/${mediaAssetRef(storedUrl)}?v=${v}`;
 }
 
-// Display/poster variants keep their previous semantics: only Cloudinary
-// assets have transformed derivatives, everything else falls back to the
-// original through the gateway.
-export function mediaDisplayGatewayUrl(storedUrl, type = 'image') {
-  if (!storedUrl || !cloudinaryDisplayUrl(storedUrl, type === 'video' ? 'video' : 'image', type === 'video' ? 1280 : 1200)) return null;
-  return mediaGatewayUrl(storedUrl, 'display');
+// R2 has no transformed derivatives, so display/poster/avatar variants are
+// always null and clients fall back to the original through the gateway.
+// The fields stay in the payload shape for compatibility.
+export function mediaDisplayGatewayUrl(_storedUrl, _type = 'image') {
+  return null;
 }
 
-export function mediaPosterGatewayUrl(storedUrl) {
-  if (!storedUrl || !cloudinaryPosterUrl(storedUrl)) return null;
-  return mediaGatewayUrl(storedUrl, 'poster');
+export function mediaPosterGatewayUrl(_storedUrl) {
+  return null;
 }
 
-export function avatarGatewayUrls(storedUrl, small = false) {
+export function avatarGatewayUrls(storedUrl, _small = false) {
   if (!storedUrl) return { avatarUrl: null, avatarDisplayUrl: null };
   return {
     avatarUrl: mediaGatewayUrl(storedUrl, 'orig'),
-    avatarDisplayUrl: cloudinaryDisplayUrl(storedUrl, 'image', small ? 160 : 320)
-      ? mediaGatewayUrl(storedUrl, small ? 'avatar-sm' : 'avatar')
-      : null
+    avatarDisplayUrl: null
   };
 }
 
@@ -776,9 +744,6 @@ export function baseSitemapEntries() {
 }
 
 const ENV_KEYS_TO_CLEAN = [
-  'CLOUDINARY_CLOUD_NAME',
-  'CLOUDINARY_API_KEY',
-  'CLOUDINARY_API_SECRET',
   'DB_HOST',
   'DB_PORT',
   'DB_USER',
@@ -818,16 +783,6 @@ export function normalizeProcessEnv(env = process.env) {
     }
   }
   return env;
-}
-
-export function cloudinarySecretIssues(secret = process.env.CLOUDINARY_API_SECRET, apiKey = process.env.CLOUDINARY_API_KEY) {
-  const issues = [];
-  if (!secret) return issues;
-  if (secret.includes('*')) issues.push('contains_asterisk');
-  if (/\s/.test(secret)) issues.push('contains_whitespace');
-  if (apiKey && secret === apiKey) issues.push('equals_api_key');
-  if (secret.length < 20 || secret.length > 40) issues.push('unexpected_length');
-  return issues;
 }
 
 export const MIN_SESSION_SECRET_LENGTH = 32;
@@ -1010,19 +965,9 @@ function logSecretStrengthCheck() {
   else console.warn(message);
 }
 
-function logCloudinaryConfigCheck() {
-  const secret = process.env.CLOUDINARY_API_SECRET || '';
-  const issues = cloudinarySecretIssues(secret, process.env.CLOUDINARY_API_KEY);
-  if (!issues.length) return;
-  console.error(
-    'Cloudinary configuration warning: check the server-side credentials.'
-  );
-}
-
 normalizeProcessEnv();
 logSecretStrengthCheck();
 logAntiAbuseConfigCheck();
-logCloudinaryConfigCheck();
 
 function isTlsDisabled(sslMode) {
   return ['disabled', 'disable', 'false', '0'].includes(String(sslMode || '').toLowerCase());
@@ -1586,62 +1531,18 @@ export async function ensureSchema() {
   }
 }
 
-function isCloudinaryConfigured() {
-  return Boolean(
-    process.env.CLOUDINARY_CLOUD_NAME
-    && process.env.CLOUDINARY_API_KEY
-    && process.env.CLOUDINARY_API_SECRET
-  );
-}
-
-function configureCloudinary() {
-  cloudinary.config({
-    cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
-    api_key: process.env.CLOUDINARY_API_KEY,
-    api_secret: process.env.CLOUDINARY_API_SECRET,
-    secure: true
-  });
-}
-
-function escapeRegExp(value) {
-  return String(value).replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
-function isOwnedCloudinaryAsset(url, publicId, expectedType) {
-  const cloud = process.env.CLOUDINARY_CLOUD_NAME;
-  if (!cloud || !url || !publicId) return false;
-  const prefix = `${MEDIA_FOLDER}/`;
-  if (!String(publicId).startsWith(prefix)) return false;
-  const leaf = String(publicId).slice(prefix.length);
-  if (!leaf || leaf.includes('/') || leaf.includes('..') || leaf.includes('%') || leaf.includes('\\')) return false;
-  let parsed;
-  try { parsed = new URL(String(url)); } catch { return false; }
-  if (parsed.protocol !== 'https:' || parsed.hostname !== 'res.cloudinary.com') return false;
-  if (parsed.username || parsed.password || parsed.search || parsed.hash) return false;
-  const resource = expectedType === 'video' ? 'video' : 'image';
-  const allowedExt = expectedType === 'video' ? 'mp4|webm' : 'jpg|jpeg|png|webp|gif';
-  const pattern = new RegExp(
-    `^/${escapeRegExp(cloud)}/${resource}/upload/v\\d+/${escapeRegExp(MEDIA_FOLDER)}/${escapeRegExp(leaf)}(?:\\.(?:${allowedExt}))?$`,
-    'i'
-  );
-  try {
-    return pattern.test(decodeURIComponent(parsed.pathname));
-  } catch {
-    return false;
-  }
-}
-
-
-// --- Cloudflare R2 media storage (optional; Cloudinary remains fallback) ---
-// When the four R2_* credential variables are set, R2 is the default upload
-// provider. R2_PUBLIC_URL is optional legacy configuration: display goes
-// through the media gateway with short-lived signed GETs, so the bucket's
-// public read access can (and should) be switched off in Cloudflare and
-// R2_PUBLIC_URL removed without breaking uploads or display. Legacy
-// Cloudinary assets keep working for display, verification of any
-// still-pending upload, and deletion. R2 object ids are stored in the same
-// media_uploads/posts/users columns with an "r2:" prefix, and new R2 rows
-// store the canonical "r2://<key>" form instead of a public URL.
+// --- Cloudflare R2 media storage (the only media provider) ---
+// When the four R2_* credential variables are set, media uploads work;
+// without them uploads fail with a clear Arabic message while text posts
+// and polls keep working. R2_PUBLIC_URL is optional legacy configuration:
+// display goes through the media gateway with short-lived signed GETs, so
+// the bucket's public read access can (and should) be switched off in
+// Cloudflare and R2_PUBLIC_URL removed without breaking uploads or
+// display. R2 object ids are stored in the media_uploads/posts/users
+// columns with an "r2:" prefix, and new R2 rows store the canonical
+// "r2://<key>" form instead of a public URL. References to the removed
+// Cloudinary provider in old rows are hidden behind the gateway and
+// answered 404; they can no longer be attached, verified or displayed.
 
 export const R2_ENV_VARS = ['R2_ACCOUNT_ID', 'R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY', 'R2_BUCKET', 'R2_PUBLIC_URL'];
 export const R2_REQUIRED_ENV_VARS = ['R2_ACCOUNT_ID', 'R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY', 'R2_BUCKET'];
@@ -1651,9 +1552,7 @@ export function isR2Configured(env = process.env) {
 }
 
 export function mediaProvider(env = process.env) {
-  if (isR2Configured(env)) return 'r2';
-  if (env?.CLOUDINARY_CLOUD_NAME && env?.CLOUDINARY_API_KEY && env?.CLOUDINARY_API_SECRET) return 'cloudinary';
-  return null;
+  return isR2Configured(env) ? 'r2' : null;
 }
 
 export const R2_CONTENT_TYPES = {
@@ -1816,8 +1715,7 @@ export function evaluateR2Head(head, expectedType, maxBytes = maxMediaBytes, all
 }
 
 function isOwnedMediaAsset(url, publicId, expectedType) {
-  return isOwnedCloudinaryAsset(url, publicId, expectedType)
-    || isOwnedR2Asset(url, publicId, expectedType);
+  return isOwnedR2Asset(url, publicId, expectedType);
 }
 
 // --- Pure security helpers (exported for unit tests) ---
@@ -1837,22 +1735,6 @@ export function canAttachMedia(row, ownerKey, resourceType) {
     && row.status === 'pending'
     && row.resource_type === resourceType
   );
-}
-
-const ALLOWED_CLOUDINARY_FORMATS = {
-  image: new Set(['jpg', 'jpeg', 'png', 'webp', 'gif']),
-  video: new Set(['mp4', 'webm'])
-};
-
-export function evaluateCloudinaryAsset(resource, expectedType, maxBytes = maxMediaBytes) {
-  if (!resource || typeof resource !== 'object') return { ok: false, reason: 'missing' };
-  if (resource.resource_type !== expectedType) return { ok: false, reason: 'type' };
-  const format = String(resource.format || '').toLowerCase();
-  if (!ALLOWED_CLOUDINARY_FORMATS[expectedType]?.has(format)) return { ok: false, reason: 'format' };
-  const bytes = Number(resource.bytes);
-  if (!Number.isFinite(bytes) || bytes < 0) return { ok: false, reason: 'missing' };
-  if (bytes > maxBytes) return { ok: false, reason: 'too_large' };
-  return { ok: true, reason: null };
 }
 
 export function isSessionVersionCurrent(tokenVersion, databaseVersion) {
@@ -2605,8 +2487,8 @@ app.disable('x-powered-by');
 app.use((req, res, next) => {
   res.setHeader('Content-Security-Policy', [
     "default-src 'self'", "script-src 'self' https://challenges.cloudflare.com", "style-src 'self' 'unsafe-inline' https://fonts.googleapis.com",
-    "font-src 'self' https://fonts.gstatic.com", "img-src 'self' data: blob: https://res.cloudinary.com https://*.r2.dev https://*.r2.cloudflarestorage.com",
-    "media-src 'self' blob: https://res.cloudinary.com https://*.r2.dev https://*.r2.cloudflarestorage.com", "connect-src 'self' https://api.cloudinary.com https://challenges.cloudflare.com https://*.r2.dev https://*.r2.cloudflarestorage.com",
+    "font-src 'self' https://fonts.gstatic.com", "img-src 'self' data: blob: https://*.r2.dev https://*.r2.cloudflarestorage.com",
+    "media-src 'self' blob: https://*.r2.dev https://*.r2.cloudflarestorage.com", "connect-src 'self' https://challenges.cloudflare.com https://*.r2.dev https://*.r2.cloudflarestorage.com",
     "frame-src https://challenges.cloudflare.com",
     "base-uri 'none'", "object-src 'none'", "frame-ancestors 'none'", "form-action 'self'"
   ].join('; '));
@@ -2928,9 +2810,10 @@ const mediaLimiter = rateLimit({
   message: 'طلبات وسائط كثيرة خلال فترة قصيرة. حاول مجددًا بعد قليل.'
 });
 
-// Media uploads go straight from the browser to Cloudinary with a signed
-// request; the server never receives file bodies, so there is no multipart
-// endpoint (the old Multer path was unused by the client and is removed).
+// Media uploads go straight from the browser to Cloudflare R2 with a
+// signed request; the server never receives file bodies, so there is no
+// multipart endpoint (the old Multer path was unused by the client and is
+// removed).
 
 app.get('/_health', async (_req, res) => {
   try {
@@ -5029,7 +4912,7 @@ app.post('/api/messages/:username', requireUser, directMessageLimiter, async (re
     mediaUrl = String(req.body?.mediaUrl || '').trim();
     mediaPublicId = String(req.body?.mediaPublicId || '').trim();
     if (!mediaUrl || !mediaPublicId) return res.status(400).json({ error: 'اختر ملف الوسائط المطلوب.' });
-    if (!mediaProvider()) return res.status(503).json({ error: 'رفع الوسائط غير متاح حاليًا لأن خدمة التخزين غير مُعدّة.' });
+    if (!mediaProvider()) return res.status(503).json({ error: 'رفع الوسائط غير متاح حاليًا لأن تخزين Cloudflare R2 غير مُعدّ. يمكنك نشر النصوص والاستطلاعات دون وسائط.' });
     if (!isOwnedMediaAsset(mediaUrl, mediaPublicId, mediaType)) {
       return res.status(400).json({ error: 'رابط الوسائط غير صالح أو لا ينتمي إلى حساب التخزين.' });
     }
@@ -5953,59 +5836,25 @@ app.get('/media/:ref', mediaLimiter, async (req, res) => {
       res.setHeader('Cache-Control', 'private, no-store');
       return res.status(404).json({ error: 'الوسائط غير موجودة.' });
     }
-    const { storedUrl, mediaType } = decision.reference;
-    res.setHeader('Cache-Control', decision.isPublic ? 'public, max-age=300' : 'private, no-store');
+    const { storedUrl } = decision.reference;
     // R2: hand the authorized browser a signed GET that expires in
     // 120 seconds; range requests and video seeking stay native.
     const r2Key = r2KeyFromStoredUrl(storedUrl);
-    if (r2Key) {
-      if (variant === 'poster') return res.status(404).json({ error: 'الوسائط غير موجودة.' });
-      const signed = r2PresignedGetUrl({ key: r2Key, expiresSec: 120 });
-      if (!signed) return res.status(503).json({ error: 'تعذر تحميل الوسائط الآن.' });
-      return res.redirect(302, signed);
-    }
-    // Cloudinary legacy assets have no signed delivery for public upload
-    // URLs, so the gateway proxies the bytes itself and the storage link
-    // never reaches the client. Only this blog's own folder is proxied.
-    let parsed = null;
-    try { parsed = new URL(String(storedUrl)); } catch { parsed = null; }
-    const ownedCloudinary = parsed
-      && parsed.protocol === 'https:'
-      && parsed.hostname === 'res.cloudinary.com'
-      && /^\/[^/]+\/(image|video)\/upload\/(?:v\d+\/)?3bot-blog\/posts\/[^/]+$/.test(parsed.pathname);
-    if (!ownedCloudinary) {
+    if (!r2Key || variant === 'poster') {
+      // Legacy references to the removed Cloudinary provider (and any
+      // other non-R2 stored value) are answered 404 behind the gateway:
+      // the storage link is never exposed and nothing is proxied, so old
+      // media simply stops displaying without breaking the page.
       res.setHeader('Cache-Control', 'private, no-store');
       return res.status(404).json({ error: 'الوسائط غير موجودة.' });
     }
-    const type = mediaType === 'video' ? 'video' : 'image';
-    const upstreamUrl = variant === 'poster'
-      ? cloudinaryPosterUrl(storedUrl)
-      : variant === 'display'
-        ? cloudinaryDisplayUrl(storedUrl, type, type === 'video' ? 1280 : 1200)
-        : variant === 'avatar'
-          ? cloudinaryDisplayUrl(storedUrl, 'image', 320)
-          : variant === 'avatar-sm'
-            ? cloudinaryDisplayUrl(storedUrl, 'image', 160)
-            : storedUrl;
-    if (!upstreamUrl) return res.status(404).json({ error: 'الوسائط غير موجودة.' });
-    const upstream = await fetch(upstreamUrl, {
-      method: req.method === 'HEAD' ? 'HEAD' : 'GET',
-      headers: req.get('range') ? { Range: req.get('range') } : {},
-      signal: AbortSignal.timeout(120000)
-    }).catch(() => null);
-    if (!upstream || (!upstream.ok && upstream.status !== 416)) {
-      return res.status(502).json({ error: 'تعذر تحميل الوسائط الآن.' });
+    const signed = r2PresignedGetUrl({ key: r2Key, expiresSec: 120 });
+    if (!signed) {
+      res.setHeader('Cache-Control', 'private, no-store');
+      return res.status(503).json({ error: 'تعذر تحميل الوسائط الآن.' });
     }
-    for (const header of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'etag']) {
-      const value = upstream.headers.get(header);
-      if (value) res.setHeader(header, value);
-    }
-    res.status(upstream.status);
-    if (req.method === 'HEAD' || !upstream.body) return res.end();
-    const { Readable } = await import('node:stream');
-    const stream = Readable.fromWeb(upstream.body);
-    req.on('close', () => stream.destroy());
-    return stream.pipe(res);
+    res.setHeader('Cache-Control', decision.isPublic ? 'public, max-age=300' : 'private, no-store');
+    return res.redirect(302, signed);
   } catch {
     if (!res.headersSent) {
       res.setHeader('Cache-Control', 'private, no-store');
@@ -6115,23 +5964,13 @@ async function destroyR2Asset(publicId) {
   }
 }
 
-async function destroyMediaAsset(publicId, postType) {
-  return String(publicId || '').startsWith('r2:')
-    ? destroyR2Asset(publicId)
-    : destroyCloudinaryAsset(publicId, postType);
-}
-
-async function destroyCloudinaryAsset(publicId, postType) {
-  if (!publicId || !isCloudinaryConfigured()) return false;
-  configureCloudinary();
-  const resourceType = postType === 'video' ? 'video' : 'image';
-  try {
-    const result = await cloudinary.uploader.destroy(publicId, { resource_type: resourceType, invalidate: true, timeout: 5000 });
-    return result?.result === 'ok' || result?.result === 'not found';
-  } catch {
-    // Keep the database delete even if remote deletion fails.
-    return false;
-  }
+async function destroyMediaAsset(publicId, _postType) {
+  if (String(publicId || '').startsWith('r2:')) return destroyR2Asset(publicId);
+  // Legacy asset of the removed provider: nothing remote left to call
+  // (the owner deletes those files at the provider), so report disposal
+  // and let the caller drop the local ownership row instead of retrying
+  // forever.
+  return Boolean(publicId);
 }
 
 async function countMediaReferences(publicId, connection = pool) {
@@ -6196,7 +6035,7 @@ export async function discardPendingUpload(database, publicId, type, destroy = d
   }
 }
 
-// Verify a signed-upload asset actually exists in Cloudinary with an allowed
+// Verify a signed-upload asset actually exists in R2 with an allowed
 // format/type and within the size cap. Returns one of:
 // { ok: true } | { ok: false, kind: 'invalid' } | { ok: false, kind: 'transient' }
 async function verifySignedAsset(publicId, expectedType) {
@@ -6225,19 +6064,8 @@ async function verifySignedAsset(publicId, expectedType) {
     if (!evaluation.ok) return { ok: false, kind: 'invalid', reason: evaluation.reason };
     return { ok: true };
   }
-  configureCloudinary();
-  let resource;
-  try {
-    resource = await cloudinary.api.resource(publicId, { resource_type: expectedType });
-  } catch (error) {
-    if (error?.http_code === 404 || error?.error?.http_code === 404) {
-      return { ok: false, kind: 'invalid', reason: 'missing' };
-    }
-    return { ok: false, kind: 'transient', reason: 'lookup_failed' };
-  }
-  const evaluation = evaluateCloudinaryAsset(resource, expectedType);
-  if (!evaluation.ok) return { ok: false, kind: 'invalid', reason: evaluation.reason };
-  return { ok: true };
+  // A pending upload from the removed provider can never be attached.
+  return { ok: false, kind: 'invalid', reason: 'missing' };
 }
 
 // Shared gate for attaching a signed upload: ownership row must be pending and
@@ -6280,7 +6108,7 @@ async function claimMediaUpload(connection, publicId, ownerKey, expectedType) {
 async function preparePostMedia(items, ownerKey) {
   if (!items.length) return { ok: true };
   if (!mediaProvider()) {
-    return { ok: false, status: 503, error: 'رفع الوسائط غير متاح حاليًا لأن خدمة التخزين غير مُعدّة.' };
+    return { ok: false, status: 503, error: 'رفع الوسائط غير متاح حاليًا لأن تخزين Cloudflare R2 غير مُعدّ. يمكنك نشر النصوص والاستطلاعات دون وسائط.' };
   }
   for (const item of items) {
     if (!isOwnedMediaAsset(item.url, item.publicId, item.type)) {
@@ -6313,88 +6141,34 @@ async function insertPostMedia(connection, postId, items) {
 
 app.post('/api/uploads/sign', requirePublisher, uploadSignLimiter, async (req, res) => {
   const requestedType = String(req.body?.resourceType || '');
-  if (isR2Configured()) {
-    if (requestedType !== 'image' && requestedType !== 'video') {
-      return res.status(400).json({ error: 'نوع الملف غير صالح.' });
-    }
-    const contentType = String(req.body?.contentType || '').toLowerCase();
-    const ownerKey = ownerKeyForPublisher(req.publisher);
-    const key = r2ObjectKey(ownerKey, requestedType, contentType);
-    if (!key) return res.status(400).json({ error: 'صيغة الملف غير مدعومة أو لا تطابق نوع المشاركة.' });
-    const publicId = `r2:${key}`;
-    try {
-      await pool.execute(
-        "INSERT INTO media_uploads (public_id, owner_key, resource_type, status) VALUES (?, ?, ?, 'pending')",
-        [publicId, ownerKey, requestedType]
-      );
-      await cleanupOrphanUploads().catch(() => {});
-    } catch {
-      return res.status(500).json({ error: 'تعذر تجهيز رفع الملف الآن. حاول مجددًا.' });
-    }
-    return res.json({
-      provider: 'r2',
-      uploadUrl: r2PresignedPutUrl({ key, contentType }),
-      mediaUrl: r2StoredUrl(key),
-      mediaPublicId: publicId,
-      contentType,
-      resourceType: requestedType,
-      maxFileBytes: maxMediaBytes
-    });
+  if (!isR2Configured()) {
+    return res.status(503).json({ error: 'رفع الوسائط غير متاح حاليًا لأن تخزين Cloudflare R2 غير مُعدّ. يمكنك نشر النصوص والاستطلاعات دون وسائط.' });
   }
-  if (!isCloudinaryConfigured()) {
-    return res.status(503).json({ error: 'رفع الوسائط غير متاح حاليًا لأن خدمة التخزين غير مُعدّة.' });
-  }
-  if ((process.env.CLOUDINARY_API_SECRET || '').includes('*')) {
-    return res.status(500).json({ error: 'رفع الوسائط غير متاح حاليًا. تواصل مع مسؤول الموقع.' });
-  }
-  const resourceType = String(req.body?.resourceType || '');
-  if (resourceType !== 'image' && resourceType !== 'video') {
+  if (requestedType !== 'image' && requestedType !== 'video') {
     return res.status(400).json({ error: 'نوع الملف غير صالح.' });
   }
-  const timestamp = Math.floor(Date.now() / 1000);
-  const publicId = crypto.randomUUID();
-  const allowedFormats = resourceType === 'video' ? VIDEO_FORMATS : IMAGE_FORMATS;
+  const contentType = String(req.body?.contentType || '').toLowerCase();
+  const ownerKey = ownerKeyForPublisher(req.publisher);
+  const key = r2ObjectKey(ownerKey, requestedType, contentType);
+  if (!key) return res.status(400).json({ error: 'صيغة الملف غير مدعومة أو لا تطابق نوع المشاركة.' });
+  const publicId = `r2:${key}`;
   try {
-    // Record ownership before issuing the signature; only this owner may
-    // later attach the asset. Also sweep a few day-old orphan uploads.
     await pool.execute(
       "INSERT INTO media_uploads (public_id, owner_key, resource_type, status) VALUES (?, ?, ?, 'pending')",
-      [`${MEDIA_FOLDER}/${publicId}`, ownerKeyForPublisher(req.publisher), resourceType]
+      [publicId, ownerKey, requestedType]
     );
     await cleanupOrphanUploads().catch(() => {});
   } catch {
     return res.status(500).json({ error: 'تعذر تجهيز رفع الملف الآن. حاول مجددًا.' });
   }
-  const paramsToSign = {
-    timestamp,
-    folder: MEDIA_FOLDER,
-    public_id: publicId,
-    allowed_formats: allowedFormats,
-    overwrite: false
-  };
-  configureCloudinary();
-  // Browser unsigned/signed uploads are verified by Cloudinary with SHA-1 and signature version 1
-  // (unencoded param string). Be explicit so a future SDK default cannot change the signed string.
-  const signature = cloudinary.utils.api_sign_request(
-    paramsToSign,
-    process.env.CLOUDINARY_API_SECRET,
-    'sha1',
-    1
-  );
-  const cloudName = process.env.CLOUDINARY_CLOUD_NAME;
-  res.json({
-    provider: 'cloudinary',
-    cloudName,
-    apiKey: process.env.CLOUDINARY_API_KEY,
-    timestamp,
-    signature,
-    folder: MEDIA_FOLDER,
-    publicId,
-    resourceType,
-    allowedFormats,
-    overwrite: false,
-    maxFileBytes: maxMediaBytes,
-    uploadUrl: `https://api.cloudinary.com/v1_1/${encodeURIComponent(cloudName)}/${resourceType}/upload`
+  return res.json({
+    provider: 'r2',
+    uploadUrl: r2PresignedPutUrl({ key, contentType }),
+    mediaUrl: r2StoredUrl(key),
+    mediaPublicId: publicId,
+    contentType,
+    resourceType: requestedType,
+    maxFileBytes: maxMediaBytes
   });
 });
 
