@@ -6,7 +6,7 @@
 
 **مدونة عربية اجتماعية باتجاه RTL** — حسابات مفتوحة، منشورات وردود نصية وصور وفيديو واستطلاعات،
 إعجاب ومتابعة وإعادة نشر واقتباس ورسائل خاصة ومجتمعات وإشارات مرجعية وهاشتاقات وبحث وإشعارات،
-صفحات شخصية وصفحة مستقلة لكل منشور ورد، وإشراف كامل من لوحة إدارة، بهوية بصرية متسقة مع عائلة 3bot ووضعين داكن وفاتح.
+صفحات شخصية وصفحة مستقلة لكل منشور ورد، وإشراف كامل من لوحة إدارة، بهوية بصرية متسقة مع تطبيقات 3bot ووضعين داكن وفاتح.
 
 [![Node.js](https://img.shields.io/badge/Node.js-%3E%3D22-339933?logo=node.js&logoColor=white)](https://nodejs.org)
 [![Express](https://img.shields.io/badge/Express-5.3-000000?logo=express&logoColor=white)](https://expressjs.com)
@@ -394,8 +394,10 @@ R2 أو Cloudinary، ويحتاج المنفذ 4319 متاحًا). وبنفس ا
 والمجتمع والحساب، منفذ 4324؛ بلا مزوّد تخزين تُزرع صفوف الوسائط المرفقة
 مباشرة وتُختبر فروع الرفض).
 
-- **CI أمني** (`.github/workflows/security.yml`): تثبيت نظيف واختبارات و
-  `npm audit --audit-level=high` على طلبات السحب والتشغيل اليدوي.
+- **CI أمني** (`.github/workflows/security.yml`): تثبيت نظيف واختبارات أمان و
+  `npm audit --audit-level=high`، إضافة إلى تشغيل حزم التكامل الخمس
+  (`local-integration` و`social2`–`social5`) كلٌّ على MariaDB 11.8.9 معزولة
+  مؤقتة، على طلبات السحب والتشغيل اليدوي.
 - **Dependabot** أسبوعيًا لاعتماديات npm وGitHub Actions.
 - **بناء TWA** (`.github/workflows/android-twa.yml`) لإنتاج APK/AAB.
 
@@ -470,6 +472,6 @@ R2 أو Cloudinary، ويحتاج المنفذ 4319 متاحًا). وبنفس ا
 
 <div align="center">
 
-جزء من عائلة تطبيقات **3bot** · [الموقع الحي](https://3bot-blog.vercel.app)
+جزء من تطبيقات **3bot** · [الموقع الحي](https://3bot-blog.vercel.app)
 
 </div>
