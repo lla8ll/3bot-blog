@@ -119,6 +119,106 @@ export function cloudinaryPosterUrl(url) {
   return display.replace(/\.(mp4|webm)$/i, '.jpg');
 }
 
+// --- Media gateway (pure, unit-tested) ---
+// Stored media URLs (R2 public-read or Cloudinary upload URLs) are never
+// handed to clients any more. Serializers emit /media/<ref> instead, where
+// ref is the SHA-256 of the stored URL: it cannot be reversed into the
+// storage link, and the gateway re-checks the viewer's session and the
+// referencing rows (post chain / DM participants / avatar) before it
+// redirects to a short-lived signed R2 GET or proxies a Cloudinary asset.
+// A copied gateway link therefore opens nothing for a holder who could not
+// see the content inside the blog. Foreign URLs (never produced by the
+// signed-upload flow) pass through unchanged.
+export const MEDIA_GATEWAY_VARIANTS = ['orig', 'display', 'poster', 'avatar', 'avatar-sm'];
+
+export function mediaAssetRef(storedUrl) {
+  if (!storedUrl) return null;
+  return crypto.createHash('sha256').update(String(storedUrl)).digest('hex');
+}
+
+export function isGatewayMediaUrl(storedUrl, env = process.env) {
+  const value = String(storedUrl || '');
+  if (/^r2:\/\/posts\/[a-zA-Z0-9_-]+\/[0-9a-f-]{36}\.(jpg|png|webp|gif|mp4|webm)$/i.test(value)) return true;
+  let parsed;
+  try { parsed = new URL(value); } catch { return false; }
+  if (parsed.protocol !== 'https:' || parsed.username || parsed.password) return false;
+  if (parsed.hostname === 'res.cloudinary.com') return true;
+  if (parsed.hostname.endsWith('.r2.dev') || parsed.hostname.endsWith('.r2.cloudflarestorage.com')) return true;
+  const publicBase = String(env?.R2_PUBLIC_URL || '').trim();
+  if (publicBase) {
+    try { return parsed.origin === new URL(publicBase).origin; } catch { return false; }
+  }
+  return false;
+}
+
+export function mediaGatewayUrl(storedUrl, variant = 'orig', env = process.env) {
+  if (!storedUrl) return null;
+  if (!isGatewayMediaUrl(storedUrl, env)) return String(storedUrl);
+  const v = MEDIA_GATEWAY_VARIANTS.includes(variant) ? variant : 'orig';
+  return `/media/${mediaAssetRef(storedUrl)}?v=${v}`;
+}
+
+// Display/poster variants keep their previous semantics: only Cloudinary
+// assets have transformed derivatives, everything else falls back to the
+// original through the gateway.
+export function mediaDisplayGatewayUrl(storedUrl, type = 'image') {
+  if (!storedUrl || !cloudinaryDisplayUrl(storedUrl, type === 'video' ? 'video' : 'image', type === 'video' ? 1280 : 1200)) return null;
+  return mediaGatewayUrl(storedUrl, 'display');
+}
+
+export function mediaPosterGatewayUrl(storedUrl) {
+  if (!storedUrl || !cloudinaryPosterUrl(storedUrl)) return null;
+  return mediaGatewayUrl(storedUrl, 'poster');
+}
+
+export function avatarGatewayUrls(storedUrl, small = false) {
+  if (!storedUrl) return { avatarUrl: null, avatarDisplayUrl: null };
+  return {
+    avatarUrl: mediaGatewayUrl(storedUrl, 'orig'),
+    avatarDisplayUrl: cloudinaryDisplayUrl(storedUrl, 'image', small ? 160 : 320)
+      ? mediaGatewayUrl(storedUrl, small ? 'avatar-sm' : 'avatar')
+      : null
+  };
+}
+
+// Absolute form for OG tags and the account export: gateway paths become
+// site URLs (still session/permission checked when opened), foreign URLs
+// stay as stored.
+export function absoluteMediaUrl(url, origin = SITE_ORIGIN) {
+  if (!url) return null;
+  const value = String(url);
+  if (value.startsWith('/media/')) return `${origin}${value}`;
+  const gateway = mediaGatewayUrl(value, 'orig');
+  return gateway && gateway.startsWith('/media/') ? `${origin}${gateway}` : value;
+}
+
+// Who may open one stored asset, from every row that references it. A post
+// reference carries the ancestor chain evaluated for this viewer and for an
+// anonymous visitor (publicChain), so cacheability never depends on the
+// viewer's own approvals. DM media is participants-only (the admin session
+// alone never opens it, matching the admin panel). Avatars are identity and
+// stay public unless the account is banned. isPublic means an anonymous
+// holder may open it, so only then may caches store the response.
+export function decideMediaAccess(references, viewer = {}) {
+  const grants = (ref, v) => {
+    if (!ref) return false;
+    if (ref.kind === 'avatar') return !ref.ownerBanned || Boolean(v.isAdmin);
+    if (ref.kind === 'dm') {
+      return Boolean(v.userId)
+        && (String(v.userId) === String(ref.senderId) || String(v.userId) === String(ref.recipientId));
+    }
+    if (ref.kind === 'post') {
+      const chain = v.anonymous ? ref.publicChain : ref.chain;
+      return isPostChainVisibleTo(chain, { isAdmin: Boolean(v.isAdmin) });
+    }
+    return false;
+  };
+  const list = Array.isArray(references) ? references : [];
+  const reference = list.find((ref) => grants(ref, viewer)) || null;
+  const isPublic = list.some((ref) => grants(ref, { userId: null, isAdmin: false, anonymous: true }));
+  return { allowed: Boolean(reference), isPublic, reference };
+}
+
 export function buildRobotsTxt(origin = SITE_ORIGIN) {
   return [
     'User-agent: *',
@@ -130,6 +230,7 @@ export function buildRobotsTxt(origin = SITE_ORIGIN) {
     'Disallow: /notifications',
     'Disallow: /messages',
     'Disallow: /search',
+    'Disallow: /media/',
     '',
     `Sitemap: ${origin}/sitemap.xml`,
     ''
@@ -645,8 +746,10 @@ export function postPageMeta(post, origin = SITE_ORIGIN) {
     title: `${titleText} — مدونة 3bot`,
     description,
     url: `${origin}${postPath(post?.id) || '/'}`,
-    image: (Array.isArray(post?.media) ? post.media.find((item) => item?.type === 'image' && item?.url)?.url : null)
-      || (post?.type === 'image' && post?.mediaUrl ? post.mediaUrl : `${origin}/icons/icon-512.png`),
+    image: absoluteMediaUrl(
+      (Array.isArray(post?.media) ? post.media.find((item) => item?.type === 'image' && item?.url)?.url : null)
+      || (post?.type === 'image' && post?.mediaUrl ? post.mediaUrl : null), origin)
+      || `${origin}/icons/icon-512.png`,
     type: post?.type === 'video' ? 'video.other' : 'article'
   };
 }
@@ -688,7 +791,12 @@ const ENV_KEYS_TO_CLEAN = [
   'SESSION_SECRET',
   'TURNSTILE_SITE_KEY',
   'TURNSTILE_SECRET_KEY',
-  'ADMIN_TOTP_SECRET'
+  'ADMIN_TOTP_SECRET',
+  'R2_ACCOUNT_ID',
+  'R2_ACCESS_KEY_ID',
+  'R2_SECRET_ACCESS_KEY',
+  'R2_BUCKET',
+  'R2_PUBLIC_URL'
 ];
 
 export function cleanEnvValue(value) {
@@ -1525,15 +1633,21 @@ function isOwnedCloudinaryAsset(url, publicId, expectedType) {
 
 
 // --- Cloudflare R2 media storage (optional; Cloudinary remains fallback) ---
-// When all five R2_* variables are set, R2 is the default upload provider.
-// Legacy Cloudinary assets keep working for display, verification of any
+// When the four R2_* credential variables are set, R2 is the default upload
+// provider. R2_PUBLIC_URL is optional legacy configuration: display goes
+// through the media gateway with short-lived signed GETs, so the bucket's
+// public read access can (and should) be switched off in Cloudflare and
+// R2_PUBLIC_URL removed without breaking uploads or display. Legacy
+// Cloudinary assets keep working for display, verification of any
 // still-pending upload, and deletion. R2 object ids are stored in the same
-// media_uploads/posts/users columns with an "r2:" prefix.
+// media_uploads/posts/users columns with an "r2:" prefix, and new R2 rows
+// store the canonical "r2://<key>" form instead of a public URL.
 
 export const R2_ENV_VARS = ['R2_ACCOUNT_ID', 'R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY', 'R2_BUCKET', 'R2_PUBLIC_URL'];
+export const R2_REQUIRED_ENV_VARS = ['R2_ACCOUNT_ID', 'R2_ACCESS_KEY_ID', 'R2_SECRET_ACCESS_KEY', 'R2_BUCKET'];
 
 export function isR2Configured(env = process.env) {
-  return R2_ENV_VARS.every((name) => String(env?.[name] || '').trim());
+  return R2_REQUIRED_ENV_VARS.every((name) => String(env?.[name] || '').trim());
 }
 
 export function mediaProvider(env = process.env) {
@@ -1565,6 +1679,10 @@ export function r2PublicUrl(key, env = process.env) {
   return `${base}/${key.split('/').map(encodeURIComponent).join('/')}`;
 }
 
+export function r2StoredUrl(key) {
+  return key ? `r2://${key}` : null;
+}
+
 export function isOwnedR2Asset(url, publicId, expectedType, env = process.env) {
   if (!isR2Configured(env) || !url || !String(publicId || '').startsWith('r2:')) return false;
   const key = String(publicId).slice(3);
@@ -1572,7 +1690,33 @@ export function isOwnedR2Asset(url, publicId, expectedType, env = process.env) {
     ? /^posts\/[a-zA-Z0-9_-]+\/[0-9a-f-]{36}\.(mp4|webm)$/i
     : /^posts\/[a-zA-Z0-9_-]+\/[0-9a-f-]{36}\.(jpg|png|webp|gif)$/i;
   if (!pattern.test(key)) return false;
-  return String(url) === r2PublicUrl(key, env);
+  return String(url) === r2StoredUrl(key) || String(url) === r2PublicUrl(key, env);
+}
+
+// Object key behind any stored R2 form: canonical r2://, the configured
+// public base, or an r2.dev public-read host. Null for anything else, so
+// the gateway never signs a GET for a foreign object.
+export function r2KeyFromStoredUrl(storedUrl, env = process.env) {
+  const value = String(storedUrl || '');
+  const keyPattern = /^posts\/[a-zA-Z0-9_-]+\/[0-9a-f-]{36}\.(jpg|png|webp|gif|mp4|webm)$/i;
+  if (value.startsWith('r2://')) {
+    const key = value.slice('r2://'.length);
+    return keyPattern.test(key) ? key : null;
+  }
+  let parsed;
+  try { parsed = new URL(value); } catch { return null; }
+  if (parsed.protocol !== 'https:') return null;
+  const publicBase = String(env?.R2_PUBLIC_URL || '').replace(/\/+$/, '');
+  let key = null;
+  if (publicBase && value.startsWith(`${publicBase}/`)) {
+    key = value.slice(publicBase.length + 1);
+  } else if (parsed.hostname.endsWith('.r2.dev')) {
+    key = parsed.pathname.replace(/^\//, '');
+  } else {
+    return null;
+  }
+  try { key = decodeURIComponent(key); } catch { return null; }
+  return keyPattern.test(key) ? key : null;
 }
 
 function sha256Hex(value) { return crypto.createHash('sha256').update(value).digest('hex'); }
@@ -1593,8 +1737,8 @@ function encodeR2Path(bucket, key) {
 // Only the host header is signed, as R2 guides recommend; the browser still
 // sends Content-Type so it is stored, and the server verifies type and size
 // with a signed HEAD before attaching the object to a post.
-export function r2PresignedPutUrl({ key, contentType, expiresSec = 600, now = new Date(), env = process.env }) {
-  if (!isR2Configured(env) || !key || !contentType) return null;
+function r2PresignedUrl(method, { key, contentType = null, expiresSec = 600, now = new Date(), env = process.env }) {
+  if (!isR2Configured(env) || !key || (method === 'PUT' && !contentType)) return null;
   const host = `${env.R2_ACCOUNT_ID}.r2.cloudflarestorage.com`;
   const amzDate = now.toISOString().replace(/[:-]|\.\d{3}/g, '');
   const dateStamp = amzDate.slice(0, 8);
@@ -1610,13 +1754,24 @@ export function r2PresignedPutUrl({ key, contentType, expiresSec = 600, now = ne
     .sort(([a], [b]) => a.localeCompare(b))
     .map(([k, v]) => `${encodeURIComponent(k)}=${encodeURIComponent(v)}`).join('&');
   const canonicalRequest = [
-    'PUT', encodeR2Path(env.R2_BUCKET, key), canonicalQuery,
+    method, encodeR2Path(env.R2_BUCKET, key), canonicalQuery,
     `host:${host}\n`, 'host', 'UNSIGNED-PAYLOAD'
   ].join('\n');
   const stringToSign = ['AWS4-HMAC-SHA256', amzDate, scope, sha256Hex(canonicalRequest)].join('\n');
   const signature = crypto.createHmac('sha256', r2SigningKey(env.R2_SECRET_ACCESS_KEY, dateStamp))
     .update(stringToSign).digest('hex');
   return `https://${host}${encodeR2Path(env.R2_BUCKET, key)}?${canonicalQuery}&X-Amz-Signature=${signature}`;
+}
+
+export function r2PresignedPutUrl(options) {
+  return r2PresignedUrl('PUT', options);
+}
+
+// Short-lived signed GET issued by the media gateway only after the
+// viewer's permission was checked; the link dies with its expiry even if
+// it is copied elsewhere.
+export function r2PresignedGetUrl({ key, expiresSec = 120, now = new Date(), env = process.env }) {
+  return r2PresignedUrl('GET', { key, expiresSec, now, env });
 }
 
 // Signed HEAD/DELETE request headers (SigV4, Authorization header auth).
@@ -1857,13 +2012,13 @@ export function buildAccountExport({ user, posts = [], votes = [], social = {}, 
       : null,
     type: post.type ?? post.post_type,
     content: post.content,
-    mediaUrl: post.mediaUrl ?? post.media_url ?? null,
+    mediaUrl: absoluteMediaUrl(post.mediaUrl ?? post.media_url ?? null),
     media: Array.isArray(post.media) && post.media.length
       ? post.media.map((item, index) => ({
-          type: item.type, url: item.url, position: Number(item.position ?? index)
+          type: item.type, url: absoluteMediaUrl(item.url), position: Number(item.position ?? index)
         }))
       : ((post.mediaUrl ?? post.media_url)
-        ? [{ type: post.type ?? post.post_type, url: post.mediaUrl ?? post.media_url, position: 0 }]
+        ? [{ type: post.type ?? post.post_type, url: absoluteMediaUrl(post.mediaUrl ?? post.media_url), position: 0 }]
         : []),
     isHidden: Boolean(Number(post.isHidden ?? post.is_hidden ?? 0)),
     replyPolicy: validateReplyPolicy(post.replyPolicy ?? post.reply_policy) || 'everyone',
@@ -1887,7 +2042,7 @@ export function buildAccountExport({ user, posts = [], votes = [], social = {}, 
       username: user.username,
       displayName: user.displayName ?? user.display_name,
       bio: user.bio || '',
-      avatarUrl: user.avatarUrl ?? user.avatar_url ?? null,
+      avatarUrl: absoluteMediaUrl(user.avatarUrl ?? user.avatar_url ?? null),
       isProtected: Boolean(Number(user.isProtected ?? user.is_protected ?? 0)),
       createdAt: isoOrNull(user.createdAt ?? user.created_at)
     },
@@ -1940,7 +2095,7 @@ export function buildAccountExport({ user, posts = [], votes = [], social = {}, 
       otherUsername: row.otherUsername ?? row.other_username ?? null,
       content: row.content,
       mediaType: row.mediaType ?? row.media_type ?? null,
-      mediaUrl: row.mediaUrl ?? row.media_url ?? null,
+      mediaUrl: absoluteMediaUrl(row.mediaUrl ?? row.media_url ?? null),
       readAt: isoOrNull(row.readAt ?? row.read_at),
       createdAt: isoOrNull(row.createdAt ?? row.created_at)
     })),
@@ -2005,10 +2160,7 @@ function publicUser(row) {
     username: row.username,
     displayName: row.displayName ?? row.display_name,
     bio: row.bio || '',
-    avatarUrl: row.avatarUrl ?? row.avatar_url ?? null,
-    avatarDisplayUrl: (row.avatarUrl ?? row.avatar_url)
-      ? cloudinaryDisplayUrl(row.avatarUrl ?? row.avatar_url, 'image', 320)
-      : null,
+    ...avatarGatewayUrls(row.avatarUrl ?? row.avatar_url ?? null),
     isProtected: Boolean(Number(row.isProtected ?? row.is_protected ?? 0)),
     createdAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : (row.createdAt ?? row.created_at ?? null)
   };
@@ -2508,7 +2660,7 @@ const skipDatabasePaths = new Set([
 ]);
 
 app.use((req, res, next) => {
-  if (skipDatabasePaths.has(req.path) || (req.path !== '/_health' && !req.path.startsWith('/api/'))) return next();
+  if (skipDatabasePaths.has(req.path) || (req.path !== '/_health' && !req.path.startsWith('/api/') && !req.path.startsWith('/media/'))) return next();
   ensureSchema().then(() => next()).catch((error) => {
     console.error('Database initialization failed:', error?.code || 'unknown');
     if (req.path === '/_health') return res.status(503).json({ ok: false });
@@ -2765,6 +2917,17 @@ const searchLimiter = dbRateLimit({
 });
 app.use('/api/', apiLimiter);
 
+// Media gateway loads are page assets, not API calls: a feed page can
+// request dozens of images plus video range requests, so they get their
+// own generous budget instead of draining the API limiter.
+const mediaLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  limit: 1200,
+  standardHeaders: 'draft-8',
+  legacyHeaders: false,
+  message: 'طلبات وسائط كثيرة خلال فترة قصيرة. حاول مجددًا بعد قليل.'
+});
+
 // Media uploads go straight from the browser to Cloudinary with a signed
 // request; the server never receives file bodies, so there is no multipart
 // endpoint (the old Multer path was unused by the client and is removed).
@@ -2824,20 +2987,18 @@ function mapPost(post, optionsByPost, { excerpt = true } = {}) {
           : []);
       return rawItems.map((item, index) => ({
         type: item.type,
-        url: item.url,
-        displayUrl: cloudinaryDisplayUrl(item.url, item.type === 'video' ? 'video' : 'image', item.type === 'video' ? 1280 : 1200),
-        posterUrl: item.type === 'video' ? cloudinaryPosterUrl(item.url) : null,
+        url: mediaGatewayUrl(item.url, 'orig'),
+        displayUrl: mediaDisplayGatewayUrl(item.url, item.type),
+        posterUrl: item.type === 'video' ? mediaPosterGatewayUrl(item.url) : null,
         alt: item.type === 'image'
           ? shortAltText(fullContent) + (rawItems.length > 1 ? ` (${index + 1}/${rawItems.length})` : '')
           : null,
         position: Number(item.position ?? index)
       }));
     })(),
-    mediaUrl: post.mediaUrl || null,
-    mediaDisplayUrl: post.mediaUrl
-      ? cloudinaryDisplayUrl(post.mediaUrl, type === 'video' ? 'video' : 'image', type === 'video' ? 1280 : 1200)
-      : null,
-    mediaPosterUrl: type === 'video' && post.mediaUrl ? cloudinaryPosterUrl(post.mediaUrl) : null,
+    mediaUrl: post.mediaUrl ? mediaGatewayUrl(post.mediaUrl, 'orig') : null,
+    mediaDisplayUrl: mediaDisplayGatewayUrl(post.mediaUrl, type),
+    mediaPosterUrl: type === 'video' ? mediaPosterGatewayUrl(post.mediaUrl) : null,
     mediaAlt: type === 'image' ? shortAltText(fullContent) : null,
     createdAt: post.createdAt instanceof Date ? post.createdAt.toISOString() : post.createdAt,
     isHidden: Boolean(Number(post.isHidden)),
@@ -2846,8 +3007,7 @@ function mapPost(post, optionsByPost, { excerpt = true } = {}) {
           id: String(post.authorId),
           username: post.authorUsername,
           displayName: post.authorDisplayName,
-          avatarUrl: post.authorAvatarUrl || null,
-          avatarDisplayUrl: post.authorAvatarUrl ? cloudinaryDisplayUrl(post.authorAvatarUrl, 'image', 160) : null,
+          ...avatarGatewayUrls(post.authorAvatarUrl || null, true),
           isProtected: Boolean(Number(post.authorProtected || 0)),
           isMutedByViewer: Boolean(Number(post.authorMutedByViewer || 0)),
           isBlockedByViewer: Boolean(Number(post.authorBlockedByViewer || 0))
@@ -3326,8 +3486,7 @@ async function loadFeedWithReposts(limit, { cursor = null, authorId = null, view
           id: String(row.reposterId),
           username: row.reposterUsername,
           displayName: row.reposterDisplayName,
-          avatarUrl: row.reposterAvatarUrl || null,
-          avatarDisplayUrl: row.reposterAvatarUrl ? cloudinaryDisplayUrl(row.reposterAvatarUrl, 'image', 160) : null,
+          ...avatarGatewayUrls(row.reposterAvatarUrl || null, true),
           isProtected: Boolean(Number(row.reposterProtected || 0))
         }
       },
@@ -3737,7 +3896,7 @@ app.patch('/api/auth/profile', requireUser, async (req, res) => {
       await releaseMediaAsset(previous.avatarPublicId, 'image');
     }
     res.json({
-      user: { ...req.currentUser, displayName, bio, avatarUrl: avatarUrl || null, isProtected }
+      user: { ...req.currentUser, displayName, bio, ...avatarGatewayUrls(avatarUrl || null), isProtected }
     });
   } catch {
     if (connection) await connection.rollback().catch(() => {});
@@ -4664,11 +4823,9 @@ function mapDirectMessage(row, viewerId) {
     mine: String(row.senderId) === String(viewerId),
     content: row.content,
     mediaType: row.mediaType || null,
-    mediaUrl: row.mediaUrl || null,
-    mediaDisplayUrl: row.mediaUrl
-      ? cloudinaryDisplayUrl(row.mediaUrl, row.mediaType === 'video' ? 'video' : 'image', 1200)
-      : null,
-    mediaPosterUrl: row.mediaType === 'video' && row.mediaUrl ? cloudinaryPosterUrl(row.mediaUrl) : null,
+    mediaUrl: row.mediaUrl ? mediaGatewayUrl(row.mediaUrl, 'orig') : null,
+    mediaDisplayUrl: mediaDisplayGatewayUrl(row.mediaUrl, row.mediaType),
+    mediaPosterUrl: row.mediaType === 'video' ? mediaPosterGatewayUrl(row.mediaUrl) : null,
     readAt: row.readAt instanceof Date ? row.readAt.toISOString() : row.readAt,
     createdAt: row.createdAt instanceof Date ? row.createdAt.toISOString() : row.createdAt
   };
@@ -5697,6 +5854,167 @@ async function finishSinglePost(row, parentRow, isOwner, viewer) {
   return { post, isOwner, isAdmin: viewer.isAdmin, viewer };
 }
 
+// --- Media gateway route ---
+// Every referencing row for one stored asset, found by the SHA-256 ref the
+// serializers emitted. Post references carry their ancestor chain twice:
+// evaluated for this viewer and for an anonymous visitor.
+async function loadMediaReferences(ref, viewer) {
+  const references = [];
+  const [avatarRows] = await pool.query(
+    `SELECT avatar_url AS storedUrl, COALESCE(is_banned, 0) AS ownerBanned
+     FROM users WHERE avatar_url IS NOT NULL AND SHA2(avatar_url, 256) = ?`,
+    [ref]
+  );
+  for (const row of avatarRows) {
+    references.push({ kind: 'avatar', storedUrl: row.storedUrl, mediaType: 'image', ownerBanned: Boolean(Number(row.ownerBanned)) });
+  }
+  const [dmRows] = await pool.query(
+    `SELECT sender_id AS senderId, recipient_id AS recipientId,
+            media_url AS storedUrl, media_type AS mediaType
+     FROM direct_messages WHERE media_url IS NOT NULL AND SHA2(media_url, 256) = ?`,
+    [ref]
+  );
+  for (const row of dmRows) {
+    references.push({
+      kind: 'dm', storedUrl: row.storedUrl, mediaType: row.mediaType,
+      senderId: row.senderId, recipientId: row.recipientId
+    });
+  }
+  const [postRows] = await pool.query(
+    `SELECT id AS postId, media_url AS storedUrl, post_type AS mediaType
+     FROM posts WHERE media_url IS NOT NULL AND SHA2(media_url, 256) = ?
+     UNION ALL
+     SELECT post_id AS postId, media_url AS storedUrl, media_type AS mediaType
+     FROM post_media WHERE SHA2(media_url, 256) = ?`,
+    [ref, ref]
+  );
+  const seenPosts = new Set();
+  for (const row of postRows) {
+    const postId = String(row.postId);
+    if (seenPosts.has(postId)) continue;
+    seenPosts.add(postId);
+    const chain = await loadMediaPostChain(postId, viewer, false);
+    const publicChain = await loadMediaPostChain(postId, { user: null, userId: null, isAdmin: false }, true);
+    references.push({ kind: 'post', storedUrl: row.storedUrl, mediaType: row.mediaType, chain, publicChain });
+  }
+  return references;
+}
+
+async function loadMediaPostChain(postId, viewer, anonymous) {
+  const select = postSelectSql(viewer);
+  const queryOne = async (id) => {
+    const [rows] = await pool.query(
+      `SELECT ${select.sql} FROM posts p LEFT JOIN users u ON u.id = p.author_id WHERE p.id = ?`,
+      [...select.params, String(id)]
+    );
+    return rows[0] || null;
+  };
+  const row = await queryOne(postId);
+  if (!row) return null;
+  const chainRows = [row];
+  let cursorId = row.parentPostId;
+  for (let depth = 0; cursorId != null && depth < 100; depth += 1) {
+    const ancestor = await queryOne(cursorId);
+    if (!ancestor) return viewer.isAdmin ? chainRows : null;
+    chainRows.push(ancestor);
+    cursorId = ancestor.parentPostId;
+  }
+  if (cursorId != null) return null;
+  const chain = [];
+  for (const link of chainRows) {
+    chain.push({
+      ...link,
+      authorBlockedEither: (Number(link.authorBlockedByViewer || 0) || Number(link.authorBlocksViewer || 0)) ? 1 : 0,
+      isOwner: !anonymous && Boolean(viewer.userId && link.authorId != null && String(viewer.userId) === String(link.authorId)),
+      isApprovedFollower: !anonymous && Number(link.authorProtected)
+        ? await approvedFollowerOf(viewer.userId, link.authorId)
+        : false
+    });
+  }
+  return chain;
+}
+
+// Opens stored media only for a holder who may see the referencing
+// content. Unauthorized and unknown refs answer the same 404, so the
+// gateway never confirms that a protected asset exists.
+app.get('/media/:ref', mediaLimiter, async (req, res) => {
+  const ref = String(req.params.ref || '');
+  const variant = String(req.query?.v || 'orig');
+  res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+  if (!/^[0-9a-f]{64}$/.test(ref) || !MEDIA_GATEWAY_VARIANTS.includes(variant)) {
+    res.setHeader('Cache-Control', 'private, no-store');
+    return res.status(404).json({ error: 'الوسائط غير موجودة.' });
+  }
+  try {
+    const viewer = await loadViewer(req);
+    const references = await loadMediaReferences(ref, viewer);
+    const decision = decideMediaAccess(references, viewer);
+    if (!decision.allowed) {
+      res.setHeader('Cache-Control', 'private, no-store');
+      return res.status(404).json({ error: 'الوسائط غير موجودة.' });
+    }
+    const { storedUrl, mediaType } = decision.reference;
+    res.setHeader('Cache-Control', decision.isPublic ? 'public, max-age=300' : 'private, no-store');
+    // R2: hand the authorized browser a signed GET that expires in
+    // 120 seconds; range requests and video seeking stay native.
+    const r2Key = r2KeyFromStoredUrl(storedUrl);
+    if (r2Key) {
+      if (variant === 'poster') return res.status(404).json({ error: 'الوسائط غير موجودة.' });
+      const signed = r2PresignedGetUrl({ key: r2Key, expiresSec: 120 });
+      if (!signed) return res.status(503).json({ error: 'تعذر تحميل الوسائط الآن.' });
+      return res.redirect(302, signed);
+    }
+    // Cloudinary legacy assets have no signed delivery for public upload
+    // URLs, so the gateway proxies the bytes itself and the storage link
+    // never reaches the client. Only this blog's own folder is proxied.
+    let parsed = null;
+    try { parsed = new URL(String(storedUrl)); } catch { parsed = null; }
+    const ownedCloudinary = parsed
+      && parsed.protocol === 'https:'
+      && parsed.hostname === 'res.cloudinary.com'
+      && /^\/[^/]+\/(image|video)\/upload\/(?:v\d+\/)?3bot-blog\/posts\/[^/]+$/.test(parsed.pathname);
+    if (!ownedCloudinary) {
+      res.setHeader('Cache-Control', 'private, no-store');
+      return res.status(404).json({ error: 'الوسائط غير موجودة.' });
+    }
+    const type = mediaType === 'video' ? 'video' : 'image';
+    const upstreamUrl = variant === 'poster'
+      ? cloudinaryPosterUrl(storedUrl)
+      : variant === 'display'
+        ? cloudinaryDisplayUrl(storedUrl, type, type === 'video' ? 1280 : 1200)
+        : variant === 'avatar'
+          ? cloudinaryDisplayUrl(storedUrl, 'image', 320)
+          : variant === 'avatar-sm'
+            ? cloudinaryDisplayUrl(storedUrl, 'image', 160)
+            : storedUrl;
+    if (!upstreamUrl) return res.status(404).json({ error: 'الوسائط غير موجودة.' });
+    const upstream = await fetch(upstreamUrl, {
+      method: req.method === 'HEAD' ? 'HEAD' : 'GET',
+      headers: req.get('range') ? { Range: req.get('range') } : {},
+      signal: AbortSignal.timeout(120000)
+    }).catch(() => null);
+    if (!upstream || (!upstream.ok && upstream.status !== 416)) {
+      return res.status(502).json({ error: 'تعذر تحميل الوسائط الآن.' });
+    }
+    for (const header of ['content-type', 'content-length', 'content-range', 'accept-ranges', 'etag']) {
+      const value = upstream.headers.get(header);
+      if (value) res.setHeader(header, value);
+    }
+    res.status(upstream.status);
+    if (req.method === 'HEAD' || !upstream.body) return res.end();
+    const { Readable } = await import('node:stream');
+    const stream = Readable.fromWeb(upstream.body);
+    req.on('close', () => stream.destroy());
+    return stream.pipe(res);
+  } catch {
+    if (!res.headersSent) {
+      res.setHeader('Cache-Control', 'private, no-store');
+      return res.status(503).json({ error: 'تعذر تحميل الوسائط الآن.' });
+    }
+    return res.end();
+  }
+});
+
 app.get('/api/posts/:id', async (req, res) => {
   try {
     const loaded = await loadSinglePost(req, String(req.params.id));
@@ -6016,7 +6334,7 @@ app.post('/api/uploads/sign', requirePublisher, uploadSignLimiter, async (req, r
     return res.json({
       provider: 'r2',
       uploadUrl: r2PresignedPutUrl({ key, contentType }),
-      mediaUrl: r2PublicUrl(key),
+      mediaUrl: r2StoredUrl(key),
       mediaPublicId: publicId,
       contentType,
       resourceType: requestedType,
@@ -7144,7 +7462,7 @@ app.get('/api/admin/users', requireAdmin, async (req, res) => {
         id: String(row.id),
         username: row.username,
         displayName: row.displayName,
-        avatarUrl: row.avatarUrl || null,
+        avatarUrl: row.avatarUrl ? mediaGatewayUrl(row.avatarUrl, 'orig') : null,
         isBanned: isBannedUserRow(row),
         isProtected: Boolean(Number(row.isProtected || 0)),
         bannedAt: row.bannedAt instanceof Date ? row.bannedAt.toISOString() : row.bannedAt,
