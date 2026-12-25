@@ -18,3 +18,44 @@ jobs:
       - run: npm ci --ignore-scripts
       - run: node --test tests/security.test.js
       - run: npm audit --audit-level=high
+
+  integration:
+    name: MariaDB / ${{ matrix.suite }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        suite:
+          - local-integration
+          - local-integration-social2
+          - local-integration-social3
+          - local-integration-social4
+          - local-integration-social5
+    services:
+      mariadb:
+        image: mariadb:11.8.9@sha256:e1d5495f445654134f226f55a41ce0da227116f6f27f283101f405c794d841fc
+        # Existing tests expect passwordless root on a disposable loopback port.
+        env:
+          MARIADB_ALLOW_EMPTY_ROOT_PASSWORD: '1'
+          MARIADB_ROOT_HOST: '%'
+        ports:
+          - '127.0.0.1:35381:3306'
+        options: >-
+          --tmpfs /var/lib/mysql
+          --health-cmd="healthcheck.sh --connect --innodb_initialized"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+        with:
+          node-version: 22
+      - run: npm ci --ignore-scripts --no-audit
+      - name: Run integration suite with only the local test port
+        env:
+          SUITE: ${{ matrix.suite }}
+        run: env -i TEST_MARIADB_PORT=35381 "$(command -v node)" "tests/$SUITE.mjs"
