@@ -46,7 +46,7 @@ const IMAGE_TYPES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/gif
 const VIDEO_TYPES = new Set(['video/mp4', 'video/webm']);
 
 // --- Media privacy disclosure helpers ---
-const MEDIA_PRIVACY_WARNING = 'تنبيه: تُطبّق قيود الظهور داخل المدونة فقط. أي شخص يحصل على رابط الصورة أو الفيديو قد يفتحه مباشرة خارج المدونة دون تسجيل دخول. لا ترسل وسائط حساسة.';
+const MEDIA_PRIVACY_WARNING = 'تنبيه: تُعرض الوسائط عبر بوابة المدونة التي تتحقق من صلاحيتك، فلا يفتح رابطها المنسوخ لمن لا يحق له رؤية المحتوى. لكن من يحق له الرؤية يستطيع حفظ الملف وإعادة مشاركته، ولا يوجد تشفير بين الطرفين. لا ترسل وسائط حساسة.';
 
 function composerPrivacyScope({ selectedCommunity = '', communityVisibility = null, protectedAccount = false } = {}) {
   if (selectedCommunity) {

@@ -52,7 +52,15 @@ import {
   mediaProvider,
   r2ObjectKey,
   r2PresignedPutUrl,
+  r2PresignedGetUrl,
   r2PublicUrl,
+  r2StoredUrl,
+  r2KeyFromStoredUrl,
+  mediaAssetRef,
+  mediaGatewayUrl,
+  mediaDisplayGatewayUrl,
+  mediaPosterGatewayUrl,
+  decideMediaAccess,
   r2SignedRequest,
   postPath,
   isPostVisibleTo,
@@ -480,7 +488,7 @@ test('public pages link the privacy policy and settings expose export/delete', a
   for (const processor of ['Vercel', 'TiDB', 'Cloudinary', 'Google Fonts', 'Turnstile']) {
     assert.match(privacy, new RegExp(processor), processor);
   }
-  assert.match(privacy, /24 ديسمبر 2026/);
+  assert.match(privacy, /25 ديسمبر 2026/);
 });
 
 test('404 selection: HTML for browser paths, JSON for api and JSON callers', () => {
@@ -622,8 +630,11 @@ const R2_TEST_ENV = {
   R2_PUBLIC_URL: 'https://pub-test.r2.dev'
 };
 
-test('R2 provider decision: all five vars win, partial config falls back', () => {
+test('R2 provider decision: four credential vars win, public URL optional, partial config falls back', () => {
   assert.equal(isR2Configured(R2_TEST_ENV), true);
+  const { R2_PUBLIC_URL, ...withoutPublic } = R2_TEST_ENV;
+  assert.equal(isR2Configured(withoutPublic), true, 'gateway display needs no public-read domain');
+  assert.equal(mediaProvider(withoutPublic), 'r2');
   assert.equal(mediaProvider(R2_TEST_ENV), 'r2');
   const partial = { ...R2_TEST_ENV, R2_BUCKET: '' };
   assert.equal(isR2Configured(partial), false);
@@ -642,6 +653,13 @@ test('R2 object keys carry the owner prefix and a type-matched extension', () =>
   assert.equal(isOwnedR2Asset(`https://pub-test.r2.dev/posts/user-7/${uuid}.png`, `r2:posts/user-7/${uuid}.png`, 'image', R2_TEST_ENV), true);
   assert.equal(isOwnedR2Asset('https://evil.example/x.png', `r2:posts/user-7/${uuid}.png`, 'image', R2_TEST_ENV), false);
   assert.equal(isOwnedR2Asset(`https://pub-test.r2.dev/posts/user-7/${uuid}.png`, `r2:posts/user-7/${uuid}.png`, 'video', R2_TEST_ENV), false);
+  // New uploads store the canonical r2:// form, never a public link.
+  assert.equal(r2StoredUrl(`posts/user-7/${uuid}.png`), `r2://posts/user-7/${uuid}.png`);
+  assert.equal(isOwnedR2Asset(`r2://posts/user-7/${uuid}.png`, `r2:posts/user-7/${uuid}.png`, 'image', R2_TEST_ENV), true);
+  assert.equal(r2KeyFromStoredUrl(`r2://posts/user-7/${uuid}.png`, R2_TEST_ENV), `posts/user-7/${uuid}.png`);
+  assert.equal(r2KeyFromStoredUrl(`https://pub-test.r2.dev/posts/user-7/${uuid}.png`, R2_TEST_ENV), `posts/user-7/${uuid}.png`);
+  assert.equal(r2KeyFromStoredUrl('https://evil.example/posts/user-7/x.png', R2_TEST_ENV), null);
+  assert.equal(r2KeyFromStoredUrl('https://pub-test.r2.dev/other/x.png', R2_TEST_ENV), null);
 });
 
 test('R2 SigV4 presigned PUT and signed HEAD are deterministic and scoped', () => {
@@ -662,6 +680,80 @@ test('R2 SigV4 presigned PUT and signed HEAD are deterministic and scoped', () =
   assert.equal(head.url, `https://testaccount.r2.cloudflarestorage.com/3bot-blog-media/${key}`);
   assert.match(head.headers.Authorization, /^AWS4-HMAC-SHA256 Credential=TESTACCESSKEY\/20261221\/auto\/s3\/aws4_request, SignedHeaders=host;x-amz-content-sha256;x-amz-date, Signature=[0-9a-f]{64}$/);
   assert.equal(r2PresignedPutUrl({ key, contentType: 'image/png', now, env: {} }), null);
+  const get = r2PresignedGetUrl({ key, now, env: R2_TEST_ENV });
+  assert.ok(get.startsWith(`https://testaccount.r2.cloudflarestorage.com/3bot-blog-media/${key}?`));
+  assert.match(get, /X-Amz-Expires=120/);
+  assert.match(get, /X-Amz-Signature=[0-9a-f]{64}$/);
+  assert.notEqual(get, url, 'GET signature differs from PUT');
+  assert.equal(r2PresignedGetUrl({ key, now, env: {} }), null);
+});
+
+test('media gateway urls hide storage links and keep foreign urls untouched', () => {
+  const r2 = 'https://pub-test.r2.dev/posts/user-7/123e4567-e89b-12d3-a456-426614174000.png';
+  const gateway = mediaGatewayUrl(r2, 'orig', R2_TEST_ENV);
+  assert.match(gateway, /^\/media\/[0-9a-f]{64}\?v=orig$/);
+  assert.ok(!gateway.includes('r2.dev') && !gateway.includes('posts/'));
+  assert.equal(mediaAssetRef(r2).length, 64);
+  assert.equal(mediaGatewayUrl(`r2://posts/user-7/123e4567-e89b-12d3-a456-426614174000.png`), mediaGatewayUrl(`r2://posts/user-7/123e4567-e89b-12d3-a456-426614174000.png`, 'orig'));
+  const cloud = 'https://res.cloudinary.com/demo/image/upload/v123/3bot-blog/posts/abc.jpg';
+  assert.match(mediaGatewayUrl(cloud), /^\/media\/[0-9a-f]{64}\?v=orig$/);
+  assert.match(mediaDisplayGatewayUrl(cloud, 'image'), /\?v=display$/);
+  assert.equal(mediaDisplayGatewayUrl(r2, 'image'), null, 'R2 has no display derivative');
+  const clip = 'https://res.cloudinary.com/demo/video/upload/v9/3bot-blog/posts/clip.mp4';
+  assert.match(mediaPosterGatewayUrl(clip), /\?v=poster$/);
+  assert.equal(mediaPosterGatewayUrl(r2), null);
+  assert.equal(mediaGatewayUrl('https://cdn.test/x.jpg'), 'https://cdn.test/x.jpg');
+  assert.equal(mediaGatewayUrl(null), null);
+  assert.match(mediaGatewayUrl(r2, 'bogus', R2_TEST_ENV), /\?v=orig$/);
+});
+
+test('media access decision: public opens, protected/private/DM need permission', () => {
+  const chain = (over = {}) => [{ isHidden: 0, authorBanned: 0, authorProtected: 0, ...over }];
+  const postRef = (viewerChain, publicChain) => ({ kind: 'post', chain: viewerChain, publicChain });
+  const anon = { userId: null, isAdmin: false };
+  // Public post: anonymous holder opens, cacheable.
+  assert.deepEqual(
+    (({ allowed, isPublic }) => ({ allowed, isPublic }))(decideMediaAccess([postRef(chain(), chain())], anon)),
+    { allowed: true, isPublic: true });
+  // Protected author: stranger and anonymous denied; approved follower and owner allowed, never public.
+  const protectedPublic = chain({ authorProtected: 1 });
+  assert.equal(decideMediaAccess([postRef(protectedPublic, protectedPublic)], anon).allowed, false);
+  assert.equal(decideMediaAccess([postRef(protectedPublic, protectedPublic)], { userId: '9' }).allowed, false);
+  const follower = decideMediaAccess(
+    [postRef(chain({ authorProtected: 1, isApprovedFollower: true }), protectedPublic)], { userId: '9' });
+  assert.equal(follower.allowed, true);
+  assert.equal(follower.isPublic, false);
+  assert.equal(decideMediaAccess(
+    [postRef(chain({ authorProtected: 1, isOwner: true }), protectedPublic)], { userId: '7' }).allowed, true);
+  // Private community: non-member denied even as approved follower; member allowed.
+  const privateRow = { communityId: 5, communityVisibility: 'private', communityHidden: 0 };
+  assert.equal(decideMediaAccess(
+    [postRef(chain({ ...privateRow, isApprovedFollower: true }), chain(privateRow))], { userId: '9' }).allowed, false);
+  assert.equal(decideMediaAccess(
+    [postRef(chain({ ...privateRow, viewerIsCommunityMember: 1 }), chain(privateRow))], { userId: '9' }).allowed, true);
+  // Hidden post: owner/admin only.
+  assert.equal(decideMediaAccess([postRef(chain({ isHidden: 1 }), chain({ isHidden: 1 }))], anon).allowed, false);
+  assert.equal(decideMediaAccess([postRef(chain({ isHidden: 1 }), chain({ isHidden: 1 }))], { isAdmin: true }).allowed, true);
+  // DM: participants only; admin session alone and strangers denied.
+  const dm = { kind: 'dm', senderId: 7, recipientId: 8 };
+  assert.equal(decideMediaAccess([dm], { userId: '7' }).allowed, true);
+  assert.equal(decideMediaAccess([dm], { userId: '8' }).allowed, true);
+  assert.equal(decideMediaAccess([dm], { userId: '9' }).allowed, false);
+  assert.equal(decideMediaAccess([dm], anon).allowed, false);
+  assert.equal(decideMediaAccess([dm], { userId: null, isAdmin: true }).allowed, false);
+  assert.equal(decideMediaAccess([dm], { userId: '7' }).isPublic, false);
+  // Avatar identity stays public unless banned; admin may still open.
+  assert.deepEqual(
+    (({ allowed, isPublic }) => ({ allowed, isPublic }))(decideMediaAccess([{ kind: 'avatar', ownerBanned: false }], anon)),
+    { allowed: true, isPublic: true });
+  assert.equal(decideMediaAccess([{ kind: 'avatar', ownerBanned: true }], anon).allowed, false);
+  assert.equal(decideMediaAccess([{ kind: 'avatar', ownerBanned: true }], { isAdmin: true }).allowed, true);
+  // Same asset referenced publicly and in a DM: the public reference governs.
+  const shared = decideMediaAccess([dm, postRef(chain(), chain())], anon);
+  assert.equal(shared.allowed, true);
+  assert.equal(shared.isPublic, true);
+  assert.equal(decideMediaAccess([], anon).allowed, false);
+  assert.equal(decideMediaAccess([postRef(null, null)], { userId: '7' }).allowed, false);
 });
 
 test('R2 HEAD evaluation enforces type and the 25MB cap', () => {
@@ -691,7 +783,7 @@ test('single post page: path, visibility and meta injection', () => {
     author: { displayName: 'عبدالله', username: 'dyoth' }
   });
   assert.equal(meta.url, 'https://3bot-blog.vercel.app/p/7');
-  assert.equal(meta.image, 'https://pub-x.r2.dev/posts/user-1/a.jpg');
+  assert.match(meta.image, /^https:\/\/3bot-blog\.vercel\.app\/media\/[0-9a-f]{64}\?v=orig$/, 'OG image goes through the gateway, not the storage link');
   assert.match(meta.title, /مدونة 3bot/);
 
   const html = '<title>old</title><meta name="description" content="d" />'
@@ -1370,14 +1462,19 @@ test('media privacy disclosure warns only before restricted media and preserves 
   assert.equal(confirmRestrictedMedia(true, true, () => true), true);
 });
 
-test('privacy disclosures distinguish in-app protections from direct public media URLs', async () => {
+test('privacy disclosures describe the media gateway and its remaining limits honestly', async () => {
   const { readFile } = await import('node:fs/promises');
   const [html, readme] = await Promise.all(['../public/privacy.html', '../README.md'].map(path => readFile(new URL(path, import.meta.url), 'utf8')));
-  assert.match(html, /رابط (?:مباشر |الملف )?[\s\S]*?دون تسجيل دخول/);
+  assert.match(html, /بوابة في المدونة تتحقق من جلستك وصلاحيتك/);
+  assert.match(html, /رابط تخزين موقّع قصير العمر ينتهي خلال دقيقتين/);
+  assert.match(html, /روابط التخزين المباشرة القديمة[\s\S]*?دون تسجيل دخول/);
   assert.match(html, /الرسائل الخاصة والمجتمعات الخاصة/);
+  assert.match(html, /لا تُقدّم المدونة تشفيرًا بين الطرفين/);
   assert.doesNotMatch(html, /نصها ووسائطها وحالة قراءتها\) بينك وبين الطرف الآخر فقط/);
+  assert.match(readme, /بوابة[\s\S]*?\/media/);
   assert.match(readme, /الرسائل الخاصة والمجتمعات الخاصة/);
   assert.doesNotMatch(readme, /\*\*خصوصية صارمة:\*\*/);
+  assert.doesNotMatch(readme, /التخزين الخاص\s+الحقيقي يتطلب مسار تخزين منفصلًا/);
 });
 
 test('all Arabic brand home links include their visible text in the accessible name', async () => {
@@ -1448,7 +1545,7 @@ test('3bot Blog platform branding is consistent without changing Android identit
   assert.ok(assetlinks[0].target.sha256_cert_fingerprints.includes('23:43:64:73:D7:5E:AB:8F:FA:68:FF:B4:35:58:6F:51:97:B7:89:81:9B:72:7F:05:88:B1:8F:D7:D3:AA:3B:C1'));
   assert.match(await read('../public/theme.js'), /#07112E/i);
   assert.match(await read('../public/initial-theme.js'), /#07112E/i);
-  assert.match(await read('../public/sw.js'), /3bot-blog-v12/);
+  assert.match(await read('../public/sw.js'), /3bot-blog-v13/);
   assert.match(await read('../public/sw.js'), /\/icons\/icon-96\.png/);
 });
 
