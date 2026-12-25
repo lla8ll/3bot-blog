@@ -1,6 +1,6 @@
 {
   "name": "3bot-blog",
-  "version": "2.16.0",
+  "version": "2.17.0",
   "private": true,
   "type": "module",
   "packageManager": "npm@10.9.9",
@@ -13,7 +13,6 @@
     "test": "node --test tests/security.test.js"
   },
   "dependencies": {
-    "cloudinary": "2.12.1",
     "express": "5.3.0",
     "express-rate-limit": "8.7.6",
     "mysql2": "3.27.0"

@@ -11,7 +11,6 @@ import {
   canAttachMedia,
   decideRateLimit,
   discardPendingUpload,
-  evaluateCloudinaryAsset,
   evaluateSecretStrength,
   HSTS_HEADER_VALUE,
   isSessionVersionCurrent,
@@ -39,8 +38,6 @@ import {
   buildRobotsTxt,
   buildSitemapXml,
   wantsHtmlNotFound,
-  cloudinaryDisplayUrl,
-  cloudinaryPosterUrl,
   decodePostCursor,
   encodePostCursor,
   excerptContent,
@@ -60,6 +57,9 @@ import {
   mediaGatewayUrl,
   mediaDisplayGatewayUrl,
   mediaPosterGatewayUrl,
+  avatarGatewayUrls,
+  absoluteMediaUrl,
+  isGatewayMediaUrl,
   decideMediaAccess,
   r2SignedRequest,
   postPath,
@@ -121,31 +121,6 @@ test('media ownership: only the pending owner may attach, with matching type', (
   assert.equal(ownerKeyForPublisher({ isAdmin: true }), 'admin');
   assert.equal(ownerKeyForPublisher({ isAdmin: false, authorId: 7 }), 'user:7');
   assert.equal(ownerKeyForPublisher(null), null);
-});
-
-test('cloudinary asset evaluation enforces type, format and size cap', () => {
-  const cap = 25 * 1024 * 1024;
-  assert.deepEqual(
-    evaluateCloudinaryAsset({ resource_type: 'image', format: 'jpg', bytes: cap }, 'image'),
-    { ok: true, reason: null }
-  );
-  assert.equal(
-    evaluateCloudinaryAsset({ resource_type: 'image', format: 'jpg', bytes: cap + 1 }, 'image').reason,
-    'too_large'
-  );
-  assert.equal(
-    evaluateCloudinaryAsset({ resource_type: 'image', format: 'svg', bytes: 10 }, 'image').reason,
-    'format'
-  );
-  assert.equal(
-    evaluateCloudinaryAsset({ resource_type: 'video', format: 'mp4', bytes: 10 }, 'image').reason,
-    'type'
-  );
-  assert.equal(evaluateCloudinaryAsset(null, 'image').reason, 'missing');
-  assert.equal(
-    evaluateCloudinaryAsset({ resource_type: 'video', format: 'webm', bytes: 10 }, 'video').ok,
-    true
-  );
 });
 
 test('session version: legacy tokens count as 0, stale versions are rejected', () => {
@@ -485,9 +460,10 @@ test('public pages link the privacy policy and settings expose export/delete', a
   assert.match(settings, /id="exportData"/);
   assert.match(settings, /id="deleteAccountForm"/);
   const privacy = await (await fetch(origin + '/privacy.html')).text();
-  for (const processor of ['Vercel', 'TiDB', 'Cloudinary', 'Google Fonts', 'Turnstile']) {
+  for (const processor of ['Vercel', 'TiDB', 'Cloudflare R2', 'Google Fonts', 'Turnstile']) {
     assert.match(privacy, new RegExp(processor), processor);
   }
+  assert.doesNotMatch(privacy, /Cloudinary/);
   assert.match(privacy, /25 ديسمبر 2026/);
 });
 
@@ -590,29 +566,41 @@ test('excerpt truncates long content by code points only', () => {
   assert.equal(excerptContent(null).text, '');
 });
 
-test('cloudinary display url adds transforms and rejects foreign urls', () => {
-  const img = 'https://res.cloudinary.com/demo/image/upload/v123/3bot-blog/posts/abc.jpg';
-  assert.equal(
-    cloudinaryDisplayUrl(img, 'image'),
-    'https://res.cloudinary.com/demo/image/upload/f_auto,q_auto,w_1200,c_limit/v123/3bot-blog/posts/abc.jpg'
-  );
-  assert.equal(
-    cloudinaryDisplayUrl('https://res.cloudinary.com/demo/image/upload/f_auto,q_auto,w_800,c_limit/v123/3bot-blog/posts/abc.jpg', 'image'),
-    'https://res.cloudinary.com/demo/image/upload/f_auto,q_auto,w_800,c_limit/v123/3bot-blog/posts/abc.jpg'
-  );
-  assert.equal(cloudinaryDisplayUrl(img, 'video'), null);
-  for (const bad of [
-    'https://evil.example.com/demo/image/upload/v1/x.jpg',
-    'http://res.cloudinary.com/demo/image/upload/v1/x.jpg',
-    'https://res.cloudinary.com/demo/image/upload/v1/x.jpg?x=1',
-    'https://res.cloudinary.com/demo/raw/upload/v1/x.jpg',
-    'not a url', '', null
-  ]) assert.equal(cloudinaryDisplayUrl(bad, 'image'), null, String(bad));
-  assert.equal(
-    cloudinaryPosterUrl('https://res.cloudinary.com/demo/video/upload/v9/3bot-blog/posts/clip.mp4'),
-    'https://res.cloudinary.com/demo/video/upload/f_auto,q_auto,w_1280,c_limit/v9/3bot-blog/posts/clip.jpg'
-  );
-  assert.equal(cloudinaryPosterUrl(img), null);
+test('legacy cloudinary references stay hidden behind the gateway and resolve to no R2 key', () => {
+  const legacy = 'https://res.cloudinary.com/demo/image/upload/v123/3bot-blog/posts/abc.jpg';
+  const legacyClip = 'https://res.cloudinary.com/demo/video/upload/v9/3bot-blog/posts/clip.mp4';
+  // Serializers never emit the storage link: only an opaque gateway ref.
+  for (const stored of [legacy, legacyClip]) {
+    assert.equal(isGatewayMediaUrl(stored), true);
+    const gateway = mediaGatewayUrl(stored);
+    assert.match(gateway, /^\/media\/[0-9a-f]{64}\?v=orig$/);
+    assert.ok(!gateway.includes('cloudinary') && !gateway.includes('3bot-blog/posts'));
+    assert.ok(!absoluteMediaUrl(stored).includes('cloudinary'));
+    // No R2 key behind it, so the gateway answers 404 without proxying.
+    assert.equal(r2KeyFromStoredUrl(stored), null);
+  }
+  // No transformed derivatives exist any more; clients use the original.
+  assert.equal(mediaDisplayGatewayUrl(legacy, 'image'), null);
+  assert.equal(mediaPosterGatewayUrl(legacyClip), null);
+  const avatar = avatarGatewayUrls(legacy);
+  assert.match(avatar.avatarUrl, /^\/media\/[0-9a-f]{64}\?v=orig$/);
+  assert.equal(avatar.avatarDisplayUrl, null);
+});
+
+test('cloudinary is fully removed from code, dependencies and CSP', async () => {
+  const { readFile } = await import('node:fs/promises');
+  const read = (path) => readFile(new URL(path, import.meta.url), 'utf8');
+  const [server, appJs, settingsJs, pkg, lock, vercel, envExample] = await Promise.all([
+    read('../server.js'), read('../public/app.js'), read('../public/settings.js'),
+    read('../package.json'), read('../package-lock.json'), read('../vercel.json'),
+    read('../.env.example')
+  ]);
+  for (const source of [server, appJs, settingsJs, pkg, lock, vercel, envExample]) {
+    assert.doesNotMatch(source, /CLOUDINARY_|api\.cloudinary\.com|uploadMediaToCloudinary|from 'cloudinary'|"cloudinary":/);
+  }
+  assert.doesNotMatch(vercel, /cloudinary/);
+  assert.doesNotMatch(appJs + settingsJs, /cloudinary/i);
+  assert.equal(JSON.parse(pkg).version, '2.17.0');
 });
 
 test('short alt text collapses whitespace and caps length', () => {
@@ -630,7 +618,7 @@ const R2_TEST_ENV = {
   R2_PUBLIC_URL: 'https://pub-test.r2.dev'
 };
 
-test('R2 provider decision: four credential vars win, public URL optional, partial config falls back', () => {
+test('R2 is the only media provider: four credential vars, public URL optional, no fallback', () => {
   assert.equal(isR2Configured(R2_TEST_ENV), true);
   const { R2_PUBLIC_URL, ...withoutPublic } = R2_TEST_ENV;
   assert.equal(isR2Configured(withoutPublic), true, 'gateway display needs no public-read domain');
@@ -638,7 +626,8 @@ test('R2 provider decision: four credential vars win, public URL optional, parti
   assert.equal(mediaProvider(R2_TEST_ENV), 'r2');
   const partial = { ...R2_TEST_ENV, R2_BUCKET: '' };
   assert.equal(isR2Configured(partial), false);
-  assert.equal(mediaProvider({ ...partial, CLOUDINARY_CLOUD_NAME: 'c', CLOUDINARY_API_KEY: 'k', CLOUDINARY_API_SECRET: 's' }), 'cloudinary');
+  assert.equal(mediaProvider(partial), null, 'partial R2 config means uploads are unavailable');
+  assert.equal(mediaProvider({ CLOUDINARY_CLOUD_NAME: 'c', CLOUDINARY_API_KEY: 'k', CLOUDINARY_API_SECRET: 's' }), null, 'legacy provider env vars no longer enable uploads');
   assert.equal(mediaProvider({}), null);
 });
 
@@ -695,12 +684,7 @@ test('media gateway urls hide storage links and keep foreign urls untouched', ()
   assert.ok(!gateway.includes('r2.dev') && !gateway.includes('posts/'));
   assert.equal(mediaAssetRef(r2).length, 64);
   assert.equal(mediaGatewayUrl(`r2://posts/user-7/123e4567-e89b-12d3-a456-426614174000.png`), mediaGatewayUrl(`r2://posts/user-7/123e4567-e89b-12d3-a456-426614174000.png`, 'orig'));
-  const cloud = 'https://res.cloudinary.com/demo/image/upload/v123/3bot-blog/posts/abc.jpg';
-  assert.match(mediaGatewayUrl(cloud), /^\/media\/[0-9a-f]{64}\?v=orig$/);
-  assert.match(mediaDisplayGatewayUrl(cloud, 'image'), /\?v=display$/);
   assert.equal(mediaDisplayGatewayUrl(r2, 'image'), null, 'R2 has no display derivative');
-  const clip = 'https://res.cloudinary.com/demo/video/upload/v9/3bot-blog/posts/clip.mp4';
-  assert.match(mediaPosterGatewayUrl(clip), /\?v=poster$/);
   assert.equal(mediaPosterGatewayUrl(r2), null);
   assert.equal(mediaGatewayUrl('https://cdn.test/x.jpg'), 'https://cdn.test/x.jpg');
   assert.equal(mediaGatewayUrl(null), null);
@@ -1545,7 +1529,7 @@ test('3bot Blog platform branding is consistent without changing Android identit
   assert.ok(assetlinks[0].target.sha256_cert_fingerprints.includes('23:43:64:73:D7:5E:AB:8F:FA:68:FF:B4:35:58:6F:51:97:B7:89:81:9B:72:7F:05:88:B1:8F:D7:D3:AA:3B:C1'));
   assert.match(await read('../public/theme.js'), /#07112E/i);
   assert.match(await read('../public/initial-theme.js'), /#07112E/i);
-  assert.match(await read('../public/sw.js'), /3bot-blog-v13/);
+  assert.match(await read('../public/sw.js'), /3bot-blog-v14/);
   assert.match(await read('../public/sw.js'), /\/icons\/icon-96\.png/);
 });
 
