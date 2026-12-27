@@ -481,13 +481,13 @@ test('robots and sitemap builders produce the public map', () => {
   assert.match(robots, /Disallow: \/admin/);
   assert.match(robots, /Disallow: \/api\//);
   assert.match(robots, /Disallow: \/settings/);
-  assert.match(robots, /Sitemap: https:\/\/3bot-blog\.vercel\.app\/sitemap\.xml/);
+  assert.match(robots, /Sitemap: https:\/\/blog\.3bot\.dev\/sitemap\.xml/);
   const xml = buildSitemapXml([
     ...baseSitemapEntries(),
     { path: '/u/sara#post-9', lastmod: '2026-12-21' },
     { path: '/u/a&b' }
   ]);
-  assert.match(xml, /<loc>https:\/\/3bot-blog\.vercel\.app\/<\/loc>/);
+  assert.match(xml, /<loc>https:\/\/blog\.3bot\.dev\/<\/loc>/);
   assert.match(xml, /privacy\.html/);
   assert.match(xml, /\/u\/sara#post-9/);
   assert.match(xml, /<lastmod>2026-12-21<\/lastmod>/);
@@ -530,7 +530,7 @@ test('public polish routes and share tags serve without a database', async (t) =
     assert.match(html, /name="theme-color"/, path);
   }
   const home = await (await fetch(origin + '/')).text();
-  assert.match(home, /rel="canonical" href="https:\/\/3bot-blog\.vercel\.app\/"/);
+  assert.match(home, /rel="canonical" href="https:\/\/blog\.3bot\.dev\/"/);
   assert.doesNotMatch(home, /غير محدود/);
 });
 
@@ -766,8 +766,8 @@ test('single post page: path, visibility and meta injection', () => {
     mediaUrl: 'https://pub-x.r2.dev/posts/user-1/a.jpg',
     author: { displayName: 'عبدالله', username: 'dyoth' }
   });
-  assert.equal(meta.url, 'https://3bot-blog.vercel.app/p/7');
-  assert.match(meta.image, /^https:\/\/3bot-blog\.vercel\.app\/media\/[0-9a-f]{64}\?v=orig$/, 'OG image goes through the gateway, not the storage link');
+  assert.equal(meta.url, 'https://blog.3bot.dev/p/7');
+  assert.match(meta.image, /^https:\/\/blog\.3bot\.dev\/media\/[0-9a-f]{64}\?v=orig$/, 'OG image goes through the gateway, not the storage link');
   assert.match(meta.title, /مدونة 3bot/);
 
   const html = '<title>old</title><meta name="description" content="d" />'
