@@ -29,7 +29,7 @@ export const MAX_CONTENT_LENGTH = 1000000;
 // 1M UTF-16 code units of Arabic/emoji text are ~2MB of UTF-8 (more when
 // JSON-escaped); 8mb admits the full text limit while still capping bodies.
 export const JSON_BODY_LIMIT = '8mb';
-export const SITE_ORIGIN = 'https://3bot-blog.vercel.app';
+export const SITE_ORIGIN = 'https://blog.3bot.dev';
 
 // A browser navigation to an unknown path gets the Arabic 404 page; API and
 // JSON callers keep the JSON error shape.

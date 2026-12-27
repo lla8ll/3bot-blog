@@ -12,13 +12,13 @@
 [![Express](https://img.shields.io/badge/Express-5.3-000000?logo=express&logoColor=white)](https://expressjs.com)
 [![MySQL](https://img.shields.io/badge/MySQL%20%2F%20TiDB-mysql2-4479A1?logo=mysql&logoColor=white)](https://www.mysql.com)
 [![Cloudflare R2](https://img.shields.io/badge/Cloudflare%20R2-media-F38020?logo=cloudflare&logoColor=white)](https://developers.cloudflare.com/r2/)
-[![Vercel](https://img.shields.io/badge/Vercel-deployed-000000?logo=vercel&logoColor=white)](https://3bot-blog.vercel.app)
-[![PWA](https://img.shields.io/badge/PWA-installable-5A0FC8?logo=pwa&logoColor=white)](https://3bot-blog.vercel.app)
+[![Vercel](https://img.shields.io/badge/Vercel-deployed-000000?logo=vercel&logoColor=white)](https://blog.3bot.dev)
+[![PWA](https://img.shields.io/badge/PWA-installable-5A0FC8?logo=pwa&logoColor=white)](https://blog.3bot.dev)
 [![Security CI](https://github.com/lla8ll/3bot-blog/actions/workflows/security.yml/badge.svg)](https://github.com/lla8ll/3bot-blog/actions/workflows/security.yml)
 [![License: MIT](https://img.shields.io/badge/License-MIT-yellow.svg)](LICENSE)
 
-🌐 **الموقع الحي:** [3bot-blog.vercel.app](https://3bot-blog.vercel.app) ·
-🔒 **سياسة الخصوصية:** [privacy.html](https://3bot-blog.vercel.app/privacy.html) ·
+🌐 **الموقع الحي:** [blog.3bot.dev](https://blog.3bot.dev) ·
+🔒 **سياسة الخصوصية:** [privacy.html](https://blog.3bot.dev/privacy.html) ·
 🛡️ **سياسة الأمان:** [SECURITY.md](SECURITY.md) ·
 📋 **تفاصيل المشروع:** [PROJECT.md](PROJECT.md)
 
@@ -64,7 +64,7 @@
 
 الهوية الجديدة تجمع الكحلي والسماوي والأزرق والبنفسجي والأرجواني، مع الحفاظ على طابع المدونة الاجتماعية واتجاه RTL ودعم المظهرين الفاتح والداكن. [تفاصيل الهوية والأيقونات](docs/brand-identity.md).
 
-اللقطات التالية من [الموقع المنشور](https://3bot-blog.vercel.app) بعد تحديث الهوية؛ محتوى المشاركات المعروض بيانات تجريبية محلية (ليست منشورات مستخدمين حقيقيين).
+اللقطات التالية من [الموقع المنشور](https://blog.3bot.dev) بعد تحديث الهوية؛ محتوى المشاركات المعروض بيانات تجريبية محلية (ليست منشورات مستخدمين حقيقيين).
 
 ### سطح المكتب
 
@@ -348,7 +348,7 @@ docker run --publish 3000:3000 --env-file .env 3bot-blog
 `public/` من الخادم. حد طلبات دوال Vercel نحو 4.5 ميغابايت؛ لذلك رفع الوسائط حتى
 25 ميغابايت للملف يتم مباشرة إلى Cloudflare R2 لا عبر الدالة. خطوات إعداد قاعدة البيانات
 ومتغيرات البيئة موضّحة في [PROJECT.md](PROJECT.md)، والإنتاج على
-https://3bot-blog.vercel.app
+https://blog.3bot.dev
 
 ## 📱 تطبيق أندرويد (PWA / TWA)
 
@@ -465,7 +465,7 @@ R2، ويحتاج المنفذ 4319 متاحًا). وبنفس الطريقة
 
 ## ✅ حالة المشروع
 
-المشروع مكتمل ومنشور إنتاجيًا على https://3bot-blog.vercel.app بالإصدار
+المشروع مكتمل ومنشور إنتاجيًا على https://blog.3bot.dev بالإصدار
 **2.17.0**، ووسائط Cloudflare R2 مثبتة فعليًا برفع حقيقي من المالك، والحزمة
 الاجتماعية كاملة (إعجاب ومتابعة وإعادة نشر واقتباس وحساب محمي ورسائل خاصة
 ومجتمعات وإشارات مرجعية وهاشتاقات وبحث وإشعارات ووسائط متعددة بمحرر صور).
@@ -485,6 +485,6 @@ Turnstile وTOTP ملغاتان بطلب المالك وليستا عملين م
 
 <div align="center">
 
-جزء من تطبيقات **3bot** · [الموقع الحي](https://3bot-blog.vercel.app)
+جزء من تطبيقات **3bot** · [الموقع الحي](https://blog.3bot.dev)
 
 </div>
