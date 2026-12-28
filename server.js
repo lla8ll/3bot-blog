@@ -21,7 +21,7 @@ const scryptAsync = promisify(crypto.scrypt);
 const USERNAME_PATTERN = /^[a-z0-9_]{3,30}$/;
 const RESERVED_USERNAMES = new Set([
   'admin', 'administrator', 'api', 'auth', 'login', 'register', 'logout',
-  'u', 'user', 'users', 'profile', 'account', 'settings', '3bot', 'blog',
+  'u', 'user', 'users', 'profile', 'account', 'settings', 'blog',
   'support', 'help', 'about', 'privacy', 'terms', 'health', 'root', 'system', 'bookmarks',
   'search', 'tag', 'tags', 'trending', 'explore', 'notifications', 'messages', 'communities', 'c'
 ]);
