@@ -89,6 +89,34 @@ try {
   await call('auth/logout', 'POST', {}, recovered.cookie);
   await call('admin/logout', 'POST', {}, admin.cookie);
   console.log('PASS password, recovery, revocation and logout');
+  // Owner merge: the @3bot user account doubles as the admin identity, so
+  // its register/login responses also carry the admin session cookie, while
+  // ordinary accounts never receive one.
+  async function rawAuth(path, body) {
+    const response = await fetch('http://127.0.0.1:4319/api/' + path, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', Origin: 'http://127.0.0.1:4319' },
+      body: JSON.stringify(body), redirect: 'error'
+    });
+    return { status: response.status, cookies: response.headers.getSetCookie().map((c) => c.split(';')[0]) };
+  }
+  const owner = { username: '3bot', displayName: 'عبدالله عياش', password: randomUUID() };
+  const ownerReg = await rawAuth('auth/register', owner);
+  assert.equal(ownerReg.status, 201);
+  assert.ok(ownerReg.cookies.some((c) => c.startsWith('3bot_user=')), 'owner register sets the user cookie');
+  const ownerAdmin = ownerReg.cookies.find((c) => c.startsWith('3bot_admin='));
+  assert.ok(ownerAdmin, 'owner register also sets the admin cookie');
+  await call('admin/posts', 'GET', undefined, ownerAdmin);
+  const ownerLogin = await rawAuth('auth/login', { username: owner.username, password: owner.password });
+  assert.equal(ownerLogin.status, 200);
+  assert.ok(ownerLogin.cookies.some((c) => c.startsWith('3bot_admin=')), 'owner login also sets the admin cookie');
+  const plain = { username: 'plain_reader', displayName: 'قارئ عادي', password: randomUUID() };
+  const plainReg = await rawAuth('auth/register', plain);
+  assert.equal(plainReg.status, 201);
+  assert.ok(!plainReg.cookies.some((c) => c.startsWith('3bot_admin=')), 'ordinary register gets no admin cookie');
+  const plainLogin = await rawAuth('auth/login', { username: plain.username, password: plain.password });
+  assert.equal(plainLogin.status, 200);
+  assert.ok(!plainLogin.cookies.some((c) => c.startsWith('3bot_admin=')), 'ordinary login gets no admin cookie');
+  console.log('PASS owner account merged with admin session, ordinary accounts excluded');
 } finally {
   server.kill();
 }
