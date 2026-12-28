@@ -19,6 +19,9 @@ const SESSION_MAX_AGE_MS = 12 * 60 * 60 * 1000;
 const USER_SESSION_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 const scryptAsync = promisify(crypto.scrypt);
 const USERNAME_PATTERN = /^[a-z0-9_]{3,30}$/;
+// The owner's own user account. It doubles as the admin identity: signing in
+// with it also grants an admin session (see grantAdminSession below).
+const OWNER_USERNAME = '3bot';
 const RESERVED_USERNAMES = new Set([
   'admin', 'administrator', 'api', 'auth', 'login', 'register', 'logout',
   'u', 'user', 'users', 'profile', 'account', 'settings', 'blog',
@@ -1041,6 +1044,7 @@ async function initializeSchema(db) {
     session_version INT UNSIGNED NOT NULL DEFAULT 0,
     is_protected TINYINT(1) NOT NULL DEFAULT 0,
     is_banned TINYINT(1) NOT NULL DEFAULT 0,
+    is_admin TINYINT(1) NOT NULL DEFAULT 0,
     banned_at TIMESTAMP NULL DEFAULT NULL,
     ban_reason VARCHAR(300) NULL,
     created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
@@ -1467,6 +1471,7 @@ async function ensureUserProfileColumns(db) {
     ['session_version', 'INT UNSIGNED NOT NULL DEFAULT 0'],
     ['is_protected', 'TINYINT(1) NOT NULL DEFAULT 0'],
     ['is_banned', 'TINYINT(1) NOT NULL DEFAULT 0'],
+    ['is_admin', 'TINYINT(1) NOT NULL DEFAULT 0'],
     ['banned_at', 'TIMESTAMP NULL DEFAULT NULL'],
     ['ban_reason', 'VARCHAR(300) NULL']
   ];
@@ -1483,6 +1488,9 @@ async function ensureUserProfileColumns(db) {
       await db.query(`ALTER TABLE users ADD COLUMN ${name} ${definition}`);
     }
   }
+  // Owner bootstrap: keep the owner's account flagged as admin. Idempotent —
+  // it only ever sets the flag, and runs with the rest of the schema setup.
+  await db.query('UPDATE users SET is_admin = 1 WHERE username = ? AND is_admin = 0', [OWNER_USERNAME]);
 }
 
 async function ensureContentColumnType(db) {
@@ -2131,6 +2139,28 @@ function setUserSessionCookie(req, res, token) {
 
 function clearUserSessionCookie(req, res) {
   res.setHeader('Set-Cookie', cookieOptions(req, '', 0, USER_SESSION_COOKIE));
+}
+
+function appendSetCookie(res, value) {
+  const existing = res.getHeader('Set-Cookie');
+  if (!existing) {
+    res.setHeader('Set-Cookie', value);
+    return;
+  }
+  res.setHeader('Set-Cookie', [...(Array.isArray(existing) ? existing : [existing]), value]);
+}
+
+// Merged owner identity: when the owner's user account (is_admin) signs in,
+// issue the admin session cookie alongside the user one, so the admin panel
+// opens with the same login. The standalone admin-password login is unchanged.
+function grantAdminSession(req, res) {
+  if (!isAdminEnabled()) return;
+  const token = signSession({ role: 'admin', pf: adminPasswordFingerprint(), exp: Date.now() + SESSION_MAX_AGE_MS });
+  appendSetCookie(res, cookieOptions(req, token, Math.floor(SESSION_MAX_AGE_MS / 1000)));
+}
+
+function clearAdminSessionCookie(req, res) {
+  appendSetCookie(res, cookieOptions(req, '', 0));
 }
 
 function readAdminSession(req) {
@@ -3538,12 +3568,13 @@ app.post('/api/auth/register', registerLimiter, requireTurnstile, async (req, re
     const recoveryCode = generateRecoveryCode();
     const recoveryCodeHash = await hashPassword(normalizeRecoveryCode(recoveryCode));
     const [result] = await pool.execute(
-      'INSERT INTO users (username, display_name, password_hash, recovery_code_hash) VALUES (?, ?, ?, ?)',
-      [username, displayName, passwordHash, recoveryCodeHash]
+      'INSERT INTO users (username, display_name, password_hash, recovery_code_hash, is_admin) VALUES (?, ?, ?, ?, ?)',
+      [username, displayName, passwordHash, recoveryCodeHash, username === OWNER_USERNAME ? 1 : 0]
     );
     const user = { id: String(result.insertId), username, displayName, bio: '', avatarUrl: null, isProtected: false };
     const token = signSession({ role: 'user', sub: user.id, sv: 0, exp: Date.now() + USER_SESSION_MAX_AGE_MS });
     setUserSessionCookie(req, res, token);
+    if (username === OWNER_USERNAME) grantAdminSession(req, res);
     res.status(201).json({ user, recoveryCode });
   } catch (error) {
     if (error?.code === 'ER_DUP_ENTRY') {
@@ -3562,7 +3593,7 @@ app.post('/api/auth/login', userLoginLimiter, async (req, res) => {
   }
   try {
     const [rows] = await pool.execute(
-      'SELECT id, username, display_name AS displayName, bio, avatar_url AS avatarUrl, is_protected AS isProtected, password_hash AS passwordHash, session_version AS sessionVersion, is_banned AS isBanned, created_at AS createdAt FROM users WHERE username = ?',
+      'SELECT id, username, display_name AS displayName, bio, avatar_url AS avatarUrl, is_protected AS isProtected, password_hash AS passwordHash, session_version AS sessionVersion, is_banned AS isBanned, is_admin AS isAdmin, created_at AS createdAt FROM users WHERE username = ?',
       [username]
     );
     const row = rows[0] || null;
@@ -3576,6 +3607,7 @@ app.post('/api/auth/login', userLoginLimiter, async (req, res) => {
     const user = publicUser(row);
     const token = signSession({ role: 'user', sub: user.id, sv: Number(row.sessionVersion || 0), exp: Date.now() + USER_SESSION_MAX_AGE_MS });
     setUserSessionCookie(req, res, token);
+    if (Number(row.isAdmin || 0) === 1) grantAdminSession(req, res);
     res.json({ user });
   } catch {
     res.status(500).json({ error: 'تعذر تسجيل الدخول الآن. حاول مجددًا.' });
@@ -3584,6 +3616,9 @@ app.post('/api/auth/login', userLoginLimiter, async (req, res) => {
 
 app.post('/api/auth/logout', (req, res) => {
   clearUserSessionCookie(req, res);
+  // A merged owner session ends together: logging out of the user account
+  // also closes the admin session it granted in this browser.
+  clearAdminSessionCookie(req, res);
   res.json({ ok: true });
 });
 
@@ -3611,7 +3646,7 @@ app.post('/api/auth/recover', recoverLimiter, requireTurnstile, async (req, res)
   }
   try {
     const [rows] = await pool.execute(
-      'SELECT id, username, display_name AS displayName, bio, avatar_url AS avatarUrl, recovery_code_hash AS recoveryCodeHash, session_version AS sessionVersion, is_banned AS isBanned, created_at AS createdAt FROM users WHERE username = ?',
+      'SELECT id, username, display_name AS displayName, bio, avatar_url AS avatarUrl, recovery_code_hash AS recoveryCodeHash, session_version AS sessionVersion, is_banned AS isBanned, is_admin AS isAdmin, created_at AS createdAt FROM users WHERE username = ?',
       [username]
     );
     const row = rows[0] || null;
@@ -3636,6 +3671,7 @@ app.post('/api/auth/recover', recoverLimiter, requireTurnstile, async (req, res)
     const user = publicUser(row);
     const token = signSession({ role: 'user', sub: user.id, sv: Number(row.sessionVersion) + 1, exp: Date.now() + USER_SESSION_MAX_AGE_MS });
     setUserSessionCookie(req, res, token);
+    if (Number(row.isAdmin || 0) === 1) grantAdminSession(req, res);
     res.json({ user, recoveryCode: newRecoveryCode });
   } catch {
     res.status(500).json({ error: 'تعذرت استعادة الحساب الآن. حاول مجددًا.' });
