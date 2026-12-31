@@ -600,7 +600,7 @@ test('cloudinary is fully removed from code, dependencies and CSP', async () => 
   }
   assert.doesNotMatch(vercel, /cloudinary/);
   assert.doesNotMatch(appJs + settingsJs, /cloudinary/i);
-  assert.equal(JSON.parse(pkg).version, '2.17.0');
+  assert.equal(JSON.parse(pkg).version, '2.17.1');
 });
 
 test('short alt text collapses whitespace and caps length', () => {
@@ -1277,7 +1277,7 @@ test('android release workflow rejects implicit publishing and old tags', async 
   assert.match(workflow, /if: env\.SIGNING == 'release'/);
   assert.match(workflow, /> SHA256SUMS/);
   assert.match(workflow, /sha256sum -c SHA256SUMS/);
-  assert.match(workflow, /gh release create "\$tag" app-release-signed\.apk app-release-bundle\.aab SHA256SUMS/);
+  assert.match(workflow, /gh release create "\$tag" "\$apk" "\$aab" SHA256SUMS/);
   assert.match(workflow, /node scripts\/release-notes\.mjs "\$\{tag#v\}" > release-notes\.md/);
   assert.match(workflow, /--notes-file release-notes\.md/);
   assert.match(workflow, /--prepare-build-manifest/);
@@ -1350,15 +1350,15 @@ test('android version is unified with the app version and release notes come fro
     read('../CHANGELOG.md'), read('../README.md')
   ]);
   const version = JSON.parse(pkg).version;
-  assert.equal(version, '2.17.0');
+  assert.equal(version, '2.17.1');
   assert.equal(JSON.parse(lock).version, version);
   const manifest = JSON.parse(twa);
   assert.equal(manifest.appVersion, version);
   assert.equal(manifest.appVersionName, version);
-  assert.equal(manifest.appVersionCode, 2);
+  assert.equal(manifest.appVersionCode, 3);
   assert.equal(manifest.packageId, 'com.threebot.blog');
   const notes = releaseNotes(changelog, version);
-  assert.match(notes, /versionCode 2/);
+  assert.match(notes, /versionCode 3/);
   assert.match(notes, /com\.threebot\.blog/);
   assert.match(notes, /SHA256SUMS/);
   assert.doesNotMatch(notes, /## 1\.0\.0/);
@@ -1366,7 +1366,7 @@ test('android version is unified with the app version and release notes come fro
   assert.throws(() => releaseNotes(changelog, '9.9.9'));
   assert.throws(() => releaseNotes(changelog, '2.17'));
   assert.throws(() => releaseNotes('## 1.2.3\n\n## 1.2.2\nنص\n', '1.2.3'));
-  assert.match(readme, /إصدار أندرويد الحالي في المصدر \*\*2\.17\.0\*\*/);
+  assert.match(readme, /إصدار أندرويد الحالي في المصدر \*\*2\.17\.1\*\*/);
   assert.match(readme, /CHANGELOG\.md/);
 });
 
@@ -1554,9 +1554,9 @@ test('3bot Blog platform branding is consistent without changing Android identit
   assert.equal(twa.packageId, 'com.threebot.blog');
   assert.equal(twa.host, '3bot-blog.vercel.app');
   assert.deepEqual(twa.signingKey, { alias: 'threebotblog', path: './android.keystore' });
-  assert.equal(twa.appVersionCode, 2);
-  assert.equal(twa.appVersion, '2.17.0');
-  assert.equal(twa.appVersionName, '2.17.0');
+  assert.equal(twa.appVersionCode, 3);
+  assert.equal(twa.appVersion, '2.17.1');
+  assert.equal(twa.appVersionName, '2.17.1');
   assert.equal(twa.themeColor.toUpperCase(), '#07112E');
   assert.equal(twa.maskableIconUrl, 'https://3bot-blog.vercel.app/icons/icon-maskable-512.png');
   const assetlinks = JSON.parse(await read('../public/.well-known/assetlinks.json'));

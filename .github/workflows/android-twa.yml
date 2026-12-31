@@ -137,13 +137,17 @@ jobs:
           AAB_SHA256: ${{ needs.build.outputs.aab_sha256 }}
         run: |
           set -euo pipefail
-          printf '%s  %s\n' "$APK_SHA256" app-release-signed.apk "$AAB_SHA256" app-release-bundle.aab > SHA256SUMS
-          sha256sum -c SHA256SUMS
           tag="$(node scripts/verify-android-release.mjs --check-new-tag)"
+          apk="3bot-blog-v${tag#v}.apk"
+          aab="3bot-blog-v${tag#v}.aab"
+          mv app-release-signed.apk "$apk"
+          mv app-release-bundle.aab "$aab"
+          printf '%s  %s\n' "$APK_SHA256" "$apk" "$AAB_SHA256" "$aab" > SHA256SUMS
+          sha256sum -c SHA256SUMS
           node scripts/release-notes.mjs "${tag#v}" > release-notes.md
           # Create a new ref atomically: an existing tag is never updated even
           # if someone creates it after the preflight check.
           gh api --method POST "repos/$GITHUB_REPOSITORY/git/refs" -f "ref=refs/tags/$tag" -f "sha=$GITHUB_SHA" --silent
-          gh release create "$tag" app-release-signed.apk app-release-bundle.aab SHA256SUMS \
-            --verify-tag --title "مدونة 3bot — الإصدار ${tag#v}" \
+          gh release create "$tag" "$apk" "$aab" SHA256SUMS \
+            --verify-tag --title "مدونة — الإصدار ${tag#v}" \
             --notes-file release-notes.md
