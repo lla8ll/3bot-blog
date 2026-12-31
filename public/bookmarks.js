@@ -120,7 +120,7 @@ function renderItem(item) {
     const post = item.post;
     const author = post.author
       ? `${post.author.displayName || post.author.username} (@${post.author.username})`
-      : 'مدونة 3bot';
+      : 'مدونة';
     card.append(make('p', 'bookmark-author', post.isReply ? `رد من ${author}` : author));
     if (post.content) {
       const content = make('p', 'bookmark-content');

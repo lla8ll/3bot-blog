@@ -848,7 +848,7 @@ function renderAuthor(post) {
     copy.append(name, make('span', 'author-username', `@${author.username}`));
     if (author.isProtected) copy.append(make('span', 'protected-badge', '🔒 حساب محمي'));
   } else {
-    copy.append(make('span', 'author-name', 'مدونة 3bot'), make('span', 'author-username', 'صاحب المدونة'));
+    copy.append(make('span', 'author-name', 'مدونة'), make('span', 'author-username', 'صاحب المدونة'));
   }
   wrap.append(avatar, copy);
   return wrap;
@@ -1011,7 +1011,7 @@ async function deleteOwnPost(post, button) {
 
 async function sharePost(post, button) {
   const url = `${location.origin}/p/${encodeURIComponent(post.id)}`;
-  const title = 'منشور في مدونة 3bot';
+  const title = 'منشور في مدونة';
   try {
     if (navigator.share) {
       await navigator.share({ title, url });
@@ -1555,11 +1555,11 @@ function renderProfileSocial(data) {
 function applyProfileHeader(data) {
   profileUser = data.user;
   isProfileOwner = Boolean(data.isOwner);
-  document.title = `${profileUser.displayName} (@${profileUser.username}) — مدونة 3bot`;
+  document.title = `${profileUser.displayName} (@${profileUser.username}) — مدونة`;
   const profileUrl = `${location.origin}/u/${encodeURIComponent(profileUser.username)}`;
   const profileDesc = profileUser.bio
     ? profileUser.bio.slice(0, 200)
-    : `منشورات ${profileUser.displayName} في مدونة 3bot.`;
+    : `منشورات ${profileUser.displayName} في مدونة.`;
   setMeta('meta[name="description"]', 'content', profileDesc);
   setMeta('meta[property="og:title"]', 'content', document.title);
   setMeta('meta[property="og:description"]', 'content', profileDesc);
@@ -1648,7 +1648,7 @@ function setupDiscoveryShell(eyebrow, title) {
   if (feedEyebrow) feedEyebrow.textContent = eyebrow;
   const feedTitle = document.querySelector('#feedTitle');
   if (feedTitle) feedTitle.textContent = title;
-  document.title = `${title} — مدونة 3bot`;
+  document.title = `${title} — مدونة`;
 }
 
 async function loadTrending() {
@@ -2619,10 +2619,10 @@ function appendLoadMoreButton() {
 }
 
 function applyPostMeta(post) {
-  const authorName = post.author?.displayName || post.author?.username || 'مدونة 3bot';
+  const authorName = post.author?.displayName || post.author?.username || 'مدونة';
   const excerpt = String(post.content || '').replace(/\s+/g, ' ').trim();
-  const title = `${excerpt ? [...excerpt].slice(0, 70).join('') : `منشور من ${authorName}`} — مدونة 3bot`;
-  const description = excerpt ? [...excerpt].slice(0, 200).join('') : `منشور من ${authorName} في مدونة 3bot.`;
+  const title = `${excerpt ? [...excerpt].slice(0, 70).join('') : `منشور من ${authorName}`} — مدونة`;
+  const description = excerpt ? [...excerpt].slice(0, 200).join('') : `منشور من ${authorName} في مدونة.`;
   const url = `${location.origin}/p/${encodeURIComponent(post.id)}`;
   document.title = title;
   setMeta('meta[name="description"]', 'content', description);
@@ -2648,7 +2648,7 @@ function applyPostMeta(post) {
 function renderParentContext(post) {
   if (!post.parent) return null;
   const box = make('section', 'parent-context');
-  const authorName = post.parent.author?.displayName || post.parent.author?.username || 'مدونة 3bot';
+  const authorName = post.parent.author?.displayName || post.parent.author?.username || 'مدونة';
   box.append(make('p', 'parent-context-label', `رد على منشور ${authorName}`));
   if (post.parent.content) {
     const parentContent = make('p', 'parent-context-content');
@@ -2841,7 +2841,7 @@ async function loadSinglePost() {
       document.querySelector('#replies')?.scrollIntoView({ block: 'start' });
     }
   } catch (error) {
-    document.title = 'المنشور غير موجود — مدونة 3bot';
+    document.title = 'المنشور غير موجود — مدونة';
     feed.replaceChildren(make('p', 'empty-state', error.message || 'المنشور غير موجود.'));
     const back = make('a', 'button button-outline back-to-feed', 'عودة إلى المشاركات');
     back.href = '/';
@@ -2865,7 +2865,7 @@ async function loadPosts() {
     const data = await response.json().catch(() => ({}));
     if (!response.ok) {
       if (profileUsername && response.status === 404) {
-        document.title = 'المستخدم غير موجود — مدونة 3bot';
+        document.title = 'المستخدم غير موجود — مدونة';
         const title = document.querySelector('#heroTitleHome');
         if (title) title.textContent = 'هذا المستخدم غير موجود';
         const intro = document.querySelector('#heroIntro');
@@ -2891,7 +2891,7 @@ async function loadPosts() {
         return;
       }
       const empty = make('div', 'empty-state empty-cta');
-      empty.append(make('p', '', 'أهلًا بك في مدونة 3bot! لا توجد مشاركات حتى الآن — كن أول من ينشر فكرة أو صورة أو استطلاعًا.'));
+      empty.append(make('p', '', 'أهلًا بك في مدونة! لا توجد مشاركات حتى الآن — كن أول من ينشر فكرة أو صورة أو استطلاعًا.'));
       const cta = make('a', 'button button-primary', (currentUser || isAdmin) ? 'انشر أول مشاركة' : 'أنشئ حسابك وانشر أول مشاركة');
       cta.href = (currentUser || isAdmin) ? '#composer' : '/register';
       empty.append(cta);

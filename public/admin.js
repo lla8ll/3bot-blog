@@ -275,7 +275,7 @@ function renderPost(post) {
   const kindLabel = TYPE_LABELS[post.type] || 'مشاركة';
   const kind = make('span', 'post-kind', post.isReply ? `رد · ${kindLabel}` : kindLabel);
   meta.append(kind);
-  meta.append(make('span', 'admin-post-author', post.author ? `${post.author.displayName} (@${post.author.username})` : 'مدونة 3bot'));
+  meta.append(make('span', 'admin-post-author', post.author ? `${post.author.displayName} (@${post.author.username})` : 'مدونة'));
   if (hidden) meta.append(make('span', 'admin-hidden-badge', 'مخفي'));
   if (post.community) {
     meta.append(make('span', 'admin-hidden-badge',
@@ -579,7 +579,7 @@ function renderReport(report, body) {
   }
   meta.append(make('span', 'post-kind', TYPE_LABELS[report.post.type] || 'مشاركة'));
   meta.append(make('span', 'admin-post-author',
-    report.post.author ? `${report.post.author.displayName} (@${report.post.author.username})` : 'مدونة 3bot'));
+    report.post.author ? `${report.post.author.displayName} (@${report.post.author.username})` : 'مدونة'));
   if (report.post.community) {
     meta.append(make('span', 'admin-hidden-badge',
       `مجتمع ${report.post.community.visibility === 'private' ? 'خاص 🔒' : 'عام'}: ${report.post.community.name} (@${report.post.community.slug})`));

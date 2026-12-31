@@ -768,7 +768,7 @@ test('single post page: path, visibility and meta injection', () => {
   });
   assert.equal(meta.url, 'https://blog.3bot.dev/p/7');
   assert.match(meta.image, /^https:\/\/blog\.3bot\.dev\/media\/[0-9a-f]{64}\?v=orig$/, 'OG image goes through the gateway, not the storage link');
-  assert.match(meta.title, /مدونة 3bot/);
+  assert.match(meta.title, /مدونة/);
 
   const html = '<title>old</title><meta name="description" content="d" />'
     + '<link rel="canonical" href="https://3bot-blog.vercel.app/" />'
@@ -1020,7 +1020,7 @@ test('notifications: who is notified, targets, labels, future DM type', () => {
   assert.equal(notificationTargetPath({ type: 'follow_request', actorUsername: 'sara' }), '/settings');
   assert.equal(notificationTargetPath({ type: 'direct_message' }), '/messages');
   assert.match(notificationText('reply', 'سارة'), /سارة/);
-  assert.match(notificationText('mention', null), /مدونة 3bot/);
+  assert.match(notificationText('mention', null), /مدونة/);
 });
 
 test('search query parsing and LIKE escaping', () => {
@@ -1500,8 +1500,8 @@ test('all Arabic brand home links include their visible text in the accessible n
     const html = await readFile(new URL(`../public/${page}.html`, import.meta.url), 'utf8');
     const brand = html.match(/<a\b[^>]*class="brand"[^>]*>[\s\S]*?<\/a>/)?.[0];
     assert.ok(brand, page);
-    assert.match(brand, /aria-label="مدونة 3bot[^\"]*"/, page);
-    assert.match(brand, /class="brand-text">مدونة <span>3bot<\/span>/, page);
+    assert.match(brand, /aria-label="مدونة[^\"]*"/, page);
+    assert.match(brand, /class="brand-text">مدونة<\/span>/, page);
   }
 });
 
@@ -1563,7 +1563,7 @@ test('3bot Blog platform branding is consistent without changing Android identit
   assert.ok(assetlinks[0].target.sha256_cert_fingerprints.includes('23:43:64:73:D7:5E:AB:8F:FA:68:FF:B4:35:58:6F:51:97:B7:89:81:9B:72:7F:05:88:B1:8F:D7:D3:AA:3B:C1'));
   assert.match(await read('../public/theme.js'), /#07112E/i);
   assert.match(await read('../public/initial-theme.js'), /#07112E/i);
-  assert.match(await read('../public/sw.js'), /3bot-blog-v14/);
+  assert.match(await read('../public/sw.js'), /3bot-blog-v16/);
   assert.match(await read('../public/sw.js'), /\/icons\/icon-96\.png/);
 });
 

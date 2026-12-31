@@ -434,7 +434,7 @@ export function notificationTargetPath(notification) {
 }
 
 export function notificationText(type, actorName) {
-  const name = actorName || 'مدونة 3bot';
+  const name = actorName || 'مدونة';
   return {
     like: `أعجب ${name} بمنشورك`,
     reply: `ردّ ${name} على منشورك`,
@@ -706,15 +706,15 @@ export function cropRectForRatio(imageWidth, imageHeight, ratio) {
 }
 
 export function postPageMeta(post, origin = SITE_ORIGIN) {
-  const authorName = post?.author?.displayName || post?.author?.username || 'مدونة 3bot';
+  const authorName = post?.author?.displayName || post?.author?.username || 'مدونة';
   const kind = { text: 'منشور', image: 'صورة', video: 'فيديو', poll: 'استطلاع رأي' }[post?.type] || 'منشور';
   const excerpt = String(post?.content || '').replace(/\s+/g, ' ').trim();
   const titleText = excerpt ? [...excerpt].slice(0, 70).join('') : `${kind} من ${authorName}`;
   const description = excerpt
     ? [...excerpt].slice(0, 200).join('')
-    : `${kind} من ${authorName} في مدونة 3bot.`;
+    : `${kind} من ${authorName} في مدونة.`;
   return {
-    title: `${titleText} — مدونة 3bot`,
+    title: `${titleText} — مدونة`,
     description,
     url: `${origin}${postPath(post?.id) || '/'}`,
     image: absoluteMediaUrl(
@@ -1818,7 +1818,7 @@ export function validateUsername(value) {
 
 // Display-name impersonation guard. Normalization strips Arabic diacritics and
 // tatweel, unifies common letter variants, and drops spaces/punctuation so
-// lookalikes such as «مدونة 3bot!» or «الإدارة» cannot slip through.
+// lookalikes such as «مدونة!» or «الإدارة» cannot slip through.
 export function normalizeDisplayName(value) {
   return String(value || '')
     .normalize('NFKD')
@@ -7617,7 +7617,7 @@ app.get('/p/:id', async (req, res) => {
     const html = fs.readFileSync(path.join(publicDir, 'index.html'), 'utf8');
     return res.type('html').send(injectPostMeta(html, postPageMeta(loaded.post)));
   } catch {
-    return res.status(503).type('html').send('<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><title>تعذر التحميل — مدونة 3bot</title><p>تعذر تحميل المنشور الآن. حاول مجددًا بعد قليل.</p>');
+    return res.status(503).type('html').send('<!doctype html><html lang="ar" dir="rtl"><meta charset="utf-8"><title>تعذر التحميل — مدونة</title><p>تعذر تحميل المنشور الآن. حاول مجددًا بعد قليل.</p>');
   }
 });
 

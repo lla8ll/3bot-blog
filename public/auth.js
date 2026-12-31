@@ -57,8 +57,8 @@ function setMode(nextMode, { updateUrl = true } = {}) {
   const isRegister = mode === 'register';
   const isRecover = mode === 'recover';
   document.title = isRegister
-    ? 'إنشاء حساب — مدونة 3bot'
-    : (isRecover ? 'استعادة الحساب — مدونة 3bot' : 'تسجيل الدخول — مدونة 3bot');
+    ? 'إنشاء حساب — مدونة'
+    : (isRecover ? 'استعادة الحساب — مدونة' : 'تسجيل الدخول — مدونة');
   title.textContent = isRegister ? 'إنشاء حسابك' : (isRecover ? 'استعادة حسابك' : 'تسجيل الدخول');
   intro.textContent = isRegister
     ? 'اختر اسم مستخدم واسمًا ظاهرًا، وستحصل فورًا على صفحتك الخاصة للنشر باسمك ورمز لاستعادة حسابك.'
