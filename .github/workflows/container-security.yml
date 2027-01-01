@@ -31,7 +31,7 @@ jobs:
           docker run --rm --entrypoint sh 3bot-blog-security:ci -c '
             set -eu
             for package in busybox busybox-binsh; do
-              version="$(apk info -v "$package" | sed -n "s/^$package-//p" | head -n 1)"
+              version="$(apk info -v | sed -n "s/^$package-\\([0-9][^ ]*\\)$/\\1/p" | head -n 1)"
               test -n "$version"
               test "$(apk version -t "$version" 1.38.0-r13)" != "<"
               echo "$package $version"
