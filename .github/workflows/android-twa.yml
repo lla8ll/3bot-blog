@@ -7,10 +7,6 @@ on:
         description: Publish a NEW Android release (existing tags are immutable)
         type: boolean
         default: false
-  push:
-    branches: [main]
-    paths:
-      - twa-manifest.json
 
 permissions:
   contents: read
@@ -21,6 +17,7 @@ concurrency:
 
 jobs:
   build:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish_release == true
     runs-on: ubuntu-latest
     outputs:
       release_tag: ${{ steps.identity.outputs.release_tag }}
@@ -92,6 +89,7 @@ jobs:
           export BUBBLEWRAP_KEY_PASSWORD="${BUBBLEWRAP_KEY_PASSWORD:-android}"
           node scripts/verify-android-release.mjs --prepare-build-manifest
           bubblewrap update --skipVersionUpgrade
+          node scripts/pin-android-guava.mjs
           bubblewrap doctor
           bubblewrap build --skipPwaValidation
       - name: Verify signed release identity against assetlinks
