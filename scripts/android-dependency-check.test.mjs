@@ -11,7 +11,7 @@ test('Android signing is manual and approved; unsigned PR job has no credentials
   const workflow = readFileSync('.github/workflows/android-twa.yml','utf8');
   assert.doesNotMatch(workflow.split('permissions:')[0], /^  push:/m);
   assert.match(workflow, /build:\n    if: github\.event_name == 'workflow_dispatch' && github\.ref == 'refs\/heads\/main' && inputs\.publish_release == true/);
-  assert.match(workflow, /bubblewrap update --skipVersionUpgrade[\s\S]*?node scripts\/pin-android-guava.mjs[\s\S]*?bubblewrap build --skipPwaValidation/);
+  assert.match(workflow, /guarded-bubblewrap\.cjs update --skipVersionUpgrade[\s\S]*?node scripts\/pin-android-guava.mjs[\s\S]*?:app:assembleRelease :app:bundleRelease/);
   const preview = readFileSync('.github/workflows/android-unsigned-check.yml','utf8');
   assert.match(preview, /pull_request:/);
   assert.doesNotMatch(preview, /secrets\.|upload-artifact|bubblewrap build|contents: write/);
@@ -47,4 +47,30 @@ test('Credential-free CI tooling is locked to the reviewed digest and overrides'
   const guard=readFileSync('scripts/bubblewrap-tooling/guarded-bubblewrap.cjs','utf8');
   assert.match(guard,/\["unzipFile", "untar"\]/);
   assert.match(guard,/\["JdkInstaller", "AndroidSdkToolsInstaller"\]/);
+});
+
+test('Official Android build, signing and publication are split across approval-gated jobs', () => {
+  const w=readFileSync('.github/workflows/android-twa.yml','utf8');
+  const build=w.slice(w.indexOf('  build:\n'),w.indexOf('  sign:\n'));
+  const end=w.search(/^  publish(?:-1-0-4)?:/m);
+  const sign=w.slice(w.indexOf('  sign:\n'),end);
+  const publish=w.slice(end);
+  assert.match(build,/guarded-bubblewrap\.cjs --self-test/);
+  assert.match(build,/:app:assembleRelease :app:bundleRelease/);
+  assert.doesNotMatch(build,/secrets\.|contents:\s*write|keytool -genkeypair|apksigner" sign|jarsigner -keystore/);
+  assert.match(sign,/needs: build/);
+  assert.match(sign,/github\.event_name == 'workflow_dispatch' && github\.ref == 'refs\/heads\/main' && inputs\.publish_release == true/);
+  assert.match(sign,/sha256sum --strict -c SHA256SUMS/);
+  assert.match(sign,/Verify unsigned input identity and live association before key access/);
+  assert.ok(sign.indexOf('approved-pin.txt') < sign.indexOf('secrets.'));
+  assert.match(sign,/rm -rf "\$key_dir"/);
+  assert.match(sign,/scripts\/sign-android-artifacts\.sh/);
+  assert.doesNotMatch(sign,/npm (ci|install|run)|bubblewrap (update|build)|gradle --|contents:\s*write/);
+  assert.match(publish,/needs: sign/);
+  assert.match(publish,/contents: write/);
+  assert.match(publish,/gh release create/);
+  const preview=readFileSync('.github/workflows/android-unsigned-check.yml','utf8');
+  assert.match(preview,/Synthetic signing contract \(fixture key only; no distribution\)/);
+  assert.match(preview,/Wrong signer accepted/);
+  assert.doesNotMatch(preview,/secrets\.|upload-artifact/);
 });

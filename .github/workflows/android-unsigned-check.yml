@@ -5,6 +5,7 @@ on:
       - '.github/workflows/android-*.yml'
       - 'scripts/pin-android-guava.mjs'
       - 'scripts/bubblewrap-tooling/**'
+      - 'scripts/sign-android-artifacts.sh'
       - 'scripts/android-dependency-check.test.mjs'
       - 'twa-manifest.json'
       - 'scripts/install-private-share.py'
@@ -87,7 +88,7 @@ jobs:
           print('Runtime coordinates:',len(coords),'OSV findings:',findings)
           assert not findings,'Runtime dependencies have unresolved advisory findings'
           PY
-          gradle --no-daemon --console=plain :app:assembleRelease
+          gradle --no-daemon --console=plain :app:assembleRelease :app:bundleRelease
       - name: Verify identity and Android compatibility with released APK
         run: |
           set -euo pipefail
@@ -117,3 +118,27 @@ jobs:
           assert new[0][0]==source['packageId']
           PY
           # Unsigned candidate remains local to this ephemeral runner: no upload.
+
+      - name: Synthetic signing contract (fixture key only; no distribution)
+        run: |
+          set -euo pipefail
+          bundletool="$RUNNER_TEMP/bundletool-all-1.18.3.jar"
+          curl -fsSL --retry 2 https://github.com/google/bundletool/releases/download/1.18.3/bundletool-all-1.18.3.jar -o "$bundletool"
+          echo "a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29  $bundletool" | sha256sum -c -
+          bundle=app/build/outputs/bundle/release/app-release.aab
+          java -jar "$bundletool" validate --bundle="$bundle"
+          test "$(java -jar "$bundletool" dump manifest --bundle="$bundle" --xpath=/manifest/@package)" = "$(jq -er .packageId "$RUNNER_TEMP/twa-source.json")"
+          test "$(java -jar "$bundletool" dump manifest --bundle="$bundle" --xpath=/manifest/@android:versionCode)" = "$(jq -er .appVersionCode "$RUNNER_TEMP/twa-source.json")"
+          test "$(java -jar "$bundletool" dump manifest --bundle="$bundle" --xpath=/manifest/@android:versionName)" = "$(jq -er '.appVersion // .appVersionName' "$RUNNER_TEMP/twa-source.json")"
+          work=$(mktemp -d "$RUNNER_TEMP/sign-test.XXXXXX")
+          trap 'rm -rf "$work"' EXIT
+          export STORE_PASSWORD='3bot-public-test-fixture-only'
+          export KEY_PASSWORD=3bot-public-distinct-key-fixture
+          fixture_alias=threebotblog
+          keytool -genkeypair -storetype JKS -keystore "$work/fixture-source.keystore" -alias "$fixture_alias" -keyalg RSA -keysize 2048 -validity 2 -storepass:env STORE_PASSWORD -keypass:env KEY_PASSWORD -dname "CN=Public Synthetic Fixture"
+          base64 "$work/fixture-source.keystore" | base64 -d > "$work/android.keystore"
+          pin=$(keytool -exportcert -keystore "$work/android.keystore" -alias "$fixture_alias" -storepass:env STORE_PASSWORD | sha256sum | cut -d' ' -f1)
+          unset SIGNING
+          (cd "$work"; if bash "$GITHUB_WORKSPACE/scripts/sign-android-artifacts.sh" "$GITHUB_WORKSPACE/app/build/outputs/apk/release/app-release-unsigned.apk" "$GITHUB_WORKSPACE/app/build/outputs/bundle/release/app-release.aab" "$work/android.keystore" "$fixture_alias" "0000000000000000000000000000000000000000000000000000000000000000"; then echo "Wrong signer accepted"; exit 1; fi)
+          (cd "$work"; bash "$GITHUB_WORKSPACE/scripts/sign-android-artifacts.sh" "$GITHUB_WORKSPACE/app/build/outputs/apk/release/app-release-unsigned.apk" "$GITHUB_WORKSPACE/app/build/outputs/bundle/release/app-release.aab" "$work/android.keystore" "$fixture_alias" "$pin")
+          echo "Synthetic signing verification and wrong-key rejection passed"

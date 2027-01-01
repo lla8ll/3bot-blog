@@ -1271,7 +1271,7 @@ test('android release workflow rejects implicit publishing and old tags', async 
   const workflow = await readFile(new URL('../.github/workflows/android-twa.yml', import.meta.url), 'utf8');
   assert.match(workflow, /workflow_dispatch:[\s\S]*?publish_release:[\s\S]*?default: false/);
   assert.doesNotMatch(workflow, /^\s+- \.github\/workflows\/android-twa\.yml\s*$/m);
-  assert.match(workflow, /if:.*github\.event_name == 'workflow_dispatch'.*inputs\.publish_release.*github\.ref == 'refs\/heads\/main'.*needs\.build\.outputs\.release_tag != ''/);
+  assert.match(workflow, /if:.*github\.event_name == 'workflow_dispatch'.*inputs\.publish_release.*github\.ref == 'refs\/heads\/main'.*needs\.sign\.outputs\.release_tag != ''/);
   assert.match(workflow, /permissions:\n  contents: read/);
   assert.match(workflow, /publish:[\s\S]*?permissions:\n      contents: write/);
   assert.match(workflow, /if: env\.SIGNING == 'release'/);
