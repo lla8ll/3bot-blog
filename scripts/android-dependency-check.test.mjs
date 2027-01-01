@@ -60,7 +60,7 @@ test('Official Android build, signing and publication are split across approval-
   assert.doesNotMatch(build,/secrets\.|contents:\s*write|keytool -genkeypair|apksigner" sign|jarsigner -keystore/);
   assert.match(sign,/needs: build/);
   assert.match(sign,/github\.event_name == 'workflow_dispatch' && github\.ref == 'refs\/heads\/main' && inputs\.publish_release == true/);
-  assert.match(sign,/sha256sum --strict -c SHA256SUMS/);
+  assert.match(sign,/sha256sum preview\.apk preview\.aab \| cmp SHA256SUMS -/);
   assert.match(sign,/Verify unsigned input identity and live association before key access/);
   assert.ok(sign.indexOf('approved-pin.txt') < sign.indexOf('secrets.'));
   assert.match(sign,/rm -rf "\$key_dir"/);

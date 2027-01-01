@@ -154,7 +154,7 @@ jobs:
           set -euo pipefail
           tools="$ANDROID_HOME/build-tools/35.0.0"
           test "$(find unsigned-release -maxdepth 1 -type f | wc -l)" = 3
-          (cd unsigned-release && sha256sum --strict -c SHA256SUMS)
+          (cd unsigned-release && sha256sum preview.apk preview.aab | cmp SHA256SUMS -)
           package=$(jq -er .packageId twa-manifest.json)
           code=$(jq -er .appVersionCode twa-manifest.json)
           version=$(jq -er '.appVersion // .appVersionName' twa-manifest.json)
