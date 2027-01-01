@@ -1674,3 +1674,62 @@ test('conversation GET is read-only and explicit read action updates matching pa
   const convo = client.slice(client.indexOf('async function loadConversationPage()'), client.indexOf('function renderCommunityCard('));
   assert.match(convo, /\/read`,\s*\{\s*method: 'POST'/);
 });
+
+
+test('isolated real HTTP media upload fixture: actual client transfers exact bytes and fails closed', async (t) => {
+  const { readFile } = await import('node:fs/promises');
+  const { createServer } = await import('node:http');
+  const { runInNewContext } = await import('node:vm');
+  const source = await readFile(new URL('../public/app.js', import.meta.url), 'utf8');
+  const first = source.indexOf('async function uploadMedia(file, type) {');
+  const last = source.indexOf('// --- Multi-media picker', first);
+  assert.ok(first >= 0 && last > first, 'client upload function present');
+  const limits = source.match(/const MAX_MEDIA_BYTES = [^;]+;\s*const IMAGE_TYPES = [^;]+;\s*const VIDEO_TYPES = [^;]+;/)?.[0];
+  assert.ok(limits, 'client upload limits present');
+  const calls = [];
+  let mode = 'ok';
+  const server = createServer(async (req,res) => {
+    const chunks = [];
+    for await (const c of req) chunks.push(c);
+    const bytes = Buffer.concat(chunks);
+    calls.push({ method:req.method, url:req.url, type:req.headers['content-type'], bytes });
+    if(req.url === '/api/uploads/sign' && req.method === 'POST'){
+      const input = JSON.parse(bytes.toString());
+      res.setHeader('Content-Type','application/json');
+      if(mode === 'sign-fail'){res.statusCode=503;res.end(JSON.stringify({error:'fixture unavailable'}));return}
+      if(mode === 'bad-provider'){res.end(JSON.stringify({provider:'other'}));return}
+      res.end(JSON.stringify({provider:'r2',uploadUrl:origin+'/fixture-object',mediaUrl:'r2://posts/fixture/object',mediaPublicId:'r2:posts/fixture/object',contentType:input.contentType}));
+    }else if(req.url === '/fixture-object' && req.method === 'PUT'){
+      res.statusCode=mode==='put-fail'?503:200;res.end();
+    }else{res.statusCode=404;res.end()}
+  });
+  await new Promise(resolve=>server.listen(0,'127.0.0.1',resolve));
+  const origin = 'http://127.0.0.1:'+server.address().port;
+  t.after(()=>new Promise(resolve=>server.close(resolve)));
+  const upload = runInNewContext(limits+'\n'+source.slice(first,last)+'\nuploadMedia', {
+    fetch:(url,opts)=>{
+      const target=new URL(url,origin);
+      assert.equal(target.origin,origin,'fixture must never call production');
+      return fetch(target,opts);
+    }
+  });
+  const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+jX1sAAAAASUVORK5CYII=','base64');
+  const file=new File([png],'synthetic.png',{type:'image/png'});
+  const result=await upload(file,'image');
+  assert.equal(result.mediaUrl,'r2://posts/fixture/object');
+  assert.equal(result.mediaPublicId,'r2:posts/fixture/object');
+  assert.deepEqual(calls.map(x=>[x.method,x.url]),[['POST','/api/uploads/sign'],['PUT','/fixture-object']]);
+  assert.deepEqual(JSON.parse(calls[0].bytes),{resourceType:'image',contentType:'image/png'});
+  assert.equal(calls[1].type,'image/png');
+  assert.deepEqual(calls[1].bytes,png);
+  calls.length=0;
+  await assert.rejects(upload(file,'video'));
+  await assert.rejects(upload({size:25*1024*1024+1,type:'image/png'},'image'));
+  assert.equal(calls.length,0,'invalid input must not make any request');
+  for(const [failure,expected] of [['sign-fail',1],['bad-provider',1],['put-fail',2]]){
+    mode=failure;calls.length=0;
+    await assert.rejects(upload(file,'image'));
+    assert.equal(calls.length,expected);
+  }
+  console.log('BLOG_SYNTHETIC_MEDIA_AUDIT exact PNG bytes; sign/PUT failure; MIME and size gates; loopback only');
+});
