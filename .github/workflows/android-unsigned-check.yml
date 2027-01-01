@@ -4,6 +4,7 @@ on:
     paths:
       - '.github/workflows/android-*.yml'
       - 'scripts/pin-android-guava.mjs'
+      - 'scripts/bubblewrap-tooling/**'
       - 'scripts/android-dependency-check.test.mjs'
       - 'twa-manifest.json'
       - 'scripts/install-private-share.py'
@@ -34,7 +35,9 @@ jobs:
         run: |
           set -euo pipefail
           node --test scripts/android-dependency-check.test.mjs
-          npm install -g @bubblewrap/cli@1.28.1
+          echo 'b7e2aac36035ff109cf3dd312e206d5b8dc2e0978566dbee18efb1aa86e87b01  scripts/bubblewrap-tooling/package-lock.json' | sha256sum -c -
+          npm ci --prefix scripts/bubblewrap-tooling --ignore-scripts --no-audit --no-fund
+          node scripts/bubblewrap-tooling/guarded-bubblewrap.cjs --self-test
           mkdir -p ~/.bubblewrap
           printf '{"jdkPath":"%s","androidSdkPath":"%s"}\n' "$JAVA_HOME" "$ANDROID_HOME" > ~/.bubblewrap/config.json
           SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
@@ -47,7 +50,7 @@ jobs:
           set -euo pipefail
           cp twa-manifest.json "$RUNNER_TEMP/twa-source.json"
           node scripts/verify-android-release.mjs --prepare-build-manifest
-          bubblewrap update --skipVersionUpgrade
+          node scripts/bubblewrap-tooling/guarded-bubblewrap.cjs update --skipVersionUpgrade --fetchEngine=node-fetch
           node scripts/pin-android-guava.mjs
           sed -i 's/jcenter()/mavenCentral()/g' build.gradle
           host=$(jq -r .host "$RUNNER_TEMP/twa-source.json")
@@ -93,6 +96,7 @@ jobs:
           apk=$(find app/build/outputs/apk/release -name '*unsigned.apk' -type f -print -quit)
           test -s "$apk"
           tools="$ANDROID_HOME/build-tools/35.0.0"
+          if "$tools/apksigner" verify "$apk"; then echo "Unexpected signed candidate"; exit 1; fi
           "$tools/aapt" dump badging "$apk" > "$RUNNER_TEMP/candidate-badging.txt"
           "$tools/aapt" dump badging "$RUNNER_TEMP/released.apk" > "$RUNNER_TEMP/released-badging.txt"
           python3 - <<'PY'
