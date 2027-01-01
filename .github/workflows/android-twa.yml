@@ -19,79 +19,179 @@ jobs:
   build:
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish_release == true
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
+        with:
+          node-version: 22
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@ed408507eac070d1f99cc633dbcf757c94c7933a
+        with:
+          gradle-version: 8.11.1
+          cache-disabled: true
+      - name: Test security gates and prepare isolated SDK
+        run: |
+          set -euo pipefail
+          node --test scripts/android-dependency-check.test.mjs
+          echo 'b7e2aac36035ff109cf3dd312e206d5b8dc2e0978566dbee18efb1aa86e87b01  scripts/bubblewrap-tooling/package-lock.json' | sha256sum -c -
+          npm ci --prefix scripts/bubblewrap-tooling --ignore-scripts --no-audit --no-fund
+          node scripts/bubblewrap-tooling/guarded-bubblewrap.cjs --self-test
+          mkdir -p ~/.bubblewrap
+          printf '{"jdkPath":"%s","androidSdkPath":"%s"}\n' "$JAVA_HOME" "$ANDROID_HOME" > ~/.bubblewrap/config.json
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" "platforms;android-35" "build-tools;35.0.0"
+          sudo ln -sfn "$ANDROID_HOME/cmdline-tools/latest" "$ANDROID_HOME/tools"
+          sudo ln -sfn "$ANDROID_HOME/cmdline-tools/latest/bin" "$ANDROID_HOME/bin"
+      - name: Generate unsigned project and resolve patched runtime
+        run: |
+          set -euo pipefail
+          cp twa-manifest.json "$RUNNER_TEMP/twa-source.json"
+          node scripts/verify-android-release.mjs --prepare-build-manifest
+          node scripts/bubblewrap-tooling/guarded-bubblewrap.cjs update --skipVersionUpgrade --fetchEngine=node-fetch
+          node scripts/pin-android-guava.mjs
+          sed -i 's/jcenter()/mavenCentral()/g' build.gradle
+          host=$(jq -r .host "$RUNNER_TEMP/twa-source.json")
+          grep -F "hostName: '$host'" app/build.gradle
+          cat > "$RUNNER_TEMP/check.init.gradle" <<'GRADLE'
+          import org.gradle.api.artifacts.component.ModuleComponentIdentifier
+          import org.gradle.api.artifacts.result.UnresolvedDependencyResult
+          gradle.projectsEvaluated {
+            def appProject=gradle.rootProject.project(':app')
+            rootProject.tasks.register('checkPatchedRuntime') {
+              doLast {
+                def cfg=appProject.configurations.getByName('releaseRuntimeClasspath')
+                def result=cfg.incoming.resolutionResult
+                if (result.allDependencies.any { it instanceof UnresolvedDependencyResult }) throw new GradleException('Unresolved runtime dependence')
+                def modules=result.allComponents.findAll { it.id instanceof ModuleComponentIdentifier }.collect { it.id }
+                def guava=modules.findAll { it.group=='com.google.guava' && it.module=='guava' }.collect { it.version }
+                if (guava!=['33.7.2-android']) throw new GradleException("Unexpected Guava "+guava)
+                modules.each { println("RUNTIME_COORD "+it.group+":"+it.module+":"+it.version) }
+              }
+            }
+          }
+          GRADLE
+          gradle --no-daemon --console=plain -I "$RUNNER_TEMP/check.init.gradle" checkPatchedRuntime | tee "$RUNNER_TEMP/runtime.txt"
+          python3 - <<'PY'
+          import json, os, urllib.request
+          coords=sorted(set(line.split()[1] for line in open(os.environ['RUNNER_TEMP']+'/runtime.txt') if line.startswith('RUNTIME_COORD ')))
+          assert coords and 'com.google.guava:guava:33.7.2-android' in coords
+          queries=[{'package':{'ecosystem':'Maven','name':c.rsplit(':',1)[0]},'version':c.rsplit(':',1)[1]} for c in coords]
+          req=urllib.request.Request('https://api.osv.dev/v1/querybatch',data=json.dumps({'queries':queries}).encode(),headers={'Content-Type':'application/json'})
+          with urllib.request.urlopen(req, timeout=45) as response:
+              results=json.load(response)['results']
+          assert len(results)==len(coords)
+          findings=[(c,[x['id'] for x in result.get('vulns',[])]) for c,result in zip(coords,results) if result.get('vulns') or result.get('next_page_token')]
+          print('Runtime coordinates:',len(coords),'OSV findings:',findings)
+          assert not findings,'Runtime dependencies have unresolved advisory findings'
+          PY
+          gradle --no-daemon --console=plain :app:assembleRelease :app:bundleRelease
+      - name: Verify and transfer exact unsigned artifacts
+        run: |
+          set -euo pipefail
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          apk=app/build/outputs/apk/release/app-release-unsigned.apk
+          aab=app/build/outputs/bundle/release/app-release.aab
+          test -s "$apk" && test -s "$aab"
+          package=$(jq -er .packageId "$RUNNER_TEMP/twa-source.json")
+          code=$(jq -er .appVersionCode "$RUNNER_TEMP/twa-source.json")
+          version=$(jq -er '.appVersion // .appVersionName' "$RUNNER_TEMP/twa-source.json")
+          "$tools/aapt" dump badging "$apk" | grep -F "package: name='$package' versionCode='$code' versionName='$version'"
+          if "$tools/apksigner" verify "$apk"; then echo "Unexpected signed preview"; exit 1; fi
+          unzip -tq "$aab"
+          if unzip -Z1 "$aab" | grep -Ei '^META-INF/[^/]+\.(RSA|DSA|EC)$'; then echo "Unexpected signed bundle"; exit 1; fi
+          mkdir unsigned-release
+          cp "$apk" unsigned-release/preview.apk
+          cp "$aab" unsigned-release/preview.aab
+          (cd unsigned-release && sha256sum preview.apk preview.aab > SHA256SUMS)
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9
+        with:
+          name: android-unsigned-for-isolated-sign
+          path: unsigned-release/
+          retention-days: 1
+          if-no-files-found: error
+
+  sign:
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && inputs.publish_release == true
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
     outputs:
       release_tag: ${{ steps.identity.outputs.release_tag }}
       fingerprint: ${{ steps.identity.outputs.fingerprint }}
       apk_sha256: ${{ steps.identity.outputs.apk_sha256 }}
       aab_sha256: ${{ steps.identity.outputs.aab_sha256 }}
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           persist-credentials: false
-      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce
         with:
           node-version: 22
-      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880
         with:
           distribution: temurin
           java-version: 17
-      - name: Install Bubblewrap CLI
-        run: npm install -g @bubblewrap/cli@1.28.1
-      - name: Configure Bubblewrap JDK/Android SDK paths
+      - name: Prepare exact Android signing tools before key access
         run: |
-          mkdir -p ~/.bubblewrap
-          SDK_PATH="/usr/local/lib/android/sdk"
-          cat > ~/.bubblewrap/config.json <<EOF
-          {"jdkPath":"$JAVA_HOME","androidSdkPath":"$SDK_PATH"}
-          EOF
-          ls "$SDK_PATH"
-          sudo ln -sfn /usr/local/lib/android/sdk/cmdline-tools/latest /usr/local/lib/android/sdk/tools || ln -sfn /usr/local/lib/android/sdk/cmdline-tools/latest /usr/local/lib/android/sdk/tools
-          sudo ln -sfn /usr/local/lib/android/sdk/cmdline-tools/latest/bin /usr/local/lib/android/sdk/bin || ln -sfn /usr/local/lib/android/sdk/cmdline-tools/latest/bin /usr/local/lib/android/sdk/bin
-          ls /usr/local/lib/android/sdk/tools/bin
-      - name: Prepare signing key
+          set -euo pipefail
+          SDKMANAGER="$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager"
+          yes | "$SDKMANAGER" --licenses >/dev/null || true
+          "$SDKMANAGER" "build-tools;35.0.0"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333
+        with:
+          name: android-unsigned-for-isolated-sign
+          path: unsigned-release
+      - name: Verify unsigned input identity and live association before key access
+        run: |
+          set -euo pipefail
+          tools="$ANDROID_HOME/build-tools/35.0.0"
+          test "$(find unsigned-release -maxdepth 1 -type f | wc -l)" = 3
+          (cd unsigned-release && sha256sum preview.apk preview.aab | cmp SHA256SUMS -)
+          package=$(jq -er .packageId twa-manifest.json)
+          code=$(jq -er .appVersionCode twa-manifest.json)
+          version=$(jq -er '.appVersion // .appVersionName' twa-manifest.json)
+          "$tools/aapt" dump badging unsigned-release/preview.apk | grep -F "package: name='$package' versionCode='$code' versionName='$version'"
+          if "$tools/apksigner" verify unsigned-release/preview.apk; then echo "Unexpected signed APK"; exit 1; fi
+          unzip -tq unsigned-release/preview.aab
+          if unzip -Z1 unsigned-release/preview.aab | grep -Ei '^META-INF/[^/]+\.(RSA|DSA|EC)$'; then echo "Unexpected signed AAB"; exit 1; fi
+          bundletool="$RUNNER_TEMP/bundletool-all-1.18.3.jar"
+          curl -fsSL --retry 2 https://github.com/google/bundletool/releases/download/1.18.3/bundletool-all-1.18.3.jar -o "$bundletool"
+          echo "a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29  $bundletool" | sha256sum -c -
+          java -jar "$bundletool" validate --bundle=unsigned-release/preview.aab
+          test "$(java -jar "$bundletool" dump manifest --bundle=unsigned-release/preview.aab --xpath=/manifest/@package)" = "$package"
+          test "$(java -jar "$bundletool" dump manifest --bundle=unsigned-release/preview.aab --xpath=/manifest/@android:versionCode)" = "$code"
+          test "$(java -jar "$bundletool" dump manifest --bundle=unsigned-release/preview.aab --xpath=/manifest/@android:versionName)" = "$version"
+          host=$(jq -er .host twa-manifest.json)
+          curl -fsS --retry 3 "https://$host/.well-known/assetlinks.json" -o "$RUNNER_TEMP/live-association.json"
+          jq -S . public/.well-known/assetlinks.json > "$RUNNER_TEMP/association.json"
+          jq -S . "$RUNNER_TEMP/live-association.json" | cmp "$RUNNER_TEMP/association.json" -
+          pin=$(jq -er --arg package "$package" '[.[] | select(.target.namespace=="android_app" and .target.package_name==$package and (.relation | index("delegate_permission/common.handle_all_urls"))) | .target.sha256_cert_fingerprints[]] | unique | if length==1 then .[0] else error("Expected exactly one approved certificate") end' public/.well-known/assetlinks.json | tr -d ':' | tr '[:upper:]' '[:lower:]')
+          [[ "$pin" =~ ^[a-f0-9]{64}$ ]]
+          echo "$pin" > "$RUNNER_TEMP/approved-pin.txt"
+      - name: Restore existing signing identity and sign in isolation
         env:
           KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
-          RELEASE_KEYSTORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
-          RELEASE_KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
-          PUBLISH_RELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.publish_release }}
+          STORE_PASSWORD: ${{ secrets.RELEASE_KEYSTORE_PASSWORD }}
+          KEY_PASSWORD: ${{ secrets.RELEASE_KEY_PASSWORD }}
         run: |
-          set -eu
-          if [ "$PUBLISH_RELEASE" = true ] && [ "$GITHUB_REF" != refs/heads/main ]; then
-            echo "Publishing is only allowed from main." >&2
-            exit 1
-          fi
-          if [ -n "$KEYSTORE_BASE64" ] && [ -n "$RELEASE_KEYSTORE_PASSWORD" ] && [ -n "$RELEASE_KEY_PASSWORD" ]; then
-            echo "$KEYSTORE_BASE64" | base64 -d > android.keystore
-            echo "SIGNING=release" >> "$GITHUB_ENV"
-            echo "KEYSTORE_PASSWORD=$RELEASE_KEYSTORE_PASSWORD" >> "$GITHUB_ENV"
-            echo "KEY_PASSWORD=$RELEASE_KEY_PASSWORD" >> "$GITHUB_ENV"
-          else
-            if [ "$PUBLISH_RELEASE" = true ]; then
-              echo "Release signing credentials are incomplete; refusing to publish." >&2
-              exit 1
-            fi
-            keytool -genkeypair -v -keystore android.keystore -alias threebotblog \
-              -keyalg RSA -keysize 2048 -validity 10000 \
-              -storepass android -keypass android \
-              -dname "CN=3bot Blog Debug, O=3bot, C=SA"
-            echo "SIGNING=debug" >> "$GITHUB_ENV"
-            echo "KEYSTORE_PASSWORD=android" >> "$GITHUB_ENV"
-            echo "KEY_PASSWORD=android" >> "$GITHUB_ENV"
-          fi
-      - name: Accept Android SDK licenses
-        run: yes | /usr/local/lib/android/sdk/cmdline-tools/latest/bin/sdkmanager --licenses > /dev/null || true
-      - name: Build TWA package
-        env:
-          BUBBLEWRAP_KEYSTORE_PASSWORD: ${{ env.KEYSTORE_PASSWORD }}
-          BUBBLEWRAP_KEY_PASSWORD: ${{ env.KEY_PASSWORD }}
-        run: |
-          export BUBBLEWRAP_KEYSTORE_PASSWORD="${BUBBLEWRAP_KEYSTORE_PASSWORD:-android}"
-          export BUBBLEWRAP_KEY_PASSWORD="${BUBBLEWRAP_KEY_PASSWORD:-android}"
-          node scripts/verify-android-release.mjs --prepare-build-manifest
-          bubblewrap update --skipVersionUpgrade
-          node scripts/pin-android-guava.mjs
-          bubblewrap doctor
-          bubblewrap build --skipPwaValidation
+          set -euo pipefail
+          umask 077
+          key_dir=$(mktemp -d "$RUNNER_TEMP/android-sign.XXXXXX")
+          trap 'rm -rf "$key_dir"' EXIT
+          test -n "$KEYSTORE_BASE64" && test -n "$STORE_PASSWORD" && test -n "$KEY_PASSWORD"
+          printf '%s' "$KEYSTORE_BASE64" | base64 -d > "$key_dir/android.keystore"
+          unset KEYSTORE_BASE64
+          bash scripts/sign-android-artifacts.sh unsigned-release/preview.apk unsigned-release/preview.aab "$key_dir/android.keystore" threebotblog "$(cat "$RUNNER_TEMP/approved-pin.txt")"
+          unset STORE_PASSWORD KEY_PASSWORD
+          echo "SIGNING=release" >> "$GITHUB_ENV"
       - name: Verify signed release identity against assetlinks
         id: identity
         if: env.SIGNING == 'release'
@@ -99,7 +199,6 @@ jobs:
           set -euo pipefail
           export ANDROID_BUILD_TOOLS="$(find /usr/local/lib/android/sdk/build-tools -mindepth 1 -maxdepth 1 -type d | sort -V | tail -n 1)"
           export BUNDLETOOL_JAR="$RUNNER_TEMP/bundletool-all-1.18.3.jar"
-          curl --fail --location --retry 2 --silent --show-error https://github.com/google/bundletool/releases/download/1.18.3/bundletool-all-1.18.3.jar -o "$BUNDLETOOL_JAR"
           echo "a099cfa1543f55593bc2ed16a70a7c67fe54b1747bb7301f37fdfd6d91028e29  $BUNDLETOOL_JAR" | sha256sum -c -
           node scripts/verify-android-release.mjs
       - name: Upload artifacts
@@ -111,8 +210,8 @@ jobs:
             app-release-signed.apk
           if-no-files-found: error
   publish:
-    needs: build
-    if: github.event_name == 'workflow_dispatch' && inputs.publish_release && github.ref == 'refs/heads/main' && needs.build.outputs.release_tag != ''
+    needs: sign
+    if: github.event_name == 'workflow_dispatch' && inputs.publish_release && github.ref == 'refs/heads/main' && needs.sign.outputs.release_tag != ''
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -129,10 +228,10 @@ jobs:
       - name: Publish a new GitHub release
         env:
           GH_TOKEN: ${{ github.token }}
-          VERIFIED_RELEASE_TAG: ${{ needs.build.outputs.release_tag }}
-          VERIFIED_FINGERPRINT: ${{ needs.build.outputs.fingerprint }}
-          APK_SHA256: ${{ needs.build.outputs.apk_sha256 }}
-          AAB_SHA256: ${{ needs.build.outputs.aab_sha256 }}
+          VERIFIED_RELEASE_TAG: ${{ needs.sign.outputs.release_tag }}
+          VERIFIED_FINGERPRINT: ${{ needs.sign.outputs.fingerprint }}
+          APK_SHA256: ${{ needs.sign.outputs.apk_sha256 }}
+          AAB_SHA256: ${{ needs.sign.outputs.aab_sha256 }}
         run: |
           set -euo pipefail
           tag="$(node scripts/verify-android-release.mjs --check-new-tag)"
